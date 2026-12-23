@@ -1,0 +1,1869 @@
+namespace prophesee_capture
+
+pub const CAPTURE_METRICS_DEFAULT_WINDOW_MS: u64 = 1_000u64
+pub const CAPTURE_METRICS_MIN_WINDOW_MS: u64 = 10u64
+pub const CAPTURE_METRICS_MAX_WINDOW_MS: u64 = 60_000u64
+pub const CAPTURE_METRICS_MAX_HISTORY: u64 = 512u64
+pub const CAPTURE_SPARKLINE_BINS: u64 = 16u64
+
+pub const PIEZO_GRAPH_MAX_SAMPLES: u64 = 2_048u64
+pub const PIEZO_GRAPH_MIN_SELECTION_US: u64 = 1_000u64
+pub const PIEZO_GRAPH_MAX_ZOOM: f64 = 64.0f64
+pub const PIEZO_GRAPH_ZOOM_STEP: f64 = 1.25f64
+pub const PIEZO_GRAPH_PAN_FRACTION: f64 = 0.1f64
+pub const PIEZO_GRAPH_MAX_ONSET_MARKERS: u64 = 8u64
+
+priv fn capture_metrics_range_padded(min_value: f64, max_value: f64) -> PlotRange {
+    if !std.f64.is_finite(min_value) || !std.f64.is_finite(max_value) {
+        return PlotRange { min: 0.0f64, max: 1.0f64 }
+    }
+    let lo: f64 = if min_value <= max_value { min_value } else { max_value }
+    let hi: f64 = if min_value <= max_value { max_value } else { min_value }
+    let span: f64 = hi - lo
+    if span > 0.0f64 {
+        let pad: f64 = span * 0.1f64
+        let raw_min: f64 = lo - pad
+        let out_min: f64 = if lo >= 0.0f64 && raw_min < 0.0f64 { 0.0f64 } else { raw_min }
+        let out_max: f64 = hi + pad
+        if std.f64.is_finite(out_min) && std.f64.is_finite(out_max) && out_min < out_max {
+            return PlotRange { min: out_min, max: out_max }
+        }
+        return PlotRange { min: 0.0f64, max: 1.0f64 }
+    }
+    let pad: f64 = if std.f64.abs(lo) > 1.0f64 { std.f64.abs(lo) * 0.1f64 } else { 0.5f64 }
+    PlotRange { min: lo - pad, max: hi + pad }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CaptureMetricsSample {
+    pub sensor_clock_us: u64
+    pub positive_events: u64
+    pub negative_events: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaptureMetricsDiagnostics {
+    Unavailable
+    Unknown
+    Empty
+    Measured { sample: CaptureMetricsSample }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaptureMetricsError {
+    WindowOutOfRange { window_ms: u64, min_ms: u64, max_ms: u64 }
+    ClockRegressed { previous_us: u64, current_us: u64 }
+    CounterRegressed { previous: u64, current: u64 }
+    NoElapsedSpan
+    ArithmeticOverflow
+}
+
+pub fn CaptureMetricsError.message(error: CaptureMetricsError) -> str {
+    match error {
+        CaptureMetricsError.WindowOutOfRange { window_ms, min_ms, max_ms } => {
+            "Capture metrics window ${window_ms} ms is outside ${min_ms}..${max_ms} ms."
+        }
+        CaptureMetricsError.ClockRegressed { previous_us, current_us } => {
+            "Capture diagnostics clock ${current_us} µs is before ${previous_us} µs."
+        }
+        CaptureMetricsError.CounterRegressed { previous, current } => {
+            "Capture diagnostics counter ${current} is below ${previous}."
+        }
+        CaptureMetricsError.NoElapsedSpan => "Capture diagnostics have no elapsed span for a rate."
+        CaptureMetricsError.ArithmeticOverflow => "Capture metrics arithmetic overflowed."
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaptureMetricsState {
+    Unknown
+    Empty { window_ms: u64, actual_span_us: u64 }
+    Measured {
+        window_ms: u64
+        actual_span_us: u64
+        positive_events: u64
+        negative_events: u64
+        total_events: u64
+        rate_hz: f64
+    }
+}
+
+pub fn CaptureMetricsState.label(state: CaptureMetricsState) -> str {
+    match state {
+        CaptureMetricsState.Unknown => "Unknown"
+        CaptureMetricsState.Empty { .. } => "No events yet"
+        CaptureMetricsState.Measured { .. } => "Measured"
+    }
+}
+
+pub fn CaptureMetricsState.window_ms(state: CaptureMetricsState) -> Option<u64> {
+    match state {
+        CaptureMetricsState.Unknown => .None
+        CaptureMetricsState.Empty { window_ms, .. } => .Some(window_ms)
+        CaptureMetricsState.Measured { window_ms, .. } => .Some(window_ms)
+    }
+}
+
+pub fn CaptureMetricsState.actual_span_us(state: CaptureMetricsState) -> Option<u64> {
+    match state {
+        CaptureMetricsState.Unknown => .None
+        CaptureMetricsState.Empty { actual_span_us, .. } => .Some(actual_span_us)
+        CaptureMetricsState.Measured { actual_span_us, .. } => .Some(actual_span_us)
+    }
+}
+
+pub fn CaptureMetricsState.positive_events(state: CaptureMetricsState) -> Option<u64> {
+    match state {
+        CaptureMetricsState.Unknown => .None
+        CaptureMetricsState.Empty { .. } => .Some(0u64)
+        CaptureMetricsState.Measured { positive_events, .. } => .Some(positive_events)
+    }
+}
+
+pub fn CaptureMetricsState.negative_events(state: CaptureMetricsState) -> Option<u64> {
+    match state {
+        CaptureMetricsState.Unknown => .None
+        CaptureMetricsState.Empty { .. } => .Some(0u64)
+        CaptureMetricsState.Measured { negative_events, .. } => .Some(negative_events)
+    }
+}
+
+pub fn CaptureMetricsState.total_events(state: CaptureMetricsState) -> Option<u64> {
+    match state {
+        CaptureMetricsState.Unknown => .None
+        CaptureMetricsState.Empty { .. } => .Some(0u64)
+        CaptureMetricsState.Measured { total_events, .. } => .Some(total_events)
+    }
+}
+
+pub fn CaptureMetricsState.rate_hz(state: CaptureMetricsState) -> Option<f64> {
+    match state {
+        CaptureMetricsState.Measured { rate_hz, .. } => .Some(rate_hz),
+        CaptureMetricsState.Unknown | CaptureMetricsState.Empty { .. } => .None
+    }
+}
+
+pub fn CaptureMetricsState.rate_label(state: CaptureMetricsState) -> str {
+    match state {
+        CaptureMetricsState.Unknown => "Unknown"
+        CaptureMetricsState.Empty { .. } => "No events"
+        CaptureMetricsState.Measured { rate_hz, .. } => {
+            if std.f64.is_finite(rate_hz) {
+                "${std.text.fmt_f64_fixed(rate_hz, 1u64)} Hz"
+            } else {
+                "Unknown"
+            }
+        }
+    }
+}
+
+pub fn CaptureMetricsState.on_label(state: CaptureMetricsState) -> str {
+    match state.positive_events() {
+        .Some(value) => "${value}"
+        .None => "Unknown"
+    }
+}
+
+pub fn CaptureMetricsState.off_label(state: CaptureMetricsState) -> str {
+    match state.negative_events() {
+        .Some(value) => "${value}"
+        .None => "Unknown"
+    }
+}
+
+pub fn CaptureMetricsState.total_label(state: CaptureMetricsState) -> str {
+    match state.total_events() {
+        .Some(value) => "${value}"
+        .None => "Unknown"
+    }
+}
+
+pub fn CaptureMetricsState.span_label(state: CaptureMetricsState) -> str {
+    match state.actual_span_us() {
+        .Some(value) => if value == 0u64 {
+            "Unknown"
+        } else {
+            "${std.text.fmt_f64_fixed(value.to_f64() / 1_000.0f64, 1u64)} ms"
+        }
+        .None => "Unknown"
+    }
+}
+
+pub fn CaptureMetricsState.window_label(state: CaptureMetricsState) -> str {
+    match state.window_ms() {
+        .Some(value) => "${value} ms"
+        .None => "Unknown"
+    }
+}
+
+pub fn CaptureMetricsState.accessible_label(state: CaptureMetricsState) -> str {
+    match state {
+        CaptureMetricsState.Unknown => "Live event metrics Unknown"
+        CaptureMetricsState.Empty { window_ms, actual_span_us } => {
+            "Live event metrics empty: no events in ${window_ms} ms window; span ${actual_span_us} µs"
+        }
+        CaptureMetricsState.Measured {
+            window_ms
+            actual_span_us
+            positive_events
+            negative_events
+            total_events
+            rate_hz
+        } => {
+            let rate_text = if std.f64.is_finite(rate_hz) {
+                std.text.fmt_f64_fixed(rate_hz, 1u64)
+            } else {
+                "Unknown"
+            }
+            "Live event metrics: ${rate_text} Hz; ON ${positive_events}; OFF ${negative_events}; total ${total_events}; actual span ${actual_span_us} µs; window ${window_ms} ms"
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CaptureSparklineBin {
+    pub start_ms: f64
+    pub end_ms: f64
+    pub count: u64
+}
+
+pub struct CaptureMetricsReport {
+    pub window_ms: u64
+    pub provenance: PlotProvenance
+    pub state: CaptureMetricsState
+    pub sparkline: Vec<CaptureSparklineBin>
+    pub sample_count: u64
+}
+
+pub fn CaptureMetricsReport.rate_label(report: CaptureMetricsReport) -> str {
+    report.state.rate_label()
+}
+
+pub fn CaptureMetricsReport.state_label(report: CaptureMetricsReport) -> str {
+    report.state.label()
+}
+
+pub fn CaptureMetricsReport.window_label(report: CaptureMetricsReport) -> str {
+    report.state.window_label()
+}
+
+pub fn CaptureMetricsReport.span_label(report: CaptureMetricsReport) -> str {
+    report.state.span_label()
+}
+
+pub fn CaptureMetricsReport.on_label(report: CaptureMetricsReport) -> str {
+    report.state.on_label()
+}
+
+pub fn CaptureMetricsReport.off_label(report: CaptureMetricsReport) -> str {
+    report.state.off_label()
+}
+
+pub fn CaptureMetricsReport.total_label(report: CaptureMetricsReport) -> str {
+    report.state.total_label()
+}
+
+pub fn CaptureMetricsReport.sparkline_total(report: CaptureMetricsReport) -> u64 {
+    let total: u64 = 0u64
+    let index: u64 = 0u64
+    while index < report.sparkline.len() {
+        match report.sparkline.get_cloned(index) {
+            .Some(bin) => total = std.u64.saturating_add(total, bin.count)
+            .None => {}
+        }
+        index += 1u64
+    }
+    total
+}
+
+pub fn CaptureMetricsReport.accessibility_summary(report: CaptureMetricsReport) -> str {
+    let state_text = report.state.accessible_label()
+    let provenance_text = report.provenance.badge().label
+    "${state_text}; provenance ${provenance_text}"
+}
+
+pub fn CaptureMetricsReport.sparkline_label(report: CaptureMetricsReport) -> str {
+    match report.state {
+        CaptureMetricsState.Unknown => "Unknown"
+        CaptureMetricsState.Empty { .. } => "No events"
+        CaptureMetricsState.Measured { .. } => {
+            if report.sparkline.len() == 0u64 {
+                "Unknown"
+            } else {
+                "${report.sparkline.len()} bins · ${report.sparkline_total()} events"
+            }
+        }
+    }
+}
+
+pub fn CaptureMetricsReport.sparkline_plot(report: CaptureMetricsReport) -> PlotModel {
+    let kind = PlotKind.Sparkline
+    let provenance = report.provenance
+    let fallback_ranges_x = PlotRange { min: 0.0f64, max: 1.0f64 }
+    let fallback_ranges_y = PlotRange { min: 0.0f64, max: 1.0f64 }
+    match report.state {
+        CaptureMetricsState.Unknown => {
+            PlotModel.for_kind(kind, PlotState.Unknown, provenance, fallback_ranges_x, fallback_ranges_y)
+        }
+        CaptureMetricsState.Empty { .. } => {
+            PlotModel.for_kind(kind, PlotState.Empty, provenance, fallback_ranges_x, fallback_ranges_y)
+        }
+        CaptureMetricsState.Measured { actual_span_us, .. } => {
+            if report.sparkline.len() == 0u64 || actual_span_us == 0u64 {
+                return PlotModel.for_kind(kind, PlotState.Unavailable, provenance, fallback_ranges_x, fallback_ranges_y)
+            }
+            let raw: Vec<PlotSample> = Vec.with_capacity<PlotSample>(report.sparkline.len())
+            let max_count: u64 = 0u64
+            let index: u64 = 0u64
+            while index < report.sparkline.len() {
+                match report.sparkline.get_cloned(index) {
+                    .Some(bin) => {
+                        let midpoint_ms: f64 = (bin.start_ms + bin.end_ms) * 0.5f64
+                        if std.f64.is_finite(midpoint_ms) {
+                            raw.push(PlotSample { x: midpoint_ms, y: bin.count.to_f64() })
+                        }
+                        if bin.count > max_count {
+                            max_count = bin.count
+                        }
+                    }
+                    .None => {}
+                }
+                index += 1u64
+            }
+            if raw.len() == 0u64 {
+                return PlotModel.for_kind(kind, PlotState.Unavailable, provenance, fallback_ranges_x, fallback_ranges_y)
+            }
+            let x_max_ms: f64 = actual_span_us.to_f64() / 1_000.0f64
+            let x_range = PlotRange { min: 0.0f64, max: x_max_ms }
+            let y_max: f64 = if max_count == 0u64 {
+                1.0f64
+            } else {
+                max_count.to_f64() * 1.1f64
+            }
+            let y_range = PlotRange { min: 0.0f64, max: y_max }
+            let model = PlotModel.for_kind(kind, PlotState.Ready, provenance, x_range, y_range)
+            let max_points: u64 = if raw.len() > PLOT_MAX_SAMPLES { PLOT_MAX_SAMPLES } else { raw.len() }
+            let policy = PlotDownsamplePolicy {
+                mode: PlotDownsampleMode.MinMaxEnvelope
+                max_points: max_points
+            }
+            let series_result: Result<PlotSeries, PlotError> = try {
+                .Ok(PlotSeries.new("Activity per bin", raw.view_of(), policy)?)
+            } catch {
+                err => .Err(err)
+            }
+            let .Ok(series) = series_result else {
+                return PlotModel.for_kind(kind, PlotState.Unavailable, provenance, fallback_ranges_x, fallback_ranges_y)
+            }
+            model.series.push(series)
+            model.legends.push(PlotLegendEntry.new("Activity per bin", PlotLegendRole.Series))
+            let valid: bool = try {
+                model.validate()?
+                true
+            } catch {
+                _ => false
+            }
+            if valid {
+                model
+            } else {
+                PlotModel.for_kind(kind, PlotState.Unavailable, provenance, fallback_ranges_x, fallback_ranges_y)
+            }
+        }
+    }
+}
+
+pub struct CaptureMetricsModel {
+    pub window_ms: u64
+    pub provenance: PlotProvenance
+    pub state: CaptureMetricsState
+    history: Vec<CaptureMetricsSample>
+    sparkline: Vec<CaptureSparklineBin>
+}
+
+pub fn CaptureMetricsModel.new(
+    window_ms: u64,
+    provenance: PlotProvenance,
+) -> Result<CaptureMetricsModel, CaptureMetricsError> {
+    if window_ms < CAPTURE_METRICS_MIN_WINDOW_MS || window_ms > CAPTURE_METRICS_MAX_WINDOW_MS {
+        return .Err(CaptureMetricsError.WindowOutOfRange {
+            window_ms: window_ms
+            min_ms: CAPTURE_METRICS_MIN_WINDOW_MS
+            max_ms: CAPTURE_METRICS_MAX_WINDOW_MS
+        })
+    }
+    let history: Vec<CaptureMetricsSample> = []
+    let sparkline: Vec<CaptureSparklineBin> = []
+    .Ok(CaptureMetricsModel {
+        window_ms: window_ms
+        provenance: provenance
+        state: CaptureMetricsState.Unknown
+        history: move history
+        sparkline: move sparkline
+    })
+}
+
+pub fn CaptureMetricsModel.report(model: CaptureMetricsModel) -> CaptureMetricsReport {
+    CaptureMetricsReport {
+        window_ms: model.window_ms
+        provenance: model.provenance
+        state: model.state
+        sparkline: model.sparkline.clone()
+        sample_count: model.history.len()
+    }
+}
+
+priv fn capture_metrics_find_baseline(history: Vec<CaptureMetricsSample>, cutoff_us: u64) -> (u64, CaptureMetricsSample) {
+    let count: u64 = history.len()
+    let .Some(first_sample) = history.get_cloned(0u64) else {
+        return (0u64, CaptureMetricsSample { sensor_clock_us: 0u64, positive_events: 0u64, negative_events: 0u64 })
+    }
+    let best_index: u64 = 0u64
+    let best: CaptureMetricsSample = first_sample
+    let index: u64 = 1u64
+    while index < count {
+        match history.get_cloned(index) {
+            .Some(sample) => {
+                if sample.sensor_clock_us <= cutoff_us {
+                    best_index = index
+                    best = sample
+                }
+            }
+            .None => {}
+        }
+        index += 1u64
+    }
+    (best_index, best)
+}
+
+pub fn capture_metrics_observe(
+    mut model: CaptureMetricsModel,
+    input: CaptureMetricsDiagnostics,
+) -> Result<CaptureMetricsReport, CaptureMetricsError> {
+    match input {
+        CaptureMetricsDiagnostics.Unavailable | CaptureMetricsDiagnostics.Unknown => {
+            model.history.clear()
+            model.sparkline.clear()
+            model.state = CaptureMetricsState.Unknown
+            .Ok(model.report())
+        }
+        CaptureMetricsDiagnostics.Empty => {
+            model.history.clear()
+            model.sparkline.clear()
+            model.state = CaptureMetricsState.Empty {
+                window_ms: model.window_ms
+                actual_span_us: 0u64
+            }
+            .Ok(model.report())
+        }
+        CaptureMetricsDiagnostics.Measured { sample } => {
+            let previous_count: u64 = model.history.len()
+            if previous_count > 0u64 {
+                match model.history.get_cloned(previous_count - 1u64) {
+                    .Some(previous) => {
+                        if sample.sensor_clock_us < previous.sensor_clock_us {
+                            return .Err(CaptureMetricsError.ClockRegressed {
+                                previous_us: previous.sensor_clock_us
+                                current_us: sample.sensor_clock_us
+                            })
+                        }
+                        if sample.positive_events < previous.positive_events
+                            || sample.negative_events < previous.negative_events
+                        {
+                            let previous_counter: u64 = if sample.positive_events < previous.positive_events {
+                                previous.positive_events
+                            } else {
+                                previous.negative_events
+                            }
+                            let current_counter: u64 = if sample.positive_events < previous.positive_events {
+                                sample.positive_events
+                            } else {
+                                sample.negative_events
+                            }
+                            return .Err(CaptureMetricsError.CounterRegressed {
+                                previous: previous_counter
+                                current: current_counter
+                            })
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            let candidate_history: Vec<CaptureMetricsSample> = Vec.with_capacity<CaptureMetricsSample>(previous_count + 1u64)
+            let copy_index: u64 = 0u64
+            while copy_index < previous_count {
+                match model.history.get_cloned(copy_index) {
+                    .Some(existing) => candidate_history.push(existing)
+                    .None => {}
+                }
+                copy_index += 1u64
+            }
+            candidate_history.push(sample)
+            if candidate_history.len() > CAPTURE_METRICS_MAX_HISTORY {
+                let drop_count: u64 = candidate_history.len() - CAPTURE_METRICS_MAX_HISTORY
+                let trimmed: Vec<CaptureMetricsSample> = Vec.with_capacity<CaptureMetricsSample>(CAPTURE_METRICS_MAX_HISTORY)
+                let trim_index: u64 = drop_count
+                while trim_index < candidate_history.len() {
+                    match candidate_history.get_cloned(trim_index) {
+                        .Some(existing) => trimmed.push(existing)
+                        .None => {}
+                    }
+                    trim_index += 1u64
+                }
+                candidate_history = trimmed
+            }
+            if candidate_history.len() < 2u64 {
+                model.history = move candidate_history
+                model.sparkline.clear()
+                model.state = CaptureMetricsState.Unknown
+                return .Ok(model.report())
+            }
+            let latest_count: u64 = candidate_history.len()
+            let .Some(latest) = candidate_history.get_cloned(latest_count - 1u64) else {
+                return .Err(CaptureMetricsError.ArithmeticOverflow)
+            }
+            let window_us: u64 = std.u64.saturating_mul(model.window_ms, 1_000u64)
+            let cutoff_us: u64 = std.u64.saturating_sub(latest.sensor_clock_us, window_us)
+            let baseline_pair = capture_metrics_find_baseline(candidate_history.clone(), cutoff_us)
+            let baseline_index: u64 = baseline_pair.0
+            let baseline: CaptureMetricsSample = baseline_pair.1
+            let actual_span_us: u64 = std.u64.saturating_sub(latest.sensor_clock_us, baseline.sensor_clock_us)
+            let positive_delta: u64 = std.u64.saturating_sub(latest.positive_events, baseline.positive_events)
+            let negative_delta: u64 = std.u64.saturating_sub(latest.negative_events, baseline.negative_events)
+            let total_delta: u64 = std.u64.saturating_add(positive_delta, negative_delta)
+            if total_delta == 0u64 {
+                model.history = move candidate_history
+                model.sparkline.clear()
+                model.state = CaptureMetricsState.Empty {
+                    window_ms: model.window_ms
+                    actual_span_us: actual_span_us
+                }
+                return .Ok(model.report())
+            }
+            if actual_span_us == 0u64 {
+                return .Err(CaptureMetricsError.NoElapsedSpan)
+            }
+            let rate_hz: f64 = total_delta.to_f64() * 1_000_000.0f64 / actual_span_us.to_f64()
+            if !std.f64.is_finite(rate_hz) {
+                return .Err(CaptureMetricsError.ArithmeticOverflow)
+            }
+            let counts: Vec<u64> = Vec.filled<u64>(CAPTURE_SPARKLINE_BINS, 0u64)
+            let pair_index: u64 = baseline_index + 1u64
+            while pair_index < latest_count {
+                let .Some(current) = candidate_history.get_cloned(pair_index) else {
+                    pair_index += 1u64
+                    continue
+                }
+                let .Some(previous) = candidate_history.get_cloned(pair_index - 1u64) else {
+                    pair_index += 1u64
+                    continue
+                }
+                let increment: u64 = std.u64.saturating_add(
+                    std.u64.saturating_sub(current.positive_events, previous.positive_events),
+                    std.u64.saturating_sub(current.negative_events, previous.negative_events),
+                )
+                let offset_in_span: u64 = std.u64.saturating_sub(current.sensor_clock_us, baseline.sensor_clock_us)
+                let bin_index: u64 = if offset_in_span >= actual_span_us {
+                    CAPTURE_SPARKLINE_BINS - 1u64
+                } else {
+                    std.u64.saturating_mul(offset_in_span, CAPTURE_SPARKLINE_BINS) / actual_span_us
+                }
+                let capped_bin: u64 = if bin_index >= CAPTURE_SPARKLINE_BINS {
+                    CAPTURE_SPARKLINE_BINS - 1u64
+                } else {
+                    bin_index
+                }
+                let existing_count: u64 = counts.items.get(capped_bin)
+                counts.items.set(capped_bin, std.u64.saturating_add(existing_count, increment))
+                pair_index += 1u64
+            }
+            let span_ms: f64 = actual_span_us.to_f64() / 1_000.0f64
+            let bin_ms: f64 = span_ms / CAPTURE_SPARKLINE_BINS.to_f64()
+            let sparkline: Vec<CaptureSparklineBin> = Vec.with_capacity<CaptureSparklineBin>(CAPTURE_SPARKLINE_BINS)
+            let bin: u64 = 0u64
+            while bin < CAPTURE_SPARKLINE_BINS {
+                let start_ms: f64 = bin.to_f64() * bin_ms
+                let end_ms: f64 = (bin + 1u64).to_f64() * bin_ms
+                sparkline.push(CaptureSparklineBin {
+                    start_ms: start_ms
+                    end_ms: end_ms
+                    count: counts.items.get(bin)
+                })
+                bin += 1u64
+            }
+            model.history = move candidate_history
+            model.sparkline = move sparkline
+            model.state = CaptureMetricsState.Measured {
+                window_ms: model.window_ms
+                actual_span_us: actual_span_us
+                positive_events: positive_delta
+                negative_events: negative_delta
+                total_events: total_delta
+                rate_hz: rate_hz
+            }
+            .Ok(model.report())
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PiezoContactSample {
+    pub timestamp_us: u64
+    pub counts: f64
+}
+
+@derive(Copy, Eq, Show)
+pub enum PiezoGraphAvailability {
+    Unknown
+    Unavailable
+    Empty
+    Ready
+}
+
+pub fn PiezoGraphAvailability.label(availability: PiezoGraphAvailability) -> str {
+    match availability {
+        PiezoGraphAvailability.Unknown => "Unknown"
+        PiezoGraphAvailability.Unavailable => "Unavailable"
+        PiezoGraphAvailability.Empty => "Empty"
+        PiezoGraphAvailability.Ready => "Ready"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PiezoQuantileBands {
+    pub min_counts: f64
+    pub p10_counts: f64
+    pub p25_counts: f64
+    pub median_counts: f64
+    pub p75_counts: f64
+    pub p90_counts: f64
+    pub max_counts: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PiezoOnsetTick {
+    pub timestamp_us: u64
+    pub counts: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PiezoTimeRange {
+    pub start_us: u64
+    pub end_us: u64
+}
+
+pub fn PiezoTimeRange.span_us(range: PiezoTimeRange) -> u64 {
+    std.u64.saturating_sub(range.end_us, range.start_us)
+}
+
+pub fn PiezoTimeRange.is_valid(range: PiezoTimeRange) -> bool {
+    range.end_us >= range.start_us
+}
+
+pub fn PiezoTimeRange.contains(range: PiezoTimeRange, timestamp_us: u64) -> bool {
+    timestamp_us >= range.start_us && timestamp_us <= range.end_us
+}
+
+@derive(Copy, Eq, Show)
+pub enum PiezoGraphError {
+    NonFiniteCounts { index: u64 }
+    TimestampRegressed { index: u64, previous_us: u64, current_us: u64 }
+    SampleLimitExceeded { count: u64, limit: u64 }
+    InvalidFraction { fraction: f32 }
+    InvalidSelection { start_us: u64, end_us: u64 }
+    SelectionTooSmall { span_us: u64, minimum_us: u64 }
+    NoGraphData
+    UnknownData
+    UnavailableData
+    EmptyData
+    InvalidWindow
+}
+
+pub fn PiezoGraphError.message(error: PiezoGraphError) -> str {
+    match error {
+        PiezoGraphError.NonFiniteCounts { index } => "Piezo sample ${index} counts are not finite."
+        PiezoGraphError.TimestampRegressed { index, previous_us, current_us } => {
+            "Piezo sample ${index} timestamp ${current_us} µs is before ${previous_us} µs."
+        }
+        PiezoGraphError.SampleLimitExceeded { count, limit } => "Piezo graph has ${count} samples; limit is ${limit}."
+        PiezoGraphError.InvalidFraction { fraction } => "Piezo graph fraction ${fraction} is not finite."
+        PiezoGraphError.InvalidSelection { start_us, end_us } => "Piezo selection [${start_us}, ${end_us}] µs is invalid."
+        PiezoGraphError.SelectionTooSmall { span_us, minimum_us } => "Piezo selection span ${span_us} µs is below ${minimum_us} µs."
+        PiezoGraphError.NoGraphData => "Piezo graph has no data window."
+        PiezoGraphError.UnknownData => "Piezo graph data is Unknown."
+        PiezoGraphError.UnavailableData => "Piezo graph data is unavailable."
+        PiezoGraphError.EmptyData => "Piezo graph has no samples."
+        PiezoGraphError.InvalidWindow => "Piezo graph window is invalid."
+    }
+}
+
+priv fn piezo_graph_sorted_value(sorted: Vec<f64>, index: u64) -> Option<f64> {
+    sorted.get_cloned(index)
+}
+
+priv fn piezo_graph_percentile(sorted: Vec<f64>, numerator: u64) -> Option<f64> {
+    let count: u64 = sorted.len()
+    if count == 0u64 {
+        return .None
+    }
+    let rank: u64 = std.u64.saturating_add(std.u64.saturating_mul(numerator, count), 99u64) / 100u64
+    let index: u64 = if rank == 0u64 {
+        0u64
+    } else if rank - 1u64 >= count {
+        count - 1u64
+    } else {
+        rank - 1u64
+    }
+    piezo_graph_sorted_value(sorted, index)
+}
+
+priv fn piezo_graph_median(sorted: Vec<f64>) -> Option<f64> {
+    let count: u64 = sorted.len()
+    if count == 0u64 {
+        return .None
+    }
+    let mid: u64 = count / 2u64
+    if count % 2u64 == 1u64 {
+        piezo_graph_sorted_value(sorted.clone(), mid)
+    } else {
+        let lower = match piezo_graph_sorted_value(sorted.clone(), mid - 1u64) {
+            .Some(value) => value
+            .None => return .None,
+        }
+        let upper = match piezo_graph_sorted_value(sorted.clone(), mid) {
+            .Some(value) => value
+            .None => return .None,
+        }
+        .Some((lower + upper) * 0.5f64)
+    }
+}
+
+priv fn piezo_graph_clone_counts(samples: Vec<PiezoContactSample>) -> Vec<f64> {
+    let values: Vec<f64> = Vec.with_capacity<f64>(samples.len())
+    let index: u64 = 0u64
+    while index < samples.len() {
+        match samples.get_cloned(index) {
+            .Some(sample) => values.push(sample.counts)
+            .None => {}
+        }
+        index += 1u64
+    }
+    values
+}
+
+pub struct PiezoContactGraphData {
+    pub availability: PiezoGraphAvailability
+    pub provenance: PlotProvenance
+    pub samples: Vec<PiezoContactSample>
+    pub onsets: Vec<PiezoOnsetTick>
+    pub bands: Option<PiezoQuantileBands>
+}
+
+pub fn PiezoContactGraphData.unknown() -> PiezoContactGraphData {
+    let samples: Vec<PiezoContactSample> = []
+    let onsets: Vec<PiezoOnsetTick> = []
+    PiezoContactGraphData {
+        availability: PiezoGraphAvailability.Unknown
+        provenance: PlotProvenance.Unknown
+        samples: move samples
+        onsets: move onsets
+        bands: .None
+    }
+}
+
+pub fn PiezoContactGraphData.unavailable(provenance: PlotProvenance) -> PiezoContactGraphData {
+    let samples: Vec<PiezoContactSample> = []
+    let onsets: Vec<PiezoOnsetTick> = []
+    PiezoContactGraphData {
+        availability: PiezoGraphAvailability.Unavailable
+        provenance: provenance
+        samples: move samples
+        onsets: move onsets
+        bands: .None
+    }
+}
+
+pub fn PiezoContactGraphData.empty(provenance: PlotProvenance) -> PiezoContactGraphData {
+    let samples: Vec<PiezoContactSample> = []
+    let onsets: Vec<PiezoOnsetTick> = []
+    PiezoContactGraphData {
+        availability: PiezoGraphAvailability.Empty
+        provenance: provenance
+        samples: move samples
+        onsets: move onsets
+        bands: .None
+    }
+}
+
+pub fn piezo_contact_graph_data(
+    samples: Vec<PiezoContactSample>,
+    provenance: PlotProvenance,
+) -> Result<PiezoContactGraphData, PiezoGraphError> {
+    let count: u64 = samples.len()
+    if count > PIEZO_GRAPH_MAX_SAMPLES {
+        return .Err(PiezoGraphError.SampleLimitExceeded {
+            count: count
+            limit: PIEZO_GRAPH_MAX_SAMPLES
+        })
+    }
+    if count == 0u64 {
+        return .Ok(PiezoContactGraphData.empty(provenance))
+    }
+    let index: u64 = 0u64
+    while index < count {
+        let .Some(sample) = samples.get_cloned(index) else {
+            return .Err(PiezoGraphError.NonFiniteCounts { index: index })
+        }
+        if !std.f64.is_finite(sample.counts) {
+            return .Err(PiezoGraphError.NonFiniteCounts { index: index })
+        }
+        if index > 0u64 {
+            match samples.get_cloned(index - 1u64) {
+                .Some(previous) => {
+                    if sample.timestamp_us < previous.timestamp_us {
+                        return .Err(PiezoGraphError.TimestampRegressed {
+                            index: index
+                            previous_us: previous.timestamp_us
+                            current_us: sample.timestamp_us
+                        })
+                    }
+                }
+                .None => {}
+            }
+        }
+        index += 1u64
+    }
+    let sorted: Vec<f64> = piezo_graph_clone_counts(samples.clone())
+    sorted.sort()
+    let min_value = match piezo_graph_sorted_value(sorted.clone(), 0u64) {
+        .Some(value) => value
+        .None => return .Err(PiezoGraphError.NonFiniteCounts { index: 0u64 }),
+    }
+    let max_value = match piezo_graph_sorted_value(sorted.clone(), count - 1u64) {
+        .Some(value) => value
+        .None => return .Err(PiezoGraphError.NonFiniteCounts { index: count - 1u64 }),
+    }
+    let median_value = match piezo_graph_median(sorted.clone()) {
+        .Some(value) => value
+        .None => return .Err(PiezoGraphError.NonFiniteCounts { index: 0u64 }),
+    }
+    let p10 = match piezo_graph_percentile(sorted.clone(), 10u64) {
+        .Some(value) => value
+        .None => return .Err(PiezoGraphError.NonFiniteCounts { index: 0u64 }),
+    }
+    let p25 = match piezo_graph_percentile(sorted.clone(), 25u64) {
+        .Some(value) => value
+        .None => return .Err(PiezoGraphError.NonFiniteCounts { index: 0u64 }),
+    }
+    let p75 = match piezo_graph_percentile(sorted.clone(), 75u64) {
+        .Some(value) => value
+        .None => return .Err(PiezoGraphError.NonFiniteCounts { index: 0u64 }),
+    }
+    let p90 = match piezo_graph_percentile(sorted.clone(), 90u64) {
+        .Some(value) => value
+        .None => return .Err(PiezoGraphError.NonFiniteCounts { index: 0u64 }),
+    }
+    let bands = PiezoQuantileBands {
+        min_counts: min_value
+        p10_counts: p10
+        p25_counts: p25
+        median_counts: median_value
+        p75_counts: p75
+        p90_counts: p90
+        max_counts: max_value
+    }
+    let threshold: f64 = (median_value + max_value) * 0.5f64
+    let onsets: Vec<PiezoOnsetTick> = []
+    if max_value > median_value {
+        let scan: u64 = 1u64
+        while scan < count {
+            match samples.get_cloned(scan - 1u64) {
+                .Some(previous) => match samples.get_cloned(scan) {
+                    .Some(current) => {
+                        if previous.counts < threshold && current.counts >= threshold {
+                            onsets.push(PiezoOnsetTick {
+                                timestamp_us: current.timestamp_us
+                                counts: current.counts
+                            })
+                        }
+                    }
+                    .None => {}
+                },
+                .None => {}
+            }
+            scan += 1u64
+        }
+    }
+    .Ok(PiezoContactGraphData {
+        availability: PiezoGraphAvailability.Ready
+        provenance: provenance
+        samples: samples.clone()
+        onsets: move onsets
+        bands: .Some(bands)
+    })
+}
+
+pub fn PiezoContactGraphData.bounds(data: PiezoContactGraphData) -> Option<PiezoTimeRange> {
+    if !(data.availability is PiezoGraphAvailability.Ready) || data.samples.len() == 0u64 {
+        return .None
+    }
+    let first = match data.samples.get_cloned(0u64) {
+        .Some(sample) => sample.timestamp_us
+        .None => return .None,
+    }
+    let last = match data.samples.get_cloned(data.samples.len() - 1u64) {
+        .Some(sample) => sample.timestamp_us
+        .None => return .None,
+    }
+    .Some(PiezoTimeRange { start_us: first, end_us: last })
+}
+
+pub fn PiezoContactGraphData.availability_label(data: PiezoContactGraphData) -> str {
+    data.availability.label()
+}
+
+pub fn PiezoContactGraphData.provenance_label(data: PiezoContactGraphData) -> str {
+    data.provenance.badge().label.clone()
+}
+
+pub fn PiezoContactGraphData.quantile_summary(data: PiezoContactGraphData) -> str {
+    match data.availability {
+        PiezoGraphAvailability.Unknown => return "Unknown"
+        PiezoGraphAvailability.Unavailable => return "Unavailable"
+        PiezoGraphAvailability.Empty => return "No piezo samples"
+        PiezoGraphAvailability.Ready => {}
+    }
+    match data.bands {
+        .Some(bands) => {
+            if !std.f64.is_finite(bands.min_counts)
+                || !std.f64.is_finite(bands.p10_counts)
+                || !std.f64.is_finite(bands.p25_counts)
+                || !std.f64.is_finite(bands.median_counts)
+                || !std.f64.is_finite(bands.p75_counts)
+                || !std.f64.is_finite(bands.p90_counts)
+                || !std.f64.is_finite(bands.max_counts)
+            {
+                return "Unknown"
+            }
+            "Min ${std.text.fmt_f64_fixed(bands.min_counts, 1u64)} count · P10 ${std.text.fmt_f64_fixed(bands.p10_counts, 1u64)} count · P25 ${std.text.fmt_f64_fixed(bands.p25_counts, 1u64)} count · Median ${std.text.fmt_f64_fixed(bands.median_counts, 1u64)} count · P75 ${std.text.fmt_f64_fixed(bands.p75_counts, 1u64)} count · P90 ${std.text.fmt_f64_fixed(bands.p90_counts, 1u64)} count · Max ${std.text.fmt_f64_fixed(bands.max_counts, 1u64)} count"
+        }
+        .None => "Unknown"
+    }
+}
+
+pub fn PiezoContactGraphData.onset_summary(data: PiezoContactGraphData) -> str {
+    match data.availability {
+        PiezoGraphAvailability.Unknown => "Unknown"
+        PiezoGraphAvailability.Unavailable => "Unavailable"
+        PiezoGraphAvailability.Empty => "No onsets"
+        PiezoGraphAvailability.Ready => {
+            if data.onsets.len() == 0u64 {
+                "No onsets"
+            } else if data.onsets.len() == 1u64 {
+                "1 onset"
+            } else {
+                "${data.onsets.len()} onsets"
+            }
+        }
+    }
+}
+
+pub fn piezo_contact_graph_data_plot(data: PiezoContactGraphData) -> PlotModel {
+    let kind = PlotKind.PiezoContact
+    let provenance = data.provenance
+    let x_fallback = PlotRange { min: 0.0f64, max: 1.0f64 }
+    let y_fallback = PlotRange { min: 0.0f64, max: 1.0f64 }
+    match data.availability {
+        PiezoGraphAvailability.Unknown => {
+            return PlotModel.for_kind(kind, PlotState.Unknown, provenance, x_fallback, y_fallback)
+        }
+        PiezoGraphAvailability.Unavailable => {
+            return PlotModel.for_kind(kind, PlotState.Unavailable, provenance, x_fallback, y_fallback)
+        }
+        PiezoGraphAvailability.Empty => {
+            return PlotModel.for_kind(kind, PlotState.Empty, provenance, x_fallback, y_fallback)
+        }
+        PiezoGraphAvailability.Ready => {}
+    }
+    if data.samples.len() == 0u64 {
+        return PlotModel.for_kind(kind, PlotState.Empty, provenance, x_fallback, y_fallback)
+    }
+    let bounds: Option<PiezoTimeRange> = data.clone().bounds()
+    let .Some(time_bounds) = bounds else {
+        return PlotModel.for_kind(kind, PlotState.Unavailable, provenance, x_fallback, y_fallback)
+    }
+    let raw: Vec<PlotSample> = Vec.with_capacity<PlotSample>(data.samples.len())
+    let min_counts: f64 = match data.bands {
+        .Some(bands) => bands.min_counts
+        .None => 0.0f64
+    }
+    let max_counts: f64 = match data.bands {
+        .Some(bands) => bands.max_counts
+        .None => 0.0f64
+    }
+    let index: u64 = 0u64
+    while index < data.samples.len() {
+        match data.samples.get_cloned(index) {
+            .Some(sample) => {
+                raw.push(PlotSample {
+                    x: sample.timestamp_us.to_f64() / 1_000.0f64
+                    y: sample.counts
+                })
+            }
+            .None => {}
+        }
+        index += 1u64
+    }
+    if raw.len() == 0u64 {
+        return PlotModel.for_kind(kind, PlotState.Unavailable, provenance, x_fallback, y_fallback)
+    }
+    let x_lo: f64 = time_bounds.start_us.to_f64() / 1_000.0f64
+    let x_hi: f64 = time_bounds.end_us.to_f64() / 1_000.0f64
+    let x_range: PlotRange = if x_lo == x_hi {
+        PlotRange { min: x_lo - 0.5f64, max: x_hi + 0.5f64 }
+    } else {
+        let pad: f64 = (x_hi - x_lo) * 0.05f64
+        PlotRange { min: x_lo - pad, max: x_hi + pad }
+    }
+    let y_range = capture_metrics_range_padded(min_counts, max_counts)
+    let model = PlotModel.for_kind(kind, PlotState.Ready, provenance, x_range, y_range)
+    let max_points: u64 = if raw.len() > PLOT_MAX_SAMPLES { PLOT_MAX_SAMPLES } else { raw.len() }
+    let policy = PlotDownsamplePolicy {
+        mode: PlotDownsampleMode.MinMaxEnvelope
+        max_points: max_points
+    }
+    let series_result: Result<PlotSeries, PlotError> = try {
+        .Ok(PlotSeries.new("Contact signal", raw.view_of(), policy)?)
+    } catch {
+        err => .Err(err)
+    }
+    let .Ok(series) = series_result else {
+        return PlotModel.for_kind(kind, PlotState.Unavailable, provenance, x_fallback, y_fallback)
+    }
+    model.series.push(series)
+    model.legends.push(PlotLegendEntry.new("Contact signal", PlotLegendRole.Series))
+    match data.bands {
+        .Some(bands) => {
+            if std.f64.is_finite(bands.min_counts) && std.f64.is_finite(bands.max_counts) && bands.min_counts < bands.max_counts {
+                model.bands.push(PlotBand {
+                    label: "Min-Max"
+                    kind: PlotBandKind.Quantile
+                    range: PlotRange { min: bands.min_counts, max: bands.max_counts }
+                })
+                model.legends.push(PlotLegendEntry.new("Min-Max", PlotLegendRole.QuantileBand))
+            }
+            if std.f64.is_finite(bands.p10_counts) && std.f64.is_finite(bands.p90_counts) && bands.p10_counts < bands.p90_counts {
+                model.bands.push(PlotBand {
+                    label: "P10-P90"
+                    kind: PlotBandKind.Quantile
+                    range: PlotRange { min: bands.p10_counts, max: bands.p90_counts }
+                })
+                model.legends.push(PlotLegendEntry.new("P10-P90", PlotLegendRole.QuantileBand))
+            }
+            if std.f64.is_finite(bands.p25_counts) && std.f64.is_finite(bands.p75_counts) && bands.p25_counts < bands.p75_counts {
+                model.bands.push(PlotBand {
+                    label: "P25-P75"
+                    kind: PlotBandKind.Quantile
+                    range: PlotRange { min: bands.p25_counts, max: bands.p75_counts }
+                })
+                model.legends.push(PlotLegendEntry.new("P25-P75", PlotLegendRole.QuantileBand))
+            }
+            if std.f64.is_finite(bands.median_counts) {
+                model.markers.push(PlotMarker {
+                    label: "Median"
+                    kind: PlotMarkerKind.Median
+                    value: bands.median_counts
+                    axis: PlotAxisId.Y
+                })
+                model.legends.push(PlotLegendEntry.new("Median", PlotLegendRole.Marker))
+            }
+            if std.f64.is_finite(bands.max_counts) {
+                model.markers.push(PlotMarker {
+                    label: "Max"
+                    kind: PlotMarkerKind.Peak
+                    value: bands.max_counts
+                    axis: PlotAxisId.Y
+                })
+                model.legends.push(PlotLegendEntry.new("Max", PlotLegendRole.Marker))
+            }
+            if std.f64.is_finite(bands.min_counts) {
+                model.markers.push(PlotMarker {
+                    label: "Min"
+                    kind: PlotMarkerKind.Threshold
+                    value: bands.min_counts
+                    axis: PlotAxisId.Y
+                })
+                model.legends.push(PlotLegendEntry.new("Min", PlotLegendRole.Marker))
+            }
+        }
+        .None => {}
+    }
+    let onset_limit: u64 = if data.onsets.len() < PIEZO_GRAPH_MAX_ONSET_MARKERS {
+        data.onsets.len()
+    } else {
+        PIEZO_GRAPH_MAX_ONSET_MARKERS
+    }
+    let onset_index: u64 = 0u64
+    while onset_index < onset_limit {
+        match data.onsets.get_cloned(onset_index) {
+            .Some(onset) => {
+                model.markers.push(PlotMarker {
+                    label: "Onset"
+                    kind: PlotMarkerKind.Onset
+                    value: onset.timestamp_us.to_f64() / 1_000.0f64
+                    axis: PlotAxisId.X
+                })
+            }
+            .None => {}
+        }
+        onset_index += 1u64
+    }
+    if onset_limit > 0u64 {
+        model.legends.push(PlotLegendEntry.new("Onset ticks", PlotLegendRole.Onset))
+    }
+    let valid: bool = try {
+        model.validate()?
+        true
+    } catch {
+        _ => false
+    }
+    if valid {
+        model
+    } else {
+        PlotModel.for_kind(kind, PlotState.Unavailable, provenance, x_fallback, y_fallback)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PiezoGraphFreeze {
+    Live
+    Frozen
+}
+
+pub fn PiezoGraphFreeze.label(freeze: PiezoGraphFreeze) -> str {
+    match freeze {
+        PiezoGraphFreeze.Live => "Live"
+        PiezoGraphFreeze.Frozen => "Frozen"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PiezoGraphWindow {
+    NoData
+    Ready {
+        data_start_us: u64
+        data_end_us: u64
+        view_start_us: u64
+        view_end_us: u64
+    }
+}
+
+pub fn PiezoGraphWindow.data_range(window: PiezoGraphWindow) -> Option<PiezoTimeRange> {
+    match window {
+        PiezoGraphWindow.NoData => .None
+        PiezoGraphWindow.Ready { data_start_us, data_end_us, .. } => {
+            .Some(PiezoTimeRange { start_us: data_start_us, end_us: data_end_us })
+        }
+    }
+}
+
+pub fn PiezoGraphWindow.view_range(window: PiezoGraphWindow) -> Option<PiezoTimeRange> {
+    match window {
+        PiezoGraphWindow.NoData => .None
+        PiezoGraphWindow.Ready { view_start_us, view_end_us, .. } => {
+            .Some(PiezoTimeRange { start_us: view_start_us, end_us: view_end_us })
+        }
+    }
+}
+
+pub fn PiezoGraphWindow.is_ready(window: PiezoGraphWindow) -> bool {
+    window is PiezoGraphWindow.Ready { .. }
+}
+
+pub fn piezo_graph_fmt_ms(microseconds: u64) -> str {
+    "${std.text.fmt_f64_fixed(microseconds.to_f64() / 1_000.0f64, 3u64)} ms"
+}
+
+pub fn PiezoGraphWindow.label(window: PiezoGraphWindow) -> str {
+    match window {
+        PiezoGraphWindow.NoData => "No data"
+        PiezoGraphWindow.Ready {
+            data_start_us
+            data_end_us
+            view_start_us
+            view_end_us
+        } => {
+            if view_start_us == data_start_us && view_end_us == data_end_us {
+                "Full range ${piezo_graph_fmt_ms(view_start_us)} to ${piezo_graph_fmt_ms(view_end_us)}"
+            } else {
+                "Window ${piezo_graph_fmt_ms(view_start_us)} to ${piezo_graph_fmt_ms(view_end_us)} of ${piezo_graph_fmt_ms(data_start_us)} to ${piezo_graph_fmt_ms(data_end_us)}"
+            }
+        }
+    }
+}
+
+priv fn piezo_graph_window_from_data(data: PiezoContactGraphData) -> PiezoGraphWindow {
+    match data.bounds() {
+        .Some(bounds) => PiezoGraphWindow.Ready {
+            data_start_us: bounds.start_us
+            data_end_us: bounds.end_us
+            view_start_us: bounds.start_us
+            view_end_us: bounds.end_us
+        }
+        .None => PiezoGraphWindow.NoData
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PiezoGraphSelection {
+    None
+    Selected { range: PiezoTimeRange }
+}
+
+pub fn PiezoGraphSelection.range(selection: PiezoGraphSelection) -> Option<PiezoTimeRange> {
+    match selection {
+        PiezoGraphSelection.None => .None
+        PiezoGraphSelection.Selected { range } => .Some(range)
+    }
+}
+
+pub fn PiezoGraphSelection.label(selection: PiezoGraphSelection) -> str {
+    match selection {
+        PiezoGraphSelection.None => "No selection"
+        PiezoGraphSelection.Selected { range } => {
+            "Selection ${piezo_graph_fmt_ms(range.start_us)} to ${piezo_graph_fmt_ms(range.end_us)}"
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PiezoGraphHover {
+    None
+    Unknown
+    Unavailable
+    Empty
+    Readout { timestamp_us: u64, counts: f64, in_selection: bool }
+}
+
+pub fn PiezoGraphHover.label(hover: PiezoGraphHover) -> str {
+    match hover {
+        PiezoGraphHover.None => "Hover a sample"
+        PiezoGraphHover.Unknown => "Hover readout Unknown"
+        PiezoGraphHover.Unavailable => "Hover readout Unavailable"
+        PiezoGraphHover.Empty => "No piezo sample"
+        PiezoGraphHover.Readout { timestamp_us, counts, in_selection } => {
+            let counts_text = if std.f64.is_finite(counts) {
+                std.text.fmt_f64_fixed(counts, 1u64)
+            } else {
+                "Unknown"
+            }
+            if in_selection {
+                "${piezo_graph_fmt_ms(timestamp_us)} · ${counts_text} count · selected"
+            } else {
+                "${piezo_graph_fmt_ms(timestamp_us)} · ${counts_text} count"
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PiezoGraphKey {
+    ZoomIn
+    ZoomOut
+    PanLeft
+    PanRight
+    Reset
+    ClearSelection
+    ToggleFreeze
+    Cancel
+}
+
+pub fn PiezoGraphKey.label(key: PiezoGraphKey) -> str {
+    match key {
+        PiezoGraphKey.ZoomIn => "Zoom in"
+        PiezoGraphKey.ZoomOut => "Zoom out"
+        PiezoGraphKey.PanLeft => "Pan earlier"
+        PiezoGraphKey.PanRight => "Pan later"
+        PiezoGraphKey.Reset => "Reset graph view"
+        PiezoGraphKey.ClearSelection => "Clear range selection"
+        PiezoGraphKey.ToggleFreeze => "Toggle graph freeze"
+        PiezoGraphKey.Cancel => "Cancel graph interaction"
+    }
+}
+
+pub enum PiezoGraphMsg {
+    Observe { data: PiezoContactGraphData }
+    SetUnavailable
+    SelectRange { start_fraction: f32, end_fraction: f32 }
+    HoverAt { fraction: f32 }
+    HoverLeave
+    ZoomIn
+    ZoomOut
+    Pan { delta_fraction: f32 }
+    DoubleClickReset
+    ToggleFreeze
+    ClearSelection
+    Key(PiezoGraphKey)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PiezoGraphEffect {
+    None
+    DataUpdated
+    DataCleared
+    FrozenHeld
+    WindowChanged
+    SelectionChanged { range: PiezoTimeRange }
+    SelectionCleared
+    HoverChanged
+    FreezeChanged { frozen: bool }
+    InteractionCleared
+}
+
+pub struct PiezoContactGraph {
+    pub data: PiezoContactGraphData
+    pub window: PiezoGraphWindow
+    pub selection: PiezoGraphSelection
+    pub hover: PiezoGraphHover
+    pub freeze: PiezoGraphFreeze
+}
+
+pub fn PiezoContactGraph.new() -> PiezoContactGraph {
+    PiezoContactGraph {
+        data: PiezoContactGraphData.unknown()
+        window: PiezoGraphWindow.NoData
+        selection: PiezoGraphSelection.None
+        hover: PiezoGraphHover.None
+        freeze: PiezoGraphFreeze.Live
+    }
+}
+
+pub fn PiezoContactGraph.is_frozen(graph: PiezoContactGraph) -> bool {
+    graph.freeze is PiezoGraphFreeze.Frozen
+}
+
+priv fn piezo_graph_validate_fraction(fraction: f32) -> Result<f64, PiezoGraphError> {
+    if !std.f32.is_finite(fraction) {
+        return .Err(PiezoGraphError.InvalidFraction { fraction: fraction })
+    }
+    let clamped: f32 = if fraction < 0.0f32 {
+        0.0f32
+    } else if fraction > 1.0f32 {
+        1.0f32
+    } else {
+        fraction
+    }
+    .Ok(clamped.to_f64())
+}
+
+priv fn piezo_graph_view_window(graph: PiezoContactGraph) -> Result<(u64, u64), PiezoGraphError> {
+    match graph.window {
+        PiezoGraphWindow.Ready { view_start_us, view_end_us, .. } => {
+            if view_end_us < view_start_us {
+                .Err(PiezoGraphError.InvalidWindow)
+            } else {
+                .Ok((view_start_us, view_end_us))
+            }
+        }
+        PiezoGraphWindow.NoData => match graph.data.availability {
+            PiezoGraphAvailability.Unknown => .Err(PiezoGraphError.UnknownData)
+            PiezoGraphAvailability.Unavailable => .Err(PiezoGraphError.UnavailableData)
+            PiezoGraphAvailability.Empty => .Err(PiezoGraphError.EmptyData)
+            PiezoGraphAvailability.Ready => .Err(PiezoGraphError.NoGraphData)
+        },
+    }
+}
+
+priv fn piezo_graph_apply_zoom(mut graph: PiezoContactGraph, zoom_in: bool) -> Result<PiezoGraphEffect, PiezoGraphError> {
+    let window = graph.window
+    let .Ready {
+        data_start_us
+        data_end_us
+        view_start_us
+        view_end_us
+    } = window else {
+        let _ = piezo_graph_view_window(graph)?
+        return .Err(PiezoGraphError.NoGraphData)
+    }
+    let data_span: u64 = std.u64.saturating_sub(data_end_us, data_start_us)
+    let view_span: u64 = std.u64.saturating_sub(view_end_us, view_start_us)
+    if data_span == 0u64 || view_span == 0u64 {
+        return .Ok(PiezoGraphEffect.None)
+    }
+    let min_span_f64: f64 = data_span.to_f64() / PIEZO_GRAPH_MAX_ZOOM
+    let min_span: u64 = if min_span_f64 < 1.0f64 {
+        1u64
+    } else {
+        std.f64.ceil(min_span_f64).to_u64()
+    }
+    let raw_span: f64 = if zoom_in {
+        view_span.to_f64() / PIEZO_GRAPH_ZOOM_STEP
+    } else {
+        view_span.to_f64() * PIEZO_GRAPH_ZOOM_STEP
+    }
+    let target_span: u64 = if raw_span <= min_span.to_f64() {
+        min_span
+    } else if raw_span >= data_span.to_f64() {
+        data_span
+    } else {
+        std.f64.round(raw_span).to_u64()
+    }
+    if target_span == view_span {
+        return .Ok(PiezoGraphEffect.None)
+    }
+    if target_span >= data_span {
+        graph.window = PiezoGraphWindow.Ready {
+            data_start_us: data_start_us
+            data_end_us: data_end_us
+            view_start_us: data_start_us
+            view_end_us: data_end_us
+        }
+        graph.hover = PiezoGraphHover.None
+        return .Ok(PiezoGraphEffect.WindowChanged)
+    }
+    let center: f64 = view_start_us.to_f64() + view_span.to_f64() * 0.5f64
+    let raw_start: f64 = center - target_span.to_f64() * 0.5f64
+    let max_start: f64 = data_end_us.to_f64() - target_span.to_f64()
+    let low: f64 = data_start_us.to_f64()
+    let high: f64 = if max_start < low { low } else { max_start }
+    let clamped_start: f64 = if raw_start < low {
+        low
+    } else if raw_start > high {
+        high
+    } else {
+        raw_start
+    }
+    let start_us: u64 = std.f64.round(clamped_start).to_u64()
+    let end_us: u64 = std.u64.saturating_add(start_us, target_span)
+    if end_us > data_end_us {
+        end_us = data_end_us
+    }
+    graph.window = PiezoGraphWindow.Ready {
+        data_start_us: data_start_us
+        data_end_us: data_end_us
+        view_start_us: start_us
+        view_end_us: end_us
+    }
+    graph.hover = PiezoGraphHover.None
+    .Ok(PiezoGraphEffect.WindowChanged)
+}
+
+priv fn piezo_graph_apply_pan(mut graph: PiezoContactGraph, delta_fraction: f64) -> Result<PiezoGraphEffect, PiezoGraphError> {
+    let window = graph.window
+    let .Ready {
+        data_start_us
+        data_end_us
+        view_start_us
+        view_end_us
+    } = window else {
+        let _ = piezo_graph_view_window(graph)?
+        return .Err(PiezoGraphError.NoGraphData)
+    }
+    let data_span: u64 = std.u64.saturating_sub(data_end_us, data_start_us)
+    let view_span: u64 = std.u64.saturating_sub(view_end_us, view_start_us)
+    if data_span == 0u64 || view_span == 0u64 || view_span >= data_span {
+        return .Ok(PiezoGraphEffect.None)
+    }
+    if delta_fraction == 0.0f64 {
+        return .Ok(PiezoGraphEffect.None)
+    }
+    let delta_us: f64 = delta_fraction * view_span.to_f64()
+    let raw_start: f64 = view_start_us.to_f64() + delta_us
+    let low: f64 = data_start_us.to_f64()
+    let high: f64 = std.u64.saturating_sub(data_end_us, view_span).to_f64()
+    let clamped_start: f64 = if raw_start < low {
+        low
+    } else if raw_start > high {
+        high
+    } else {
+        raw_start
+    }
+    let start_us: u64 = std.f64.round(clamped_start).to_u64()
+    if start_us == view_start_us {
+        return .Ok(PiezoGraphEffect.None)
+    }
+    let end_us: u64 = std.u64.saturating_add(start_us, view_span)
+    graph.window = PiezoGraphWindow.Ready {
+        data_start_us: data_start_us
+        data_end_us: data_end_us
+        view_start_us: start_us
+        view_end_us: end_us
+    }
+    graph.hover = PiezoGraphHover.None
+    .Ok(PiezoGraphEffect.WindowChanged)
+}
+
+priv fn piezo_graph_nearest_sample(data: PiezoContactGraphData, target_us: u64) -> Option<PiezoContactSample> {
+    let count: u64 = data.samples.len()
+    if count == 0u64 {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        match data.samples.get_cloned(mid) {
+            .Some(sample) => {
+                if sample.timestamp_us < target_us {
+                    lo = mid + 1u64
+                } else {
+                    hi = mid
+                }
+            }
+            .None => break
+        }
+    }
+    let best: Option<PiezoContactSample> = if lo < count {
+        data.samples.get_cloned(lo)
+    } else {
+        .None
+    }
+    if lo == 0u64 {
+        return best
+    }
+    match data.samples.get_cloned(lo - 1u64) {
+        .Some(lower) => match best {
+            .Some(upper) => {
+                let lower_distance: u64 = std.u64.saturating_sub(target_us, lower.timestamp_us)
+                let upper_distance: u64 = std.u64.saturating_sub(upper.timestamp_us, target_us)
+                if lower_distance <= upper_distance {
+                    .Some(lower)
+                } else {
+                    .Some(upper)
+                }
+            }
+            .None => .Some(lower),
+        },
+        .None => best,
+    }
+}
+
+priv fn piezo_graph_reset_window(mut graph: PiezoContactGraph) -> PiezoGraphEffect {
+    let new_window = piezo_graph_window_from_data(graph.data.clone())
+    let changed: bool = new_window != graph.window
+    let had_selection: bool = !(graph.selection is PiezoGraphSelection.None)
+    let had_hover: bool = !(graph.hover is PiezoGraphHover.None)
+    graph.window = new_window
+    graph.selection = PiezoGraphSelection.None
+    graph.hover = PiezoGraphHover.None
+    if changed {
+        PiezoGraphEffect.WindowChanged
+    } else if had_selection || had_hover {
+        PiezoGraphEffect.SelectionCleared
+    } else {
+        PiezoGraphEffect.None
+    }
+}
+
+pub fn piezo_graph_update(
+    mut graph: PiezoContactGraph,
+    move msg: PiezoGraphMsg,
+) -> Result<PiezoGraphEffect, PiezoGraphError> {
+    match msg {
+        PiezoGraphMsg.Observe { data } => {
+            if graph.freeze is PiezoGraphFreeze.Frozen {
+                return .Ok(PiezoGraphEffect.FrozenHeld)
+            }
+            let previous_window: PiezoGraphWindow = graph.window
+            let previous_data_range: Option<PiezoTimeRange> = graph.data.clone().bounds()
+            graph.data = move data
+            graph.hover = PiezoGraphHover.None
+            let new_bounds: Option<PiezoTimeRange> = graph.data.clone().bounds()
+            match new_bounds {
+                .Some(bounds) => {
+                    let follow_full_range: bool = match previous_window {
+                        PiezoGraphWindow.NoData => true,
+                        PiezoGraphWindow.Ready { view_start_us, view_end_us, .. } => match previous_data_range {
+                            .Some(old_bounds) => view_start_us == old_bounds.start_us && view_end_us == old_bounds.end_us,
+                            .None => true,
+                        },
+                    }
+                    if follow_full_range || previous_window is PiezoGraphWindow.NoData {
+                        graph.window = PiezoGraphWindow.Ready {
+                            data_start_us: bounds.start_us
+                            data_end_us: bounds.end_us
+                            view_start_us: bounds.start_us
+                            view_end_us: bounds.end_us
+                        }
+                    } else {
+                        match previous_window {
+                            PiezoGraphWindow.Ready { view_start_us, view_end_us, .. } => {
+                                let old_span: u64 = std.u64.saturating_sub(view_end_us, view_start_us)
+                                let data_span: u64 = std.u64.saturating_sub(bounds.end_us, bounds.start_us)
+                                let target_span: u64 = if old_span > data_span { data_span } else { old_span }
+                                let max_start: u64 = std.u64.saturating_sub(bounds.end_us, target_span)
+                                let new_start: u64 = view_start_us
+                                if new_start < bounds.start_us {
+                                    new_start = bounds.start_us
+                                }
+                                if new_start > max_start {
+                                    new_start = max_start
+                                }
+                                let new_end: u64 = std.u64.saturating_add(new_start, target_span)
+                                graph.window = PiezoGraphWindow.Ready {
+                                    data_start_us: bounds.start_us
+                                    data_end_us: bounds.end_us
+                                    view_start_us: new_start
+                                    view_end_us: new_end
+                                }
+                            }
+                            PiezoGraphWindow.NoData => {}
+                        }
+                    }
+                    match graph.selection {
+                        PiezoGraphSelection.Selected { range } => {
+                            if range.start_us < bounds.start_us || range.end_us > bounds.end_us {
+                                graph.selection = PiezoGraphSelection.None
+                            }
+                        }
+                        PiezoGraphSelection.None => {}
+                    }
+                }
+                .None => {
+                    graph.window = PiezoGraphWindow.NoData
+                    graph.selection = PiezoGraphSelection.None
+                }
+            }
+            .Ok(PiezoGraphEffect.DataUpdated)
+        }
+        PiezoGraphMsg.SetUnavailable => {
+            if graph.freeze is PiezoGraphFreeze.Frozen {
+                return .Ok(PiezoGraphEffect.FrozenHeld)
+            }
+            graph.data = PiezoContactGraphData.unavailable(graph.data.provenance)
+            graph.window = PiezoGraphWindow.NoData
+            graph.selection = PiezoGraphSelection.None
+            graph.hover = PiezoGraphHover.None
+            .Ok(PiezoGraphEffect.DataCleared)
+        }
+        PiezoGraphMsg.SelectRange { start_fraction, end_fraction } => {
+            let start_rel: f64 = piezo_graph_validate_fraction(start_fraction)?
+            let end_rel: f64 = piezo_graph_validate_fraction(end_fraction)?
+            let (view_start_us, view_end_us) = piezo_graph_view_window(graph)?
+            let low_rel: f64 = if start_rel <= end_rel { start_rel } else { end_rel }
+            let high_rel: f64 = if start_rel <= end_rel { end_rel } else { start_rel }
+            let view_span: u64 = std.u64.saturating_sub(view_end_us, view_start_us)
+            if view_span == 0u64 || low_rel == high_rel {
+                return .Err(PiezoGraphError.InvalidSelection {
+                    start_us: view_start_us
+                    end_us: view_end_us
+                })
+            }
+            let start_offset: u64 = std.f64.floor(low_rel * view_span.to_f64()).to_u64()
+            let end_offset: u64 = std.f64.ceil(high_rel * view_span.to_f64()).to_u64()
+            let start_us: u64 = std.u64.saturating_add(view_start_us, start_offset)
+            let end_us: u64 = std.u64.saturating_add(view_start_us, end_offset)
+            if end_us <= start_us {
+                return .Err(PiezoGraphError.InvalidSelection { start_us: start_us, end_us: end_us })
+            }
+            let span_us: u64 = std.u64.saturating_sub(end_us, start_us)
+            if span_us < PIEZO_GRAPH_MIN_SELECTION_US {
+                return .Err(PiezoGraphError.SelectionTooSmall {
+                    span_us: span_us
+                    minimum_us: PIEZO_GRAPH_MIN_SELECTION_US
+                })
+            }
+            let range = PiezoTimeRange { start_us: start_us, end_us: end_us }
+            graph.selection = PiezoGraphSelection.Selected { range: range }
+            graph.hover = PiezoGraphHover.None
+            .Ok(PiezoGraphEffect.SelectionChanged { range: range })
+        }
+        PiezoGraphMsg.HoverAt { fraction } => {
+            let relative: f64 = piezo_graph_validate_fraction(fraction)?
+            match graph.data.availability {
+                PiezoGraphAvailability.Unknown => {
+                    let changed: bool = !(graph.hover is PiezoGraphHover.Unknown)
+                    graph.hover = PiezoGraphHover.Unknown
+                    if changed { .Ok(PiezoGraphEffect.HoverChanged) } else { .Ok(PiezoGraphEffect.None) }
+                }
+                PiezoGraphAvailability.Unavailable => {
+                    let changed: bool = !(graph.hover is PiezoGraphHover.Unavailable)
+                    graph.hover = PiezoGraphHover.Unavailable
+                    if changed { .Ok(PiezoGraphEffect.HoverChanged) } else { .Ok(PiezoGraphEffect.None) }
+                }
+                PiezoGraphAvailability.Empty => {
+                    let changed: bool = !(graph.hover is PiezoGraphHover.Empty)
+                    graph.hover = PiezoGraphHover.Empty
+                    if changed { .Ok(PiezoGraphEffect.HoverChanged) } else { .Ok(PiezoGraphEffect.None) }
+                }
+                PiezoGraphAvailability.Ready => {
+                    let (view_start_us, view_end_us) = piezo_graph_view_window(graph)?
+                    let view_span: u64 = std.u64.saturating_sub(view_end_us, view_start_us)
+                    let offset: u64 = std.f64.round(relative * view_span.to_f64()).to_u64()
+                    let target_us: u64 = std.u64.saturating_add(view_start_us, offset)
+                    match piezo_graph_nearest_sample(graph.data.clone(), target_us) {
+                        .Some(sample) => {
+                            let in_selection: bool = match graph.selection.range() {
+                                .Some(range) => range.contains(sample.timestamp_us)
+                                .None => false
+                            }
+                            let next_hover = PiezoGraphHover.Readout {
+                                timestamp_us: sample.timestamp_us
+                                counts: sample.counts
+                                in_selection: in_selection
+                            }
+                            let changed: bool = next_hover != graph.hover
+                            graph.hover = next_hover
+                            if changed { .Ok(PiezoGraphEffect.HoverChanged) } else { .Ok(PiezoGraphEffect.None) }
+                        }
+                        .None => {
+                            let changed: bool = !(graph.hover is PiezoGraphHover.Empty)
+                            graph.hover = PiezoGraphHover.Empty
+                            if changed { .Ok(PiezoGraphEffect.HoverChanged) } else { .Ok(PiezoGraphEffect.None) }
+                        }
+                    }
+                }
+            }
+        }
+        PiezoGraphMsg.HoverLeave => {
+            let changed: bool = !(graph.hover is PiezoGraphHover.None)
+            graph.hover = PiezoGraphHover.None
+            if changed { .Ok(PiezoGraphEffect.HoverChanged) } else { .Ok(PiezoGraphEffect.None) }
+        }
+        PiezoGraphMsg.ZoomIn => piezo_graph_apply_zoom(mut graph, true),
+        PiezoGraphMsg.ZoomOut => piezo_graph_apply_zoom(mut graph, false),
+        PiezoGraphMsg.Pan { delta_fraction } => {
+            if !std.f32.is_finite(delta_fraction) {
+                return .Err(PiezoGraphError.InvalidFraction { fraction: delta_fraction })
+            }
+            let delta: f64 = delta_fraction.to_f64()
+            piezo_graph_apply_pan(mut graph, delta)
+        }
+        PiezoGraphMsg.DoubleClickReset => .Ok(piezo_graph_reset_window(mut graph)),
+        PiezoGraphMsg.ToggleFreeze => {
+            let next: PiezoGraphFreeze = if graph.freeze is PiezoGraphFreeze.Frozen {
+                PiezoGraphFreeze.Live
+            } else {
+                PiezoGraphFreeze.Frozen
+            }
+            let now_frozen: bool = next is PiezoGraphFreeze.Frozen
+            graph.freeze = next
+            .Ok(PiezoGraphEffect.FreezeChanged { frozen: now_frozen })
+        }
+        PiezoGraphMsg.ClearSelection => {
+            if graph.selection is PiezoGraphSelection.None {
+                .Ok(PiezoGraphEffect.None)
+            } else {
+                graph.selection = PiezoGraphSelection.None
+                graph.hover = PiezoGraphHover.None
+                .Ok(PiezoGraphEffect.SelectionCleared)
+            }
+        }
+        PiezoGraphMsg.Key(key) => match key {
+            PiezoGraphKey.ZoomIn => piezo_graph_apply_zoom(mut graph, true),
+            PiezoGraphKey.ZoomOut => piezo_graph_apply_zoom(mut graph, false),
+            PiezoGraphKey.PanLeft => piezo_graph_apply_pan(mut graph, -PIEZO_GRAPH_PAN_FRACTION),
+            PiezoGraphKey.PanRight => piezo_graph_apply_pan(mut graph, PIEZO_GRAPH_PAN_FRACTION),
+            PiezoGraphKey.Reset => .Ok(piezo_graph_reset_window(mut graph)),
+            PiezoGraphKey.ClearSelection => {
+                if graph.selection is PiezoGraphSelection.None {
+                    .Ok(PiezoGraphEffect.None)
+                } else {
+                    graph.selection = PiezoGraphSelection.None
+                    graph.hover = PiezoGraphHover.None
+                    .Ok(PiezoGraphEffect.SelectionCleared)
+                }
+            }
+            PiezoGraphKey.ToggleFreeze => {
+                let next: PiezoGraphFreeze = if graph.freeze is PiezoGraphFreeze.Frozen {
+                    PiezoGraphFreeze.Live
+                } else {
+                    PiezoGraphFreeze.Frozen
+                }
+                let now_frozen: bool = next is PiezoGraphFreeze.Frozen
+                graph.freeze = next
+                .Ok(PiezoGraphEffect.FreezeChanged { frozen: now_frozen })
+            }
+            PiezoGraphKey.Cancel => {
+                let had_selection: bool = !(graph.selection is PiezoGraphSelection.None)
+                let had_hover: bool = !(graph.hover is PiezoGraphHover.None)
+                let was_frozen: bool = graph.freeze is PiezoGraphFreeze.Frozen
+                graph.selection = PiezoGraphSelection.None
+                graph.hover = PiezoGraphHover.None
+                graph.freeze = PiezoGraphFreeze.Live
+                if had_selection || had_hover || was_frozen {
+                    .Ok(PiezoGraphEffect.InteractionCleared)
+                } else {
+                    .Ok(PiezoGraphEffect.None)
+                }
+            }
+        },
+    }
+}
+
+pub fn PiezoContactGraph.availability_label(graph: PiezoContactGraph) -> str {
+    graph.data.availability_label()
+}
+
+pub fn PiezoContactGraph.provenance_label(graph: PiezoContactGraph) -> str {
+    graph.data.provenance_label()
+}
+
+pub fn PiezoContactGraph.freeze_label(graph: PiezoContactGraph) -> str {
+    graph.freeze.label()
+}
+
+pub fn PiezoContactGraph.window_label(graph: PiezoContactGraph) -> str {
+    graph.window.label()
+}
+
+pub fn PiezoContactGraph.selection_label(graph: PiezoContactGraph) -> str {
+    graph.selection.label()
+}
+
+pub fn PiezoContactGraph.hover_label(graph: PiezoContactGraph) -> str {
+    graph.hover.label()
+}
+
+pub fn PiezoContactGraph.quantile_summary(graph: PiezoContactGraph) -> str {
+    graph.data.quantile_summary()
+}
+
+pub fn PiezoContactGraph.onset_summary(graph: PiezoContactGraph) -> str {
+    graph.data.onset_summary()
+}
+
+pub fn PiezoContactGraph.accessible_label(graph: PiezoContactGraph) -> str {
+    match graph.data.availability {
+        PiezoGraphAvailability.Unknown => "Piezo contact graph, data Unknown, ${graph.freeze_label()}, ${graph.window_label()}"
+        PiezoGraphAvailability.Unavailable => "Piezo contact graph, piezo data unavailable, ${graph.freeze_label()}, ${graph.window_label()}"
+        PiezoGraphAvailability.Empty => "Piezo contact graph, no piezo samples, ${graph.provenance_label()}, ${graph.freeze_label()}"
+        PiezoGraphAvailability.Ready => {
+            "Piezo contact graph, ${graph.provenance_label()}, ${graph.data.samples.len()} samples, ${graph.onset_summary()}, ${graph.freeze_label()}, ${graph.window_label()}, ${graph.selection_label()}, ${graph.hover_label()}"
+        }
+    }
+}
+
+pub struct PiezoGraphDescriptor {
+    pub plot: PlotModel
+    pub availability_label: str
+    pub provenance_label: str
+    pub freeze_label: str
+    pub window_label: str
+    pub selection_label: str
+    pub hover_label: str
+    pub quantile_summary: str
+    pub onset_summary: str
+    pub accessible_label: str
+    pub bands: Option<PiezoQuantileBands>
+    pub onset_count: u64
+    pub sample_count: u64
+}
+
+pub fn PiezoContactGraph.descriptor(graph: PiezoContactGraph) -> PiezoGraphDescriptor {
+    let plot = piezo_contact_graph_data_plot(graph.data.clone())
+    PiezoGraphDescriptor {
+        plot: plot
+        availability_label: graph.availability_label()
+        provenance_label: graph.provenance_label()
+        freeze_label: graph.freeze_label()
+        window_label: graph.window_label()
+        selection_label: graph.selection_label()
+        hover_label: graph.hover_label()
+        quantile_summary: graph.quantile_summary()
+        onset_summary: graph.onset_summary()
+        accessible_label: graph.accessible_label()
+        bands: graph.data.bands
+        onset_count: graph.data.onsets.len()
+        sample_count: graph.data.samples.len()
+    }
+}

@@ -932,6 +932,106 @@ pub fn ReplaySession.step_backward(mut s: ReplaySession, window_us: u64) -> u64 
     clamped
 }
 
+priv fn replay_session_next_event_us(mut s: ReplaySession, cursor_us: u64) -> u64 fails { ReplaySessionError } {
+    let best: Option<u64> = .None
+    let chunk_count = s.chunk_index.len()
+    let chunk_position = 0u64
+    while chunk_position < chunk_count {
+        let entry = match s.chunk_index.get_cloned(chunk_position) {
+            .Some(value) => value
+            .None => fail ReplaySessionError.ChunkEntryMissing { ordinal: chunk_position, index: chunk_position }
+        }
+        let chunk_after = match entry.last_us {
+            .Some(last_us) => entry.event_count > 0u64 && last_us > cursor_us
+            .None => false
+        }
+        if chunk_after {
+            let ordinal = entry.ordinal
+            s.load_cached_chunk(ordinal)?
+            let after = cursor_us.saturating_add(1u64)
+            let start = replay_session_event_lower_bound(s.cached_events, after, ordinal)?
+            if start < s.cached_events.len() {
+                let event = match s.cached_events.get_cloned(start) {
+                    .Some(value) => value
+                    .None => fail ReplaySessionError.ChunkEntryMissing { ordinal, index: start }
+                }
+                if event.t_us > cursor_us {
+                    best = match best {
+                        .Some(current) => if event.t_us < current { Option.Some(event.t_us) } else { Option.Some(current) }
+                        .None => Option.Some(event.t_us)
+                    }
+                }
+            }
+        }
+        chunk_position += 1u64
+    }
+    match best {
+        .Some(value) => value
+        .None => match s.metadata.last_timestamp_us {
+            .Some(last_us) => if cursor_us < last_us { cursor_us } else { last_us }
+            .None => fail ReplaySessionError.Empty
+        }
+    }
+}
+
+priv fn replay_session_previous_event_us(mut s: ReplaySession, cursor_us: u64) -> u64 fails { ReplaySessionError } {
+    let best: Option<u64> = .None
+    let chunk_count = s.chunk_index.len()
+    let chunk_position = 0u64
+    while chunk_position < chunk_count {
+        let entry = match s.chunk_index.get_cloned(chunk_position) {
+            .Some(value) => value
+            .None => fail ReplaySessionError.ChunkEntryMissing { ordinal: chunk_position, index: chunk_position }
+        }
+        let chunk_before = match entry.first_us {
+            .Some(first_us) => entry.event_count > 0u64 && first_us < cursor_us
+            .None => false
+        }
+        if chunk_before {
+            let ordinal = entry.ordinal
+            s.load_cached_chunk(ordinal)?
+            let bound = replay_session_event_lower_bound(s.cached_events, cursor_us, ordinal)?
+            if bound > 0u64 {
+                let index = bound - 1u64
+                let event = match s.cached_events.get_cloned(index) {
+                    .Some(value) => value
+                    .None => fail ReplaySessionError.ChunkEntryMissing { ordinal, index }
+                }
+                if event.t_us < cursor_us {
+                    best = match best {
+                        .Some(current) => if event.t_us > current { Option.Some(event.t_us) } else { Option.Some(current) }
+                        .None => Option.Some(event.t_us)
+                    }
+                }
+            }
+        }
+        chunk_position += 1u64
+    }
+    match best {
+        .Some(value) => value
+        .None => match s.metadata.first_timestamp_us {
+            .Some(first_us) => if cursor_us > first_us { cursor_us } else { first_us }
+            .None => fail ReplaySessionError.Empty
+        }
+    }
+}
+
+pub fn ReplaySession.step_forward_event(mut s: ReplaySession) -> u64 fails { ReplaySessionError } {
+    replay_session_require_loaded(s.state)?
+    let cursor = s.cursor_us
+    let target = replay_session_next_event_us(mut s, cursor)?
+    s.cursor_us = target
+    target
+}
+
+pub fn ReplaySession.step_backward_event(mut s: ReplaySession) -> u64 fails { ReplaySessionError } {
+    replay_session_require_loaded(s.state)?
+    let cursor = s.cursor_us
+    let target = replay_session_previous_event_us(mut s, cursor)?
+    s.cursor_us = target
+    target
+}
+
 priv fn ReplaySession.load_cached_chunk(mut s: ReplaySession, ordinal: u64) -> () fails { ReplaySessionError } {
     match s.cached_chunk_ordinal {
         .Some(cached) => {
@@ -1195,7 +1295,8 @@ priv fn replay_session_preview_render(
     let bounds = replay_session_window_bounds(cursor_us, window_us, last_us)
     let start_us = bounds.0
     let end_us = bounds.1
-    let accumulation_ms = ((window_us - 1u64) / 900u64 + 1u64).to_u32()
+    let preview_clock_us = end_us.saturating_sub(first_us)
+    let accumulation_ms = ((window_us + 999u64) / 1_000u64).to_u32()
     let preview_window_us = accumulation_ms.to_u64().saturating_mul(1_000u64)
     let existing: Option<Preview> = std.mem.replace(mut s.preview_cache, .None)
     let had_cache = existing is .Some(_)
@@ -1208,7 +1309,7 @@ priv fn replay_session_preview_render(
         && s.preview_has_frame
         && s.preview_accumulation_ms == accumulation_ms
         && !same_window
-        && end_us >= s.preview_clock_us.saturating_add(preview_window_us)
+        && preview_clock_us >= s.preview_clock_us.saturating_add(preview_window_us)
     let preview: Preview = match move existing {
         .Some(cached) => {
             if same_window || can_reuse {
@@ -1255,7 +1356,7 @@ priv fn replay_session_preview_render(
                         break
                     }
                     scratch.push(PreviewEvent {
-                        t_us: event.t_us
+                        t_us: event.t_us.saturating_sub(first_us)
                         x: event.x.to_u32()
                         y: event.y.to_u32()
                         on: event.on
@@ -1269,7 +1370,7 @@ priv fn replay_session_preview_render(
                     if scratch.len() >= REPLAY_SESSION_PREVIEW_BATCH_EVENTS {
                         let batch: [PreviewEvent] = scratch.view_of()
                         try {
-                            preview.accumulate_batch(end_us, batch)?
+                            preview.accumulate_batch(preview_clock_us, batch)?
                         } catch {
                             err => fail ReplaySessionError.Preview { source: err }
                         }
@@ -1282,7 +1383,7 @@ priv fn replay_session_preview_render(
         }
         let final_batch: [PreviewEvent] = scratch.view_of()
         try {
-            preview.accumulate_batch(end_us, final_batch)?
+            preview.accumulate_batch(preview_clock_us, final_batch)?
         } catch {
             err => fail ReplaySessionError.Preview { source: err }
         }
@@ -1303,7 +1404,7 @@ priv fn replay_session_preview_render(
     let retained_preview_bytes = preview_stats.retained_bytes
     s.preview_cache = .Some(move preview)
     s.preview_accumulation_ms = accumulation_ms
-    s.preview_clock_us = end_us
+    s.preview_clock_us = preview_clock_us
     s.preview_window_start_us = start_us
     s.preview_window_end_us = end_us
     s.preview_has_frame = true

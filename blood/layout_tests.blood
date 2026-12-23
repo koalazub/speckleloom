@@ -1,0 +1,536 @@
+namespace prophesee_capture
+
+priv fn layout_test_near(actual: f32, expected: f32, tolerance: f32) -> bool {
+    let diff: f32 = actual - expected
+    let magnitude: f32 = if diff < 0.0 { -diff } else { diff }
+    magnitude <= tolerance
+}
+
+priv fn layout_test_synced(width: f32, height: f32) -> ShellRailsState {
+    let state = ShellRailsState.new()
+    sync_shell_rails_viewport(state, width, height)
+}
+
+test "shell rails state keeps independent widths and drag clamps both rails inside the centre floor" {
+    let state = layout_test_synced(1100.0, 800.0)
+    assert !state.auto_collapsed
+    assert layout_test_near(state.left_width_rem, RAIL_DEFAULT_WIDTH_REM, 0.0001)
+    assert layout_test_near(state.right_width_rem, RAIL_DEFAULT_WIDTH_REM, 0.0001)
+    assert layout_test_near(shell_rails_rem(state), 1100.0 / 75.0, 0.0001)
+    let bounds = state.rail_width_bounds(RailSide.Left)
+    assert bounds.min_rem == RAIL_MIN_WIDTH_REM
+    assert bounds.default_rem == RAIL_DEFAULT_WIDTH_REM
+    assert bounds.collapsed_rem == COLLAPSED_RAIL_WIDTH_REM
+    assert bounds.max_rem > bounds.default_rem
+    assert bounds.max_rem <= 23.0 && bounds.max_rem > 22.5
+
+    let start = apply_shell_rails_event(
+        state,
+        ShellRailsEvent.DragStart { side: RailSide.Left, pointer_x_pts: 300.0 },
+    )
+    assert start.changed
+    assert start.outcome is .DragStarted { side: RailSide.Left }
+    match start.state.drag {
+        ShellRailDrag.Dragging { side, start_width_rem, start_pointer_x_pts } => {
+            assert side is .Left
+            assert layout_test_near(start_width_rem, RAIL_DEFAULT_WIDTH_REM, 0.0001)
+            assert start_pointer_x_pts == 300.0
+        }
+        ShellRailDrag.None => assert false,
+    }
+    let moved = apply_shell_rails_event(start.state, ShellRailsEvent.DragMove { pointer_x_pts: 350.0 })
+    assert moved.changed
+    match moved.outcome {
+        ShellRailsOutcome.Resized { side, width_rem, clamped } => {
+            assert side is .Left
+            assert !clamped
+            assert layout_test_near(width_rem, 20.90909, 0.01)
+        }
+        _ => assert false,
+    }
+    assert moved.state.right_width_rem == state.right_width_rem
+    assert moved.state.left_width_rem > state.left_width_rem
+    let clamped = apply_shell_rails_event(moved.state, ShellRailsEvent.DragMove { pointer_x_pts: 1000.0 })
+    match clamped.outcome {
+        ShellRailsOutcome.Resized { side, width_rem, clamped: did_clamp } => {
+            assert side is .Left
+            assert did_clamp
+            assert layout_test_near(width_rem, bounds.max_rem, 0.0001)
+        }
+        _ => assert false,
+    }
+    let decision = resolve_shell_layout(
+        1100.0,
+        800.0,
+        clamped.state.left_width_rem,
+        false,
+        clamped.state.right_width_rem,
+        false,
+    )
+    assert decision.mode is .Rails
+    assert decision.centre_width_pts + 0.01 >= SHELL_MIN_CENTRE_WIDTH_REM * decision.rem_size
+    let ended = apply_shell_rails_event(clamped.state, ShellRailsEvent.DragEnd)
+    assert ended.outcome is .DragEnded { side: RailSide.Left }
+    assert ended.state.drag == ShellRailDrag.None
+    let no_drag = apply_shell_rails_event(ended.state, ShellRailsEvent.DragMove { pointer_x_pts: 400.0 })
+    assert no_drag.outcome is .IgnoredNoDrag
+    let no_end = apply_shell_rails_event(ended.state, ShellRailsEvent.DragEnd)
+    assert no_end.outcome is .IgnoredNoDrag
+    assert !no_end.changed
+
+    let left_min = apply_shell_rails_event(
+        state,
+        ShellRailsEvent.DragStart { side: RailSide.Left, pointer_x_pts: 300.0 },
+    )
+    let shrunk = apply_shell_rails_event(left_min.state, ShellRailsEvent.DragMove { pointer_x_pts: -2000.0 })
+    match shrunk.outcome {
+        ShellRailsOutcome.Resized { width_rem, clamped: did_clamp, .. } => {
+            assert did_clamp
+            assert width_rem == RAIL_MIN_WIDTH_REM
+        }
+        _ => assert false,
+    }
+
+    let right_start = apply_shell_rails_event(
+        state,
+        ShellRailsEvent.DragStart { side: RailSide.Right, pointer_x_pts: 700.0 },
+    )
+    let right_move = apply_shell_rails_event(right_start.state, ShellRailsEvent.DragMove { pointer_x_pts: 650.0 })
+    match right_move.outcome {
+        ShellRailsOutcome.Resized { side, width_rem, clamped } => {
+            assert side is .Right
+            assert !clamped
+            assert layout_test_near(width_rem, 20.90909, 0.01)
+        }
+        _ => assert false,
+    }
+    assert layout_test_near(right_move.state.left_width_rem, state.left_width_rem, 0.0001)
+    assert right_move.state.right_width_rem > state.right_width_rem
+    let right_clamped = apply_shell_rails_event(right_move.state, ShellRailsEvent.DragMove { pointer_x_pts: -2000.0 })
+    match right_clamped.outcome {
+        ShellRailsOutcome.Resized { side, width_rem, clamped } => {
+            assert side is .Right
+            assert clamped
+            assert layout_test_near(width_rem, state.rail_width_bounds(RailSide.Right).max_rem, 0.0001)
+        }
+        _ => assert false,
+    }
+    let invalid_pointer = apply_shell_rails_event(
+        state,
+        ShellRailsEvent.DragStart { side: RailSide.Left, pointer_x_pts: std.f32.NAN },
+    )
+    assert invalid_pointer.outcome is .IgnoredInvalidPointer
+    assert invalid_pointer.state.drag == ShellRailDrag.None
+}
+
+test "shell rails collapse expand reset keyboard and auto-collapse preserve manual state" {
+    let state = layout_test_synced(1100.0, 800.0)
+    let collapsed = apply_shell_rails_event(
+        state,
+        ShellRailsEvent.ToggleCollapse { side: RailSide.Left },
+    )
+    assert collapsed.changed
+    assert collapsed.outcome is .Collapsed { side: RailSide.Left }
+    assert collapsed.state.left_collapsed
+    assert !collapsed.state.right_collapsed
+    assert layout_test_near(collapsed.state.left_width_pts(), COLLAPSED_RAIL_WIDTH_REM * shell_rails_rem(collapsed.state), 0.001)
+    assert collapsed.state.right_width_pts() > collapsed.state.left_width_pts()
+    let expanded = apply_shell_rails_event(
+        collapsed.state,
+        ShellRailsEvent.ToggleCollapse { side: RailSide.Left },
+    )
+    assert expanded.outcome is .Expanded { side: RailSide.Left }
+    assert !expanded.state.left_collapsed
+    assert layout_test_near(expanded.state.left_width_rem, RAIL_DEFAULT_WIDTH_REM, 0.0001)
+    let set_same = apply_shell_rails_event(
+        expanded.state,
+        ShellRailsEvent.SetCollapsed { side: RailSide.Left, collapsed: false },
+    )
+    assert set_same.outcome is .Unchanged
+    assert !set_same.changed
+
+    let dragged = apply_shell_rails_event(
+        state,
+        ShellRailsEvent.DragStart { side: RailSide.Left, pointer_x_pts: 300.0 },
+    )
+    let resized = apply_shell_rails_event(dragged.state, ShellRailsEvent.DragMove { pointer_x_pts: 330.0 })
+    let resized_width = resized.state.left_width_rem
+    assert resized_width > RAIL_DEFAULT_WIDTH_REM
+    let reset = apply_shell_rails_event(
+        resized.state,
+        ShellRailsEvent.DoubleClickReset { side: RailSide.Left },
+    )
+    assert reset.outcome is .Reset { side: RailSide.Left }
+    assert layout_test_near(reset.state.left_width_rem, RAIL_DEFAULT_WIDTH_REM, 0.0001)
+    assert reset.state.drag == ShellRailDrag.None
+    assert layout_test_near(reset.state.right_width_rem, RAIL_DEFAULT_WIDTH_REM, 0.0001)
+
+    let key_resize = match shell_rail_key_event(RailSide.Left, ui.KeyIn.Right, ui.Mods {}) {
+        .Some(event) => event,
+        .None => {
+            assert false
+            return
+        }
+    }
+    match key_resize {
+        ShellRailsEvent.KeyboardResize { side, direction, large } => {
+            assert side is .Left
+            assert direction is .Wider
+            assert !large
+        }
+        _ => assert false,
+    }
+    let grown = match apply_shell_rail_key(state, RailSide.Left, ui.KeyIn.Right, ui.Mods {}) {
+        .Some(transition) => transition,
+        .None => {
+            assert false
+            return
+        }
+    }
+    match grown.outcome {
+        ShellRailsOutcome.Resized { side, width_rem, clamped } => {
+            assert side is .Left
+            assert !clamped
+            assert layout_test_near(width_rem, RAIL_DEFAULT_WIDTH_REM + RAIL_KEYBOARD_STEP_REM, 0.0001)
+        }
+        _ => assert false,
+    }
+    assert layout_test_near(grown.state.left_width_rem, RAIL_DEFAULT_WIDTH_REM + RAIL_KEYBOARD_STEP_REM, 0.0001)
+    let right_arrow_grows_right = match apply_shell_rail_key(state, RailSide.Right, ui.KeyIn.Left, ui.Mods {}) {
+        .Some(transition) => transition,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert right_arrow_grows_right.state.right_width_rem > RAIL_DEFAULT_WIDTH_REM
+    assert layout_test_near(right_arrow_grows_right.state.left_width_rem, RAIL_DEFAULT_WIDTH_REM, 0.0001)
+    let large = match apply_shell_rail_key(
+        state,
+        RailSide.Left,
+        ui.KeyIn.Right,
+        ui.Mods { shift: true },
+    ) {
+        .Some(transition) => transition,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert layout_test_near(
+        large.state.left_width_rem,
+        RAIL_DEFAULT_WIDTH_REM + RAIL_KEYBOARD_LARGE_STEP_REM,
+        0.0001,
+    )
+    assert shell_rail_key_event(
+        RailSide.Left,
+        ui.KeyIn.Right,
+        ui.Mods { cmd: true },
+    ) is .None
+    assert shell_rail_key_event(RailSide.Right, ui.KeyIn.Escape, ui.Mods {}) is .None
+    let key_collapse = match apply_shell_rail_key(state, RailSide.Right, ui.KeyIn.Enter, ui.Mods {}) {
+        .Some(transition) => transition,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert key_collapse.outcome is .Collapsed { side: RailSide.Right }
+    assert key_collapse.state.right_collapsed
+    let blocked_resize = apply_shell_rails_event(
+        key_collapse.state,
+        ShellRailsEvent.KeyboardResize {
+            side: RailSide.Right
+            direction: RailResizeDirection.Wider
+            large: false
+        },
+    )
+    assert blocked_resize.outcome is .BlockedCollapsed { side: RailSide.Right }
+    let blocked_drag = apply_shell_rails_event(
+        key_collapse.state,
+        ShellRailsEvent.DragStart { side: RailSide.Right, pointer_x_pts: 700.0 },
+    )
+    assert blocked_drag.outcome is .BlockedCollapsed { side: RailSide.Right }
+    let key_reset = match apply_shell_rail_key(key_collapse.state, RailSide.Right, ui.KeyIn.Home, ui.Mods {}) {
+        .Some(transition) => transition,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert key_reset.outcome is .Reset { side: RailSide.Right }
+    assert !key_reset.state.right_collapsed
+    assert layout_test_near(key_reset.state.right_width_rem, RAIL_DEFAULT_WIDTH_REM, 0.0001)
+
+    let manual = layout_test_synced(1440.0, 900.0)
+    assert !manual.auto_collapsed
+    let manual_collapsed = apply_shell_rails_event(
+        manual,
+        ShellRailsEvent.ToggleCollapse { side: RailSide.Right },
+    )
+    assert manual_collapsed.state.right_collapsed
+    assert !manual_collapsed.state.auto_collapsed
+    let compact = apply_shell_rails_event(
+        manual_collapsed.state,
+        ShellRailsEvent.ViewportChanged { width_pts: 640.0, height_pts: 480.0 },
+    )
+    assert compact.state.auto_collapsed
+    assert compact.state.left_effectively_collapsed()
+    assert compact.state.right_effectively_collapsed()
+    assert compact.state.right_collapsed
+    assert !compact.state.left_collapsed
+    assert compact.outcome is .AutoCollapsed
+    let blocked_collapse = apply_shell_rails_event(
+        compact.state,
+        ShellRailsEvent.ToggleCollapse { side: RailSide.Left },
+    )
+    assert blocked_collapse.outcome is .BlockedAutoCollapsed { side: RailSide.Left }
+    assert !blocked_collapse.changed
+    let blocked_expand = apply_shell_rails_event(
+        compact.state,
+        ShellRailsEvent.SetCollapsed { side: RailSide.Right, collapsed: false },
+    )
+    assert blocked_expand.outcome is .BlockedAutoCollapsed { side: RailSide.Right }
+    assert blocked_expand.state.right_collapsed
+    let widened = apply_shell_rails_event(
+        compact.state,
+        ShellRailsEvent.ViewportChanged { width_pts: 1440.0, height_pts: 900.0 },
+    )
+    assert !widened.state.auto_collapsed
+    assert !widened.state.left_effectively_collapsed()
+    assert widened.state.right_effectively_collapsed()
+    assert widened.state.right_collapsed
+    assert widened.outcome is .AutoExpanded
+
+    let centre_forced = apply_shell_rails_event(
+        ShellRailsState.new(),
+        ShellRailsEvent.ViewportChanged { width_pts: 900.0, height_pts: 700.0 },
+    )
+    assert centre_forced.state.auto_collapsed
+    assert !shell_rails_compact(900.0, 700.0)
+    let tall_boundary = apply_shell_rails_event(
+        ShellRailsState.new(),
+        ShellRailsEvent.ViewportChanged { width_pts: 1440.0, height_pts: 460.0 },
+    )
+    assert tall_boundary.state.auto_collapsed
+    let just_tall = apply_shell_rails_event(
+        ShellRailsState.new(),
+        ShellRailsEvent.ViewportChanged { width_pts: 1440.0, height_pts: 460.5 },
+    )
+    assert !just_tall.state.auto_collapsed
+}
+
+test "preview-first shell resolver uses legacy compact breakpoints and preserves old resolver geometry" {
+    assert shell_rails_compact(739.9, 900.0)
+    assert !shell_rails_compact(740.0, 900.0)
+    assert shell_rails_compact(800.0, 460.0)
+    assert !shell_rails_compact(800.0, 460.5)
+    assert shell_rails_compact(0.0, 800.0)
+    assert shell_rails_compact(std.f32.NAN, 800.0)
+
+    let compact = resolve_shell_layout_preview_first(
+        640.0,
+        480.0,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+    )
+    assert compact.decision.mode is .Stacked
+    assert compact.decision == resolve_shell_layout(
+        640.0,
+        480.0,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+    )
+    assert compact.compact
+    assert compact.stacked_order is .PreviewFirst
+    assert compact.stacked_reason is .CompactWidth
+    let compact_order = shell_pane_order(compact.decision.mode, compact.stacked_order)
+    assert compact_order[0] is ShellPaneKind.Preview
+    assert compact_order[1] is ShellPaneKind.LeftRail
+    assert compact_order[2] is ShellPaneKind.RightRail
+
+    let short = resolve_shell_layout_preview_first(
+        800.0,
+        460.0,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+    )
+    assert short.decision.mode is .Stacked
+    assert short.compact
+    assert short.stacked_reason is .CompactHeight
+    let short_order = shell_pane_order(short.decision.mode, short.stacked_order)
+    assert short_order[0] is ShellPaneKind.Preview
+    assert short_order[1] is ShellPaneKind.LeftRail
+
+    let centre_deviation = resolve_shell_layout_preview_first(
+        900.0,
+        700.0,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+    )
+    assert centre_deviation.decision.mode is .Stacked
+    assert !centre_deviation.compact
+    assert centre_deviation.stacked_reason is .CentreFloor
+    assert centre_deviation.stacked_order is .PreviewFirst
+    let legacy_boundary = resolve_shell_layout_preview_first(
+        740.0,
+        900.0,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+    )
+    assert legacy_boundary.decision.mode is .Stacked
+    assert !legacy_boundary.compact
+    assert legacy_boundary.stacked_reason is .CentreFloor
+
+    let invalid = resolve_shell_layout_preview_first(
+        0.0,
+        0.0,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+    )
+    assert invalid.decision.mode is .Stacked
+    assert invalid.compact
+    assert invalid.stacked_reason is .InvalidViewport
+
+    let rails = resolve_shell_layout_preview_first(
+        1100.0,
+        800.0,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+    )
+    assert rails.decision.mode is .Rails
+    assert rails.decision == resolve_shell_layout(
+        1100.0,
+        800.0,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+    )
+    assert rails.decision.docks_rails()
+    assert !rails.compact
+    assert rails.stacked_reason is .NotStacked
+    assert rails.stacked_order is .RailsFirst
+    let rail_order = shell_pane_order(rails.decision.mode, rails.stacked_order)
+    assert rail_order[0] is ShellPaneKind.LeftRail
+    assert rail_order[1] is ShellPaneKind.Preview
+    assert rail_order[2] is ShellPaneKind.RightRail
+
+    let state = layout_test_synced(1100.0, 800.0)
+    let collapsed = apply_shell_rails_event(state, ShellRailsEvent.ToggleCollapse { side: RailSide.Left })
+    let from_rails = resolve_shell_layout_from_rails(1100.0, 800.0, collapsed.state)
+    assert from_rails.decision.mode is .Rails
+    assert layout_test_near(
+        from_rails.decision.left_width_pts,
+        COLLAPSED_RAIL_WIDTH_REM * from_rails.decision.rem_size,
+        0.01,
+    )
+    assert from_rails.decision.centre_width_pts > rails.decision.centre_width_pts
+}
+
+test "rail handles expose distinct focus descriptors with truthful labels visibility and hit targets" {
+    let state = layout_test_synced(1100.0, 800.0)
+    let scope = ui.key("capture-root")
+    let descriptors = shell_rail_focus_descriptors(state, scope, 14.0)
+    assert descriptors.len() == 4u64
+    let left_split = match descriptors.get_cloned(0u64) {
+        .Some(descriptor) => descriptor,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let right_split = match descriptors.get_cloned(1u64) {
+        .Some(descriptor) => descriptor,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let left_collapse = match descriptors.get_cloned(2u64) {
+        .Some(descriptor) => descriptor,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let right_collapse = match descriptors.get_cloned(3u64) {
+        .Some(descriptor) => descriptor,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert left_split.side is .Left && left_split.kind is .SplitHandle
+    assert right_split.side is .Right && right_split.kind is .SplitHandle
+    assert left_collapse.side is .Left && left_collapse.kind is .CollapseButton
+    assert right_collapse.side is .Right && right_collapse.kind is .CollapseButton
+    assert left_split.focus_for != right_split.focus_for
+    assert left_split.focus_for != left_collapse.focus_for
+    assert left_collapse.focus_for != right_collapse.focus_for
+    assert left_split.focus_for == scope.child("rail-split-left")
+    assert right_collapse.focus_for == scope.child("rail-collapse-right")
+    assert left_split.label == "Resize left rail"
+    assert right_split.label == "Resize right rail"
+    assert left_collapse.label == "Collapse left rail"
+    assert right_collapse.label == "Collapse right rail"
+    assert !left_split.collapsed && left_split.visible
+    assert left_collapse.visible
+    assert left_split.hit_target_pts >= 24.0
+    assert left_split.hit_target_pts == shell_rail_handle_hit_pts(14.0)
+    assert left_split.keyboard_step_rem == RAIL_KEYBOARD_STEP_REM
+    assert left_split.keyboard_large_step_rem == RAIL_KEYBOARD_LARGE_STEP_REM
+    assert shell_rail_handle_hit_pts(0.0) >= 24.0
+    assert shell_rail_handle_hit_pts(std.f32.NAN) >= 24.0
+
+    let collapsed = apply_shell_rails_event(state, ShellRailsEvent.ToggleCollapse { side: RailSide.Left })
+    let collapsed_descriptors = shell_rail_focus_descriptors(collapsed.state, scope, 14.0)
+    let collapsed_left_split = match collapsed_descriptors.get_cloned(0u64) {
+        .Some(descriptor) => descriptor,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let collapsed_left_button = match collapsed_descriptors.get_cloned(2u64) {
+        .Some(descriptor) => descriptor,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert collapsed_left_split.collapsed
+    assert !collapsed_left_split.visible
+    assert collapsed_left_button.collapsed
+    assert collapsed_left_button.visible
+    assert collapsed_left_button.label == "Expand left rail"
+    assert collapsed_left_button.hit_target_pts >= 24.0
+
+    let compact = layout_test_synced(640.0, 480.0)
+    assert compact.auto_collapsed
+    let compact_descriptors = shell_rail_focus_descriptors(compact, scope, 14.0)
+    for i in 0..compact_descriptors.len() {
+        match compact_descriptors.get_view(i) {
+            .Some(descriptor) => {
+                assert !descriptor.visible
+                assert descriptor.collapsed
+                assert descriptor.label.len() > 0u64
+            }
+            .None => assert false,
+        }
+    }
+}

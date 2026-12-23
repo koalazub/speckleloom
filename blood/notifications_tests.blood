@@ -1,0 +1,489 @@
+namespace prophesee_capture.notifications
+
+priv fn notifications_test_item(
+    severity: NotificationSeverity,
+    code: str,
+    subject: str,
+    message: str,
+) -> NotificationItem {
+    let key = NotificationDedupeKey.new(NotificationTopic.Capture, code, subject)
+    match NotificationItem.new(severity, key, "Notice", message) {
+        .Ok(item) => item,
+        .Err(_) => {
+            assert false
+            let empty_actions: Vec<NotificationActionKind> = []
+            NotificationItem {
+                severity
+                key: NotificationDedupeKey.new(NotificationTopic.Capture, "invalid", "")
+                title: ""
+                message: ""
+                detail: ""
+                actions: empty_actions
+                placement: NotificationPlacement.Tray
+            }
+        }
+    }
+}
+
+test "notification severities and action descriptors are typed and layout neutral" {
+    assert NotificationSeverity.Status.label() == "Status"
+    assert NotificationSeverity.Advisory.label() == "Advisory"
+    assert NotificationSeverity.ActionableError.label() == "Actionable error"
+    assert NotificationSeverity.FaultHazard.label() == "Fault hazard"
+    assert NotificationSeverity.Status.key_name() == "status"
+    assert NotificationSeverity.FaultHazard.key_name() == "fault_hazard"
+    assert NotificationSeverity.Status.rank() == 0u8
+    assert NotificationSeverity.Advisory.rank() == 1u8
+    assert NotificationSeverity.ActionableError.rank() == 2u8
+    assert NotificationSeverity.FaultHazard.rank() == 3u8
+    assert !NotificationSeverity.Status.is_actionable()
+    assert !NotificationSeverity.Advisory.is_actionable()
+    assert NotificationSeverity.ActionableError.is_actionable()
+    assert NotificationSeverity.FaultHazard.is_actionable()
+    assert NotificationSeverity.FaultHazard.is_hazard()
+    assert !NotificationSeverity.ActionableError.is_hazard()
+    assert NotificationSeverity.Status.is_dismissible()
+    assert NotificationSeverity.Advisory.is_dismissible()
+    assert NotificationSeverity.ActionableError.is_dismissible()
+    assert !NotificationSeverity.FaultHazard.is_dismissible()
+    assert NotificationSeverity.Status.placement() is NotificationPlacement.Tray
+    assert NotificationSeverity.Advisory.placement() is NotificationPlacement.Overlay
+    assert NotificationSeverity.ActionableError.placement() is NotificationPlacement.Tray
+    assert NotificationSeverity.FaultHazard.placement() is NotificationPlacement.Overlay
+    assert NotificationPlacement.key_name(NotificationPlacement.Overlay) == "overlay"
+    assert !NotificationPlacement.layout_shift(NotificationPlacement.Overlay)
+    assert !NotificationPlacement.layout_shift(NotificationPlacement.Tray)
+
+    assert NOTIFICATION_ACTION_KINDS.len() == 8u64
+    for kind in NOTIFICATION_ACTION_KINDS {
+        assert kind.key_name().len() > 0u64
+        assert kind.label().len() > 0u64
+        assert kind.detail().len() > 0u64
+        assert kind.is_destructive() == (kind is NotificationActionKind.Disarm)
+        assert kind.is_dismissal() == (kind is NotificationActionKind.Dismiss)
+        let descriptor = notification_action_descriptor(kind)
+        assert descriptor.kind == kind
+        assert descriptor.label == kind.label()
+        assert descriptor.detail == kind.detail()
+    }
+    let all_kinds: Vec<NotificationActionKind> = []
+    for kind in NOTIFICATION_ACTION_KINDS {
+        all_kinds.push(kind)
+    }
+    let descriptors = notification_action_descriptors(all_kinds)
+    assert descriptors.len() == 8u64
+    assert notification_action_descriptor(NotificationActionKind.Disarm).destructive
+    assert notification_action_descriptor(NotificationActionKind.Dismiss).dismisses
+}
+
+test "notification construction validates keys and redacts every detail channel" {
+    let empty_title = NotificationItem.new(
+        NotificationSeverity.Advisory,
+        NotificationDedupeKey.new(NotificationTopic.Capture, "camera_read", "evk4"),
+        "   ",
+        "Camera read failed",
+    )
+    match empty_title {
+        .Err(error) => assert error is NotificationError.EmptyTitle,
+        .Ok(_) => assert false
+    }
+    let empty_message = NotificationItem.new(
+        NotificationSeverity.Advisory,
+        NotificationDedupeKey.new(NotificationTopic.Capture, "camera_read", "evk4"),
+        "Camera read failed",
+        "   ",
+    )
+    match empty_message {
+        .Err(error) => assert error is NotificationError.EmptyMessage,
+        .Ok(_) => assert false
+    }
+    let empty_key = NotificationItem.new(
+        NotificationSeverity.Advisory,
+        NotificationDedupeKey.new(NotificationTopic.Capture, "   ", "evk4"),
+        "Camera read failed",
+        "Camera read failed",
+    )
+    match empty_key {
+        .Err(error) => match error {
+            NotificationError.InvalidKey { field, defect } => {
+                assert field is NotificationKeyField.Code
+                assert defect is NotificationKeyDefect.Empty
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    let control_key = NotificationDedupeKey.new(NotificationTopic.Capture, "camera_read", "evk4\nx")
+    assert control_key.validation_error() == .Some(NotificationError.InvalidKey {
+        field: NotificationKeyField.Subject
+        defect: NotificationKeyDefect.ContainsControl
+    })
+    let long_code = "x"
+    for _ in 0u64..129u64 {
+        long_code.push("x")
+    }
+    let too_long_key = NotificationItem.new(
+        NotificationSeverity.Advisory,
+        NotificationDedupeKey.new(NotificationTopic.Capture, long_code, "evk4"),
+        "Camera read failed",
+        "Camera read failed",
+    )
+    match too_long_key {
+        .Err(error) => match error {
+            NotificationError.InvalidKey { field, defect } => {
+                assert field is NotificationKeyField.Code
+                assert defect is NotificationKeyDefect.TooLong
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert NotificationError.EmptyTitle.label().len() > 0u64
+    assert NotificationError.Capacity { limit: 1u64 }.label().contains("1")
+
+    let key = NotificationDedupeKey.new(NotificationTopic.Instrument, "disconnect", "wavegen")
+    assert key.as_key_string() == "instrument:disconnect:wavegen"
+    let item = match NotificationItem.new(
+        NotificationSeverity.Advisory,
+        key,
+        "Instrument disconnected",
+        "token=abc123; Wavegen link lost; password=hunter2",
+    ) {
+        .Ok(value) => value
+        .Err(_) => { assert false; return }
+    }
+    assert !item.title.contains("abc123")
+    assert item.message == "[redacted]; Wavegen link lost"
+    assert !item.message.contains("hunter2")
+    item.set_detail("password=secret; USB read failed; token=abc; serial=XYZ; USB read failed\nAuthorization: Bearer hidden; safe line")
+    assert !item.detail.contains("secret")
+    assert !item.detail.contains("abc")
+    assert !item.detail.contains("XYZ")
+    assert !item.detail.contains("hidden")
+    assert item.detail.contains("USB read failed")
+    assert item.detail.contains("safe line")
+    assert item.detail.contains("[redacted]")
+    let full = item.full_detail()
+    assert !full.contains("secret")
+    assert !full.contains("hunter2")
+    assert full.contains("safe line")
+    let huge = "detail "
+    for _ in 0u64..700u64 {
+        huge.push("detail ")
+    }
+    item.set_detail(huge)
+    assert item.detail.len() <= MAX_NOTIFICATION_DETAIL_BYTES
+    assert notifications_redact_text("token=abc; ok").contains("[redacted]")
+}
+
+test "notification center deduplicates escalates and keeps overlay and tray separate" {
+    let center = NotificationCenter.new()
+    let status = notifications_test_item(NotificationSeverity.Status, "preview_ready", "preview", "Preview ready")
+    let advisory = notifications_test_item(NotificationSeverity.Advisory, "camera_busy", "camera", "Camera busy")
+    let error_item = notifications_test_item(NotificationSeverity.ActionableError, "save_failed", "settings", "Settings weren't saved")
+    let hazard = notifications_test_item(NotificationSeverity.FaultHazard, "shaker_fault", "wavegen", "Shaker output fault")
+
+    let first = center.publish(status)
+    match first {
+        .Ok(NotificationAdmission.Published { id, placement }) => {
+            assert id == 1u64
+            assert placement is NotificationPlacement.Tray
+        }
+        _ => assert false
+    }
+    match center.publish(advisory) {
+        .Ok(NotificationAdmission.Published { id, placement }) => {
+            assert id == 2u64
+            assert placement is NotificationPlacement.Overlay
+        }
+        _ => assert false
+    }
+    match center.publish(error_item) {
+        .Ok(NotificationAdmission.Published { id, placement }) => {
+            assert id == 3u64
+            assert placement is NotificationPlacement.Tray
+        }
+        _ => assert false
+    }
+    match center.publish(hazard) {
+        .Ok(NotificationAdmission.Published { id, placement }) => {
+            assert id == 4u64
+            assert placement is NotificationPlacement.Overlay
+        }
+        _ => assert false
+    }
+    assert center.len() == 4u64
+    assert center.total_published() == 4u64
+    assert center.overlay_records().len() == 2u64
+    assert center.tray_records().len() == 2u64
+    assert center.has_overlay() && center.has_tray()
+
+    let duplicate_message = "  Camera busy; token=abc  "
+    let duplicate = notifications_test_item(NotificationSeverity.ActionableError, "camera_busy", "camera", duplicate_message)
+    duplicate.set_detail("password=hidden; retry available")
+    let dedup = center.publish(duplicate)
+    match dedup {
+        .Ok(NotificationAdmission.Deduplicated { id, duplicate_count, severity }) => {
+            assert id == 2u64
+            assert duplicate_count == 1u64
+            assert severity is NotificationSeverity.ActionableError
+        }
+        _ => assert false
+    }
+    assert center.len() == 4u64
+    assert center.total_deduplicated() == 1u64
+    let records = center.active_records()
+    match records.get_cloned(1u64) {
+        .Some(record) => {
+            assert record.id == 2u64
+            assert record.duplicate_count == 1u64
+            assert record.item.severity is NotificationSeverity.ActionableError
+            assert record.item.placement is NotificationPlacement.Tray
+            assert record.item.has_action(NotificationActionKind.Retry)
+            assert record.item.has_action(NotificationActionKind.Dismiss)
+            assert record.item.detail.contains("retry available")
+            assert !record.item.detail.contains("hidden")
+        }
+        .None => assert false
+    }
+    let second_duplicate = notifications_test_item(NotificationSeverity.Advisory, "camera_busy", "camera", duplicate_message)
+    match center.publish(second_duplicate) {
+        .Ok(NotificationAdmission.Deduplicated { id, duplicate_count, severity }) => {
+            assert id == 2u64
+            assert duplicate_count == 2u64
+            assert severity is NotificationSeverity.ActionableError
+        }
+        _ => assert false
+    }
+    assert center.total_deduplicated() == 2u64
+
+    let small = NotificationCenter.with_limit(1u64)
+    let one = notifications_test_item(NotificationSeverity.Status, "one", "preview", "One")
+    let two = notifications_test_item(NotificationSeverity.Status, "two", "preview", "Two")
+    match small.publish(one) {
+        .Ok(NotificationAdmission.Published { .. }) => ()
+        _ => assert false
+    }
+    match small.publish(one) {
+        .Ok(NotificationAdmission.Deduplicated { id, duplicate_count, .. }) => {
+            assert id == 1u64
+            assert duplicate_count == 1u64
+        }
+        _ => assert false
+    }
+    match small.publish(two) {
+        .Err(error) => assert error == NotificationError.Capacity { limit: 1u64 },
+        .Ok(_) => assert false
+    }
+}
+
+test "notification dismissal memory suppresses repeats and blocks hazard dismissal" {
+    let center = NotificationCenter.new()
+    let advisory = notifications_test_item(NotificationSeverity.Advisory, "camera_busy", "camera", "Camera busy")
+    match center.publish(advisory) {
+        .Ok(NotificationAdmission.Published { id: 1u64, .. }) => ()
+        _ => assert false
+    }
+    let dismissed = center.dismiss(1u64)
+    match dismissed {
+        .Ok(dismissal) => {
+            assert dismissal.key.code == "camera_busy"
+            assert dismissal.severity is NotificationSeverity.Advisory
+            assert dismissal.dismissed_id == 1u64
+        }
+        .Err(_) => assert false
+    }
+    assert center.is_empty()
+    assert center.dismissed_count() == 1u64
+    assert center.total_dismissed() == 1u64
+    let key = NotificationDedupeKey.new(NotificationTopic.Capture, "camera_busy", "camera")
+    assert center.is_dismissed(key.clone())
+    assert center.dismissal_for(key.clone()) is .Some(_)
+
+    let repeat = notifications_test_item(NotificationSeverity.Advisory, "camera_busy", "camera", "Camera busy again")
+    match center.publish(repeat) {
+        .Ok(NotificationAdmission.Suppressed { dismissed_severity, .. }) => {
+            assert dismissed_severity is NotificationSeverity.Advisory
+        }
+        _ => assert false
+    }
+    assert center.is_empty()
+    assert center.total_suppressed() == 1u64
+    match center.dismissal_for(key.clone()) {
+        .Some(dismissal) => {
+            assert dismissal.suppressed_count == 1u64
+            assert dismissal.key == key
+        }
+        .None => assert false
+    }
+
+    let escalated = notifications_test_item(NotificationSeverity.FaultHazard, "camera_busy", "camera", "Camera fault")
+    match center.publish(escalated) {
+        .Ok(NotificationAdmission.Published { id: 2u64, placement }) => {
+            assert placement is NotificationPlacement.Overlay
+        }
+        _ => assert false
+    }
+    assert center.len() == 1u64
+    assert !center.is_dismissed(key.clone())
+    match center.dismiss(2u64) {
+        .Err(error) => match error {
+            NotificationError.DismissBlocked { id, severity } => {
+                assert id == 2u64
+                assert severity is NotificationSeverity.FaultHazard
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert center.len() == 1u64
+    assert center.perform_action(2u64, NotificationActionKind.Dismiss) is .Err(NotificationError.DismissBlocked {
+        id: 2u64
+        severity: NotificationSeverity.FaultHazard
+    })
+    assert center.dismiss(99u64) is .Err(NotificationError.Missing { id: 99u64 })
+    assert center.clear_dismissal(key.clone()) == false
+
+    let error_item = notifications_test_item(NotificationSeverity.ActionableError, "save_failed", "settings", "Save failed")
+    match center.publish(error_item) {
+        .Ok(NotificationAdmission.Published { id: 3u64, .. }) => ()
+        _ => assert false
+    }
+    match center.dismiss(3u64) {
+        .Ok(_) => ()
+        .Err(_) => assert false
+    }
+    assert center.is_dismissed(NotificationDedupeKey.new(NotificationTopic.Capture, "save_failed", "settings"))
+    assert center.clear_dismissal(NotificationDedupeKey.new(NotificationTopic.Capture, "save_failed", "settings"))
+    assert !center.is_dismissed(NotificationDedupeKey.new(NotificationTopic.Capture, "save_failed", "settings"))
+    center.clear_dismissals()
+    assert center.dismissed_count() == 0u64
+}
+
+test "notification actions request work and only valid actions are offered" {
+    let center = NotificationCenter.new()
+    let item = notifications_test_item(NotificationSeverity.ActionableError, "save_failed", "settings", "Settings weren't saved")
+    assert item.has_action(NotificationActionKind.Retry)
+    assert item.has_action(NotificationActionKind.Settings)
+    assert item.has_action(NotificationActionKind.Details)
+    assert item.has_action(NotificationActionKind.Dismiss)
+    assert !item.has_action(NotificationActionKind.Disarm)
+    assert item.action_descriptors().len() == 4u64
+    match center.publish(item) {
+        .Ok(NotificationAdmission.Published { id: 1u64, .. }) => ()
+        _ => assert false
+    }
+    let full = match center.full_detail(1u64) {
+        .Ok(value) => value
+        .Err(_) => { assert false; return }
+    }
+    assert full.contains("Settings weren't saved")
+    match center.action_descriptors(1u64) {
+        .Ok(descriptors) => assert descriptors.len() == 4u64,
+        .Err(_) => assert false
+    }
+    match center.perform_action(1u64, NotificationActionKind.Retry) {
+        .Ok(NotificationActionOutcome.Requested { id, action }) => {
+            assert id == 1u64
+            assert action is NotificationActionKind.Retry
+        }
+        _ => assert false
+    }
+    assert center.total_actions_requested() == 1u64
+    match center.perform_action(1u64, NotificationActionKind.Reconnect) {
+        .Err(error) => match error {
+            NotificationError.ActionUnavailable { id, action } => {
+                assert id == 1u64
+                assert action is NotificationActionKind.Reconnect
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    match center.perform_action(1u64, NotificationActionKind.Details) {
+        .Ok(NotificationActionOutcome.Requested { id, action }) => {
+            assert id == 1u64
+            assert action is NotificationActionKind.Details
+        }
+        _ => assert false
+    }
+    match center.perform_action(1u64, NotificationActionKind.Dismiss) {
+        .Ok(NotificationActionOutcome.Dismissed { id }) => assert id == 1u64,
+        _ => assert false
+    }
+    assert center.is_empty()
+    assert center.total_dismissed() == 1u64
+    assert center.perform_action(1u64, NotificationActionKind.Retry) is .Err(NotificationError.Missing { id: 1u64 })
+    assert center.full_detail(1u64) is .Err(NotificationError.Missing { id: 1u64 })
+    assert center.action_descriptors(1u64) is .Err(NotificationError.Missing { id: 1u64 })
+
+    let hazard = notifications_test_item(NotificationSeverity.FaultHazard, "shaker_fault", "wavegen", "Shaker output fault")
+    assert hazard.has_action(NotificationActionKind.Disarm)
+    assert hazard.has_action(NotificationActionKind.Details)
+    assert !hazard.has_action(NotificationActionKind.Dismiss)
+    let forced_actions: Vec<NotificationActionKind> = [
+        NotificationActionKind.Dismiss,
+        NotificationActionKind.Retry,
+        NotificationActionKind.Retry,
+        NotificationActionKind.Disarm,
+    ]
+    hazard.set_actions(forced_actions)
+    assert !hazard.has_action(NotificationActionKind.Dismiss)
+    assert hazard.has_action(NotificationActionKind.Retry)
+    assert hazard.has_action(NotificationActionKind.Disarm)
+    assert hazard.actions.len() == 2u64
+    hazard.add_action(NotificationActionKind.Dismiss)
+    assert !hazard.has_action(NotificationActionKind.Dismiss)
+}
+
+test "notification overlay and tray transitions stay pure and never shift layout" {
+    let state = NotificationViewState {}
+    assert !state.is_overlay_open()
+    assert !state.is_tray_open()
+    assert !state.layout_shift()
+    let overlay = state.apply(NotificationViewEvent.ShowOverlay { id: 7u64 })
+    assert overlay.is_overlay_open()
+    assert overlay.overlay_id == .Some(7u64)
+    assert !overlay.is_tray_open()
+    assert !overlay.layout_shift()
+    let tray = overlay.apply(NotificationViewEvent.OpenTray)
+    assert tray.is_tray_open()
+    assert !tray.is_overlay_open()
+    assert !tray.layout_shift()
+    let closed = tray.apply(NotificationViewEvent.Escape)
+    assert !closed.is_tray_open()
+    assert !closed.is_overlay_open()
+    let reopened = closed.apply(NotificationViewEvent.ToggleTray)
+    assert reopened.is_tray_open()
+    let toggled_off = reopened.apply(NotificationViewEvent.ToggleTray)
+    assert !toggled_off.is_tray_open()
+    let overlay_again = toggled_off.apply(NotificationViewEvent.ShowOverlay { id: 9u64 })
+    assert overlay_again.overlay_id == .Some(9u64)
+    let dismissed_other = overlay_again.apply(NotificationViewEvent.NotificationDismissed { id: 8u64 })
+    assert dismissed_other.overlay_id == .Some(9u64)
+    let dismissed_self = overlay_again.apply(NotificationViewEvent.NotificationDismissed { id: 9u64 })
+    assert dismissed_self.overlay_id is .None
+    let cleared = overlay_again.apply(NotificationViewEvent.Clear)
+    assert !cleared.is_overlay_open() && !cleared.is_tray_open()
+    assert !overlay_again.apply(NotificationViewEvent.HideOverlay).is_overlay_open()
+
+    let center = NotificationCenter.new()
+    let status = notifications_test_item(NotificationSeverity.Status, "preview_ready", "preview", "Preview ready")
+    match center.publish(status) {
+        .Ok(NotificationAdmission.Published { id: 1u64, .. }) => ()
+        _ => assert false
+    }
+    let tray_state = notification_view_state_for(center)
+    assert tray_state.is_tray_open() && !tray_state.is_overlay_open()
+    let advisory = notifications_test_item(NotificationSeverity.Advisory, "camera_busy", "camera", "Camera busy")
+    match center.publish(advisory) {
+        .Ok(NotificationAdmission.Published { id: 2u64, .. }) => ()
+        _ => assert false
+    }
+    let overlay_state = notification_view_state_for(center)
+    assert overlay_state.is_overlay_open() && overlay_state.overlay_id == .Some(2u64)
+    assert !overlay_state.is_tray_open()
+    let closed_tray = tray_state.apply(NotificationViewEvent.CloseTray)
+    assert !closed_tray.is_tray_open()
+    assert !tray_state.apply(NotificationViewEvent.Escape).is_tray_open()
+}

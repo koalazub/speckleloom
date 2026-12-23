@@ -234,3 +234,21 @@ test "preview stats account events frames and retained capacity" {
     assert after_second.events_processed == 8u64 && after_second.frames_built == 2u64 && after_second.retained_bytes == 160u64
     p.close()
 }
+
+test "preview getters report truthful dimensions accumulation and sequence" {
+    let p = Preview.new(4u32, 2u32, 25u32)?
+    assert p.width() == 4u32
+    assert p.height() == 2u32
+    assert p.dimensions() == (4u32, 2u32)
+    assert p.accumulation_ms() == 25u32
+    assert p.sequence() == 0u64
+    let out: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    let view: [u8] = out.view_of_mut()
+    let batch: [PreviewEvent; 1] = [PreviewEvent { t_us: 1_000u64, x: 0u32, y: 0u32, on: true }]
+    p.accumulate_batch(1_000u64, batch)?
+    assert p.sequence() == 0u64
+    assert p.render_rgba(mut view)? == 1u64
+    assert p.sequence() == 1u64
+    assert preview_pixel_is(view, 4u64, 0u64, 0u64, PREVIEW_POSITIVE_RGBA)
+    p.close()
+}

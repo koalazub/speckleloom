@@ -606,3 +606,193 @@ test "plot renderer paints labels axes legends strokes and truthful state messag
     assert invalid_view.decl.canvases.len() >= 1u64
     assert invalid_view.decl.strokes.len() == 0u64
 }
+
+test "activity timeline carries ON OFF bins overlay metadata and cursor readouts" {
+    let bins: Vec<PlotActivityBin> = []
+    bins.push(PlotActivityBin {
+        start_us: 1_000u64
+        count: 5u64
+        on_count: 3u64
+        off_count: 2u64
+        end_us_exclusive: Option.Some(2_000u64)
+    })
+    bins.push(PlotActivityBin {
+        start_us: 2_000u64
+        count: 4u64
+        on_count: 1u64
+        off_count: 3u64
+        end_us_exclusive: Option.Some(3_000u64)
+    })
+    let range = match PlotTimeSpan.new(1_200u64, 2_500u64) {
+        .Some(value) => value
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert range.span_us() == 1_300u64
+    assert range.contains(1_500u64) && !range.contains(2_500u64)
+    assert PlotTimeSpan.new(100u64, 100u64) is .None
+    let series = PlotActivitySeries {
+        bins: move bins
+        provenance: PlotProvenance.Replay
+        cursor_us: Option.Some(1_500u64)
+        range_overlay: Option.Some(range)
+        has_polarity_data: true
+    }
+    assert series.bin_count() == 2u64
+    assert series.total_count() == 9u64
+    assert series.total_on_count() == 4u64
+    assert series.total_off_count() == 5u64
+    assert series.has_polarity_breakdown()
+    let model = activity_timeline_plot(series)
+    model.validate()?
+    assert model.kind is PlotKind.ActivityTimeline
+    assert model.state is PlotState.Ready
+    assert model.provenance is PlotProvenance.Replay
+    assert model.cursor_us == Option.Some(1_500u64)
+    assert model.range_overlay == Option.Some(range)
+    assert model.series.len() == 2u64
+    let .Some(on_series) = model.series.get_view(0u64) else { assert false; return }
+    let .Some(off_series) = model.series.get_view(1u64) else { assert false; return }
+    assert on_series.label == "ON events per bin"
+    assert off_series.label == "OFF events per bin"
+    match on_series.samples.get_view(0u64) {
+        .Some(first) => assert first.x == 1.0 && first.y == 3.0,
+        .None => assert false,
+    }
+    match on_series.samples.get_view(1u64) {
+        .Some(second) => assert second.x == 2.0 && second.y == 1.0,
+        .None => assert false,
+    }
+    match off_series.samples.get_view(0u64) {
+        .Some(first) => assert first.x == 1.0 && first.y == 2.0,
+        .None => assert false,
+    }
+    match off_series.samples.get_view(1u64) {
+        .Some(second) => assert second.x == 2.0 && second.y == 3.0,
+        .None => assert false,
+    }
+    assert plot_test_has_legend(model, "ON events per bin")
+    assert plot_test_has_legend(model, "OFF events per bin")
+    assert !plot_test_has_legend(model, "Events per bin")
+
+    let readout = series.cursor_readout(1_500u64)
+    match readout {
+        .Value { readout: value } => {
+            assert value.cursor_us == 1_500u64 && value.bin_start_us == 1_000u64
+            assert value.total_count == 5u64
+            assert value.on_count == Option.Some(3u64)
+            assert value.off_count == Option.Some(2u64)
+        }
+        .Unavailable { .. } => assert false,
+    }
+    let label = readout.label()
+    assert label.contains("1.500 ms")
+    assert label.contains("5 events")
+    assert label.contains("ON 3")
+    assert label.contains("OFF 2")
+    match series.cursor_readout(2_500u64) {
+        .Value { readout: value } => {
+            assert value.bin_start_us == 2_000u64
+            assert value.total_count == 4u64
+            assert value.on_count == Option.Some(1u64)
+            assert value.off_count == Option.Some(3u64)
+        }
+        .Unavailable { .. } => assert false,
+    }
+    let before = series.cursor_readout(500u64)
+    match before {
+        .Unavailable { reason } => assert reason is .CursorOutsideData,
+        .Value { .. } => assert false,
+    }
+    assert before.label().contains("Unavailable")
+    match series.cursor_readout(3_000u64) {
+        .Unavailable { reason } => assert reason is .CursorOutsideData,
+        .Value { .. } => assert false,
+    }
+
+    let nearest = model.cursor_value_readout(0u64)
+    match nearest {
+        .Value { series_index, label, sensor_time_us, value } => {
+            assert series_index == 0u64
+            assert label == "ON events per bin"
+            assert sensor_time_us == 1_000u64
+            assert value == 3.0
+        }
+        .Unavailable { .. } => assert false,
+    }
+    let missing_series = model.cursor_value_readout(4u64)
+    match missing_series {
+        .Unavailable { reason } => assert reason is .SeriesUnavailable,
+        .Value { .. } => assert false,
+    }
+    model.cursor_us = Option.None
+    match model.cursor_value_readout(0u64) {
+        .Unavailable { reason } => assert reason is .CursorUnset,
+        .Value { .. } => assert false,
+    }
+
+    let buckets: Vec<ActivityBucket> = [
+        ActivityBucket { bucket_index: 0u64, on_count: 2u64, off_count: 1u64 },
+        ActivityBucket { bucket_index: 1u64, on_count: 0u64, off_count: 3u64 },
+        ActivityBucket { bucket_index: 2u64, on_count: 4u64, off_count: 4u64 },
+    ]
+    let from_bins = plot_activity_series_from_bins(buckets, 1_000u64, 4_000u64, PlotProvenance.Synthetic)
+    assert from_bins.has_polarity_breakdown()
+    assert from_bins.bin_count() == 3u64
+    assert from_bins.provenance is PlotProvenance.Synthetic
+    assert from_bins.total_on_count() == 6u64
+    assert from_bins.total_off_count() == 8u64
+    assert from_bins.total_count() == 14u64
+    let .Some(first_bucket_bin) = from_bins.bins.get_cloned(0u64) else { assert false; return }
+    let .Some(last_bucket_bin) = from_bins.bins.get_cloned(2u64) else { assert false; return }
+    assert first_bucket_bin.start_us == 1_000u64
+    assert first_bucket_bin.count == 3u64
+    assert first_bucket_bin.on_count == 2u64 && first_bucket_bin.off_count == 1u64
+    assert first_bucket_bin.end_us_exclusive == Option.Some(2_000u64)
+    assert last_bucket_bin.start_us == 3_000u64
+    assert last_bucket_bin.end_us_exclusive == Option.Some(4_001u64)
+    match from_bins.cursor_readout(2_200u64) {
+        .Value { readout: value } => {
+            assert value.total_count == 3u64
+            assert value.on_count == Option.Some(0u64)
+            assert value.off_count == Option.Some(3u64)
+        }
+        .Unavailable { .. } => assert false,
+    }
+    let from_bins_model = activity_timeline_plot(from_bins)
+    from_bins_model.validate()?
+    assert from_bins_model.provenance is PlotProvenance.Synthetic
+    assert from_bins_model.series.len() == 2u64
+
+    let legacy_bins: Vec<PlotActivityBin> = []
+    legacy_bins.push(PlotActivityBin { start_us: 0u64, count: 2u64 })
+    legacy_bins.push(PlotActivityBin { start_us: 1_000u64, count: 5u64 })
+    let legacy = PlotActivitySeries { bins: legacy_bins, provenance: PlotProvenance.Live }
+    assert !legacy.has_polarity_breakdown()
+    match legacy.cursor_readout(1_500u64) {
+        .Value { readout: value } => {
+            assert value.total_count == 5u64
+            assert value.on_count is .None
+            assert value.off_count is .None
+            let legacy_readout = PlotActivityReadout.Value { readout: value }
+            let legacy_label = legacy_readout.label()
+            assert legacy_label.contains("5 events")
+            assert legacy_label.contains("ON/OFF unavailable")
+            assert !legacy_label.contains("ON 0")
+        }
+        .Unavailable { .. } => assert false,
+    }
+    let empty_series = PlotActivitySeries { bins: Vec.new<PlotActivityBin>(), provenance: PlotProvenance.Replay }
+    match empty_series.cursor_readout(100u64) {
+        .Unavailable { reason } => assert reason is .NoData,
+        .Value { .. } => assert false,
+    }
+    let empty_model = activity_timeline_plot(empty_series)
+    empty_model.validate()?
+    match empty_model.cursor_value_readout(0u64) {
+        .Unavailable { reason } => assert reason is .StateUnavailable,
+        .Value { .. } => assert false,
+    }
+}

@@ -8,24 +8,8 @@ priv fn msg_replay_ui(move msg: ReplayUiMsg) -> Msg {
     Msg.ReplayUi(move msg)
 }
 
-priv fn pane_disabled_button(mut v: ui.View<Msg>, key: str, label: str, reason: str, theme: ui.Theme, rem: f32) {
-    let style = v.style(ui.Style {
-        bg: .Some(control_fill(theme))
-        border_w: rem * CONTROL_BORDER_WIDTH_REM
-        border: .Some(boundary_color(theme))
-        radius: rem * CONTROL_RADIUS_REM
-        pad: ui.Insets.xy(rem * CONTROL_PAD_X_REM, rem * CONTROL_PAD_Y_REM)
-        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_MEDIUM)
-        color: .Some(muted_color(theme))
-    })
-    let label_style = v.style(ui.Style {
-        color: .Some(muted_color(theme))
-        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_MEDIUM)
-    })
-    v.row(key, ui.Box { w: .Hug, h: .Hug, style }, |mut v| {
-        v.describe(ui.DISABLED, reason)
-        v.text_box("disabled-label", label, .Hug, .Hug, label_style)
-    })
+priv fn replay_tab_msg(tab: InteractiveReplayTab) -> Msg {
+    Msg.Interactive(InteractiveMsg.Replay(InteractiveReplayMsg.SelectTab(tab)))
 }
 
 pub fn draw_surface_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
@@ -39,7 +23,7 @@ pub fn draw_surface_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem:
         ShellSurface.RecordingContext => draw_recording_context_interactive(mut v, interactive, theme, rem, stacked, wrap_interactive_pane)
         ShellSurface.Provenance => draw_provenance_interactive(mut v, interactive, theme, rem, stacked, wrap_interactive_pane)
         ShellSurface.About => draw_about_interactive(mut v, interactive, theme, rem, stacked, wrap_interactive_pane)
-        ShellSurface.Replay => draw_replay_surface(mut v, s, interactive, theme, rem, stacked)
+        ShellSurface.Replay => draw_replay_surface(mut v, s, interactive, theme, rem, stacked, decision)
         ShellSurface.Capture => ()
     }
 }
@@ -57,119 +41,24 @@ priv fn replay_tab_key(tab: InteractiveReplayTab) -> str {
     }
 }
 
-priv fn draw_replay_transport(mut v: ui.View<Msg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
-    let timecode_editing = model.timecode_mode.is_editing()
-    v.col("replay-ui", ui.Box { w: .Fill, h: .Hug, gap: rem * PANE_GAP_REM }, |mut v| {
-        interactive_header_pane(
-            mut v,
-            "replay-ui-header",
-            "Playback",
-            "",
-            HardwareState.Unavailable,
-            theme,
-            rem,
-            |mut _v| {},
-        )
-        interactive_section_pane(mut v, "replay-transport-pane", "Transport", "", theme, rem, |mut v| {
-            interactive_value_row(mut v, "replay-source", "Source", model.source_label(), theme, rem)
-            interactive_value_row(mut v, "replay-phase", "State", model.phase_label(), theme, rem)
-            interactive_value_row(mut v, "replay-duration", "Duration", model.duration_label(), theme, rem)
-            interactive_value_row(mut v, "replay-timecode", "Timecode", model.timecode_display(), theme, rem)
-            if timecode_editing {
-                let spec = interactive_field_spec(mut v, "replay-timecode-input", theme, rem)
-                v.text_field("replay-timecode-input", "Replay timecode", model.timecode_field, spec, |move change| msg_replay_ui(ReplayUiMsg.TimecodeChanged { change: move change }))
-                let error = model.timecode_error_text()
-                if error.len() > 0u64 {
-                    v.text_box("replay-timecode-error", error, .Fill, .Hug, interactive_body_style(mut v, theme, rem))
-                }
-                v.row("replay-timecode-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
-                    interactive_button(mut v, "replay-timecode-commit", "Apply", theme, rem, msg_replay_ui(ReplayUiMsg.CommitTimecodeEdit))
-                    interactive_button(mut v, "replay-timecode-cancel", "Cancel", theme, rem, msg_replay_ui(ReplayUiMsg.CancelTimecodeEdit))
-                })
-            } else if replay_ui_timecode_editable(model) {
-                interactive_button(mut v, "replay-timecode", model.timecode_button_label(), theme, rem, msg_replay_ui(ReplayUiMsg.BeginTimecodeEdit))
-            } else {
-                pane_disabled_button(mut v, "replay-timecode", "Edit replay timecode", "Open a recording to edit the timecode.", theme, rem)
-            }
-            if replay_ui_scrubber_enabled(model) {
-                v.row("replay-scrub-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
-                    interactive_button(mut v, "replay-scrub-back", "Back 1 s", theme, rem, msg_replay_ui(ReplayUiMsg.ScrubStep { forward: false }))
-                    interactive_button(mut v, "replay-scrub-forward", "Forward 1 s", theme, rem, msg_replay_ui(ReplayUiMsg.ScrubStep { forward: true }))
-                })
-            } else {
-                v.row("replay-scrub-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
-                    pane_disabled_button(mut v, "replay-scrub-back", "Back 1 s", "Open a recording to scrub.", theme, rem)
-                    pane_disabled_button(mut v, "replay-scrub-forward", "Forward 1 s", "Open a recording to scrub.", theme, rem)
-                })
-            }
-            v.row("replay-controls-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
-                let primary = model.primary_transport()
-                if replay_ui_primary_enabled(model) {
-                    interactive_button(mut v, "replay-primary", primary.visible_label(), theme, rem, msg_replay_ui(ReplayUiMsg.Transport(primary)))
-                } else {
-                    pane_disabled_button(mut v, "replay-primary", ReplayUiTransportAction.Play.visible_label(), "Open a recording to play it.", theme, rem)
-                }
-                if replay_ui_step_enabled(model) {
-                    interactive_button(mut v, "replay-step", ReplayUiTransportAction.Step.visible_label(), theme, rem, msg_replay_ui(ReplayUiMsg.Transport(ReplayUiTransportAction.Step)))
-                } else {
-                    pane_disabled_button(mut v, "replay-step", ReplayUiTransportAction.Step.visible_label(), "Open a recording to step through events.", theme, rem)
-                }
-                if replay_ui_range_enabled(model) {
-                    interactive_button(mut v, "replay-set-in", ReplayUiTransportAction.SetIn.visible_label(), theme, rem, msg_replay_ui(ReplayUiMsg.Transport(ReplayUiTransportAction.SetIn)))
-                    interactive_button(mut v, "replay-set-out", ReplayUiTransportAction.SetOut.visible_label(), theme, rem, msg_replay_ui(ReplayUiMsg.Transport(ReplayUiTransportAction.SetOut)))
-                } else {
-                    pane_disabled_button(mut v, "replay-set-in", ReplayUiTransportAction.SetIn.visible_label(), "Open a recording to set a loop range.", theme, rem)
-                    pane_disabled_button(mut v, "replay-set-out", ReplayUiTransportAction.SetOut.visible_label(), "Open a recording to set a loop range.", theme, rem)
-                }
-            })
-            v.row("replay-range-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
-                if replay_ui_loop_toggle_enabled(model) {
-                    interactive_toggle_button(mut v, "replay-loop", model.loop_toggle_label(), model.loop_enabled, theme, rem, msg_replay_ui(ReplayUiMsg.ToggleLoop))
-                } else {
-                    pane_disabled_button(mut v, "replay-loop", model.loop_toggle_label(), "Set a loop range first.", theme, rem)
-                }
-                if replay_ui_clear_range_enabled(model) {
-                    interactive_button(mut v, "replay-clear-range", "Clear loop", theme, rem, msg_replay_ui(ReplayUiMsg.ClearRange))
-                } else {
-                    pane_disabled_button(mut v, "replay-clear-range", "Clear loop", "No loop range is set.", theme, rem)
-                }
-            })
-            interactive_value_row(mut v, "replay-range-summary", "Range", model.range_label(), theme, rem)
-            interactive_value_row(mut v, "replay-rate", "Playback rate", model.rate_label(), theme, rem)
-            v.row("replay-rate-choices", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
-                let enabled = replay_ui_rate_enabled(model)
-                for rate in replay_ui_rates() {
-                    if enabled {
-                        interactive_selected_button(mut v, rate.button_key(), rate.label(), replay_ui_rate_selected(model, rate), theme, rem, msg_replay_ui(ReplayUiMsg.SelectRate(rate)))
-                    } else {
-                        pane_disabled_button(mut v, rate.button_key(), rate.label(), "Open a recording to change playback rate.", theme, rem)
-                    }
-                }
-            })
-            interactive_value_row(mut v, "replay-filters", "Filters", model.filter_summary(), theme, rem)
-            if model.filters.len() > 0u64 {
-                if replay_ui_bypass_enabled(model) {
-                    interactive_toggle_button(mut v, "replay-filter-bypass", model.bypass_toggle_label(), model.filters_bypassed, theme, rem, msg_replay_ui(ReplayUiMsg.ToggleBypass))
-                } else {
-                    pane_disabled_button(mut v, "replay-filter-bypass", model.bypass_toggle_label(), "Open a recording to use filters.", theme, rem)
-                }
-                for i in 0..model.filters.len() {
-                    let .Some(entry) = model.filters.get_cloned(i) else {
-                        continue
-                    }
-                    v.col_at("replay-filter", i, ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
-                        interactive_value_row(mut v, "summary", "${i + 1}. ${replay_ui_filter_kind_label(entry.kind())}", replay_ui_filter_entry_summary(entry), theme, rem)
-                        if replay_ui_filter_toggle_enabled(model) {
-                            interactive_toggle_button(mut v, "toggle", replay_ui_filter_toggle_label(i, entry), entry.enabled, theme, rem, msg_replay_ui(ReplayUiMsg.ToggleFilter(i)))
-                        } else {
-                            pane_disabled_button(mut v, "toggle", replay_ui_filter_toggle_label(i, entry), "Open a recording to use filters.", theme, rem)
-                        }
-                    })
-                }
-            }
-            interactive_value_row(mut v, "replay-export-label", "Export", "Not available yet", theme, rem)
-        })
-    })
+priv fn replay_tab_button(
+    mut v: ui.View<Msg>,
+    label: str,
+    selected: bool,
+    theme: ui.Theme,
+    rem: f32,
+    tab: InteractiveReplayTab,
+) {
+    let key = replay_tab_key(tab)
+    interactive_selected_button(mut v, key, label, selected, theme, rem, replay_tab_msg(tab))
+    v.on_key(ui.KeyIn.Space, ui.Mods {}, replay_tab_msg(tab))
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, replay_tab_msg(tab))
+}
+
+priv fn replay_open_button(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) {
+    interactive_button(mut v, "replay-open", "Open Recording…", theme, rem, msg_replay(InteractiveReplayMsg.RequestOpen))
+    v.on_key(ui.KeyIn.Space, ui.Mods {}, msg_replay(InteractiveReplayMsg.RequestOpen))
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, msg_replay(InteractiveReplayMsg.RequestOpen))
 }
 
 priv fn replay_session_metadata_available(s: AppState) -> bool {
@@ -187,87 +76,105 @@ priv fn draw_replay_section_content(
         InteractiveReplayTab.Controls => {
             interactive_section_pane(mut v, "replay-controls-pane", "Recording", "", theme, rem, |mut v| {
                 interactive_value_row(mut v, "replay-controls-data", "Replay data", s.replay_controls_state.label(), theme, rem)
-                if !replay_session_metadata_available(s) {
-                    v.text_box("replay-empty-hint", "Open a recording to load playback.", .Fill, .Hug, interactive_body_style(mut v, theme, rem))
-                    interactive_button(mut v, "replay-controls-open", "Choose recording", theme, rem, msg_replay(InteractiveReplayMsg.RequestOpen))
-                    return
-                }
-                interactive_value_row_tone(mut v, "replay-status", "Replay status", interactive.replay.failure.message(), theme, rem, interactive_replay_failure_tone(interactive.replay.failure))
-                interactive_value_row(mut v, "replay-session-file", "File", s.replay_session.metadata.source_path, theme, rem)
-                interactive_value_row(mut v, "replay-session-geometry", "Geometry", s.replay_session.metadata.geometry_label(), theme, rem)
-                interactive_value_row(mut v, "replay-session-events", "Events and triggers", s.replay_session.metadata.event_summary(), theme, rem)
-                interactive_value_row(mut v, "replay-session-storage", "Chunks and bytes", s.replay_session.metadata.storage_summary(), theme, rem)
-                if s.replay_ui.phase.is_interactive() && s.replay_ui.bounds is .Some(_) {
-                    interactive_button(mut v, "replay-reset", "Reset replay", theme, rem, msg_replay_ui(ReplayUiMsg.Reset))
+                if replay_session_metadata_available(s) {
+                    let model = s.replay_ui.clone()
+                    interactive_value_row_tone(mut v, "replay-status", "Replay status", interactive.replay.failure.message(), theme, rem, interactive_replay_failure_tone(interactive.replay.failure))
+                    interactive_value_row(mut v, "replay-session-file", "File", s.replay_session.metadata.source_path, theme, rem)
+                    interactive_value_row(mut v, "replay-session-geometry", "Geometry", s.replay_session.metadata.geometry_label(), theme, rem)
+                    interactive_value_row(mut v, "replay-session-events", "Events and triggers", s.replay_session.metadata.event_summary(), theme, rem)
+                    interactive_value_row(mut v, "replay-session-storage", "Chunks and bytes", s.replay_session.metadata.storage_summary(), theme, rem)
+                    interactive_value_row(mut v, "replay-session-rate", "Playback rate", model.rate_label(), theme, rem)
+                    interactive_value_row(mut v, "replay-session-range", "Loop range", model.range_label(), theme, rem)
+                    interactive_value_row(mut v, "replay-session-loop", "Loop playback", model.loop_label(), theme, rem)
                 } else {
-                    pane_disabled_button(mut v, "replay-reset", "Reset replay", "Open a recording first.", theme, rem)
-                }
-                match interactive.replay.transport {
-                    ReplayTransportLifecycle.Unloaded => pane_disabled_button(mut v, "replay-unload", "Unload replay", "No recording is loaded.", theme, rem),
-                    _ => interactive_button(mut v, "replay-unload", "Unload replay", theme, rem, msg_replay(InteractiveReplayMsg.Unload)),
+                    v.text_box("replay-empty-hint", "Open a recording to load playback.", .Fill, .Hug, interactive_body_style(mut v, theme, rem))
                 }
             })
         }
         InteractiveReplayTab.Timeline => {
+            let model = s.replay_ui.clone()
+            let metadata_available = replay_session_metadata_available(s)
+            let activity_bins: [ActivityBucket] = match s.replay_session.state {
+                .Loaded | .Empty => s.replay_session.metadata.activity_bins.view_of(),
+                _ => [],
+            }
+            let activity_available = s.replay_session.is_loaded()
+            let activity_summary = if metadata_available { s.replay_plots.activity_readout.label() } else { "" }
             interactive_section_pane(mut v, "replay-timeline-pane", "Timeline", "", theme, rem, |mut v| {
                 interactive_value_row(mut v, "replay-timeline-data", "Timeline data", s.replay_timeline_state.label(), theme, rem)
-                if !replay_session_metadata_available(s) {
+                if metadata_available {
+                    interactive_value_row(mut v, "replay-timeline-range", "Sensor range", interactive.replay.timeline.label(), theme, rem)
+                    interactive_value_row(mut v, "replay-timeline-cursor", "Cursor", interactive.replay.cursor.label(), theme, rem)
+                    interactive_value_row(mut v, "replay-timeline-bins", "Activity bins", s.replay_plots.activity_readout.label(), theme, rem)
+                    interactive_value_row(mut v, "replay-timeline-selection", "Selection", interactive_replay_selection_range_label(interactive.replay.selection), theme, rem)
+                    draw_plot_model(mut v, "replay-activity-plot", s.replay_plots.activity, theme, rem)
+                } else {
                     v.text_box("replay-timeline-empty", "Open a recording to view activity over time.", .Fill, .Hug, interactive_body_style(mut v, theme, rem))
-                    interactive_button(mut v, "replay-timeline-open", "Choose recording", theme, rem, msg_replay(InteractiveReplayMsg.RequestOpen))
-                    return
                 }
-                interactive_value_row(mut v, "replay-timeline-range", "Sensor range", interactive.replay.timeline.label(), theme, rem)
-                interactive_value_row(mut v, "replay-timeline-cursor", "Cursor", interactive.replay.cursor.label(), theme, rem)
-                interactive_value_row(mut v, "replay-timeline-bins", "Activity bins", s.replay_plots.activity_readout.label(), theme, rem)
-                interactive_value_row(mut v, "replay-timeline-selection", "Selection", interactive_replay_selection_range_label(interactive.replay.selection), theme, rem)
-                interactive_button(mut v, "replay-timeline-open", "Choose recording", theme, rem, msg_replay(InteractiveReplayMsg.RequestOpen))
-                draw_plot_model(mut v, "replay-activity-plot", s.replay_plots.activity, theme, rem)
+                draw_replay_activity_timeline(model, activity_bins, activity_available, activity_summary, theme, mut v, msg_replay_ui)
             })
         }
         InteractiveReplayTab.Needle => {
             interactive_section_pane(mut v, "replay-needle-pane", "Needle", "", theme, rem, |mut v| {
                 interactive_value_row(mut v, "replay-needle-data", "LVDT data", s.replay_needle_state.label(), theme, rem)
-                if !replay_session_metadata_available(s) {
+                if replay_session_metadata_available(s) {
+                    let readout = s.replay_plots.needle_readout
+                    interactive_value_row(mut v, "replay-needle-position", "Needle position", readout.position_label, theme, rem)
+                    interactive_value_row(mut v, "replay-needle-voltage", "LVDT voltage", readout.voltage_label, theme, rem)
+                    interactive_value_row(mut v, "replay-needle-calibration", "Calibration", readout.calibration_label, theme, rem)
+                    interactive_value_row(mut v, "replay-needle-limits", "Soft limits", readout.limits_label, theme, rem)
+                    v.text_box("replay-needle-provenance", "${readout.provenance_label} · ${readout.caveat}", .Fill, .Hug, interactive_body_style(mut v, theme, rem))
+                    draw_plot_model(mut v, "replay-needle-displacement-plot", s.replay_plots.needle_displacement, theme, rem)
+                    draw_plot_model(mut v, "replay-needle-voltage-plot", s.replay_plots.needle_voltage, theme, rem)
+                } else {
                     v.text_box("replay-needle-empty", "Open a recording to view needle movement.", .Fill, .Hug, interactive_body_style(mut v, theme, rem))
-                    return
                 }
-                let readout = s.replay_plots.needle_readout
-                interactive_value_row(mut v, "replay-needle-position", "Needle position", readout.position_label, theme, rem)
-                interactive_value_row(mut v, "replay-needle-voltage", "LVDT voltage", readout.voltage_label, theme, rem)
-                interactive_value_row(mut v, "replay-needle-calibration", "Calibration", readout.calibration_label, theme, rem)
-                interactive_value_row(mut v, "replay-needle-limits", "Soft limits", readout.limits_label, theme, rem)
-                v.text_box("replay-needle-provenance", "${readout.provenance_label} · ${readout.caveat}", .Fill, .Hug, interactive_body_style(mut v, theme, rem))
-                draw_plot_model(mut v, "replay-needle-displacement-plot", s.replay_plots.needle_displacement, theme, rem)
-                draw_plot_model(mut v, "replay-needle-voltage-plot", s.replay_plots.needle_voltage, theme, rem)
             })
         }
         InteractiveReplayTab.Piezo => {
             interactive_section_pane(mut v, "replay-piezo-pane", "Piezo", "", theme, rem, |mut v| {
                 interactive_value_row(mut v, "replay-piezo-data", "Contact data", s.replay_piezo_state.label(), theme, rem)
-                if !replay_session_metadata_available(s) {
-                    v.text_box("replay-piezo-empty", "Open a recording to view contact data.", .Fill, .Hug, interactive_body_style(mut v, theme, rem))
-                    return
-                }
-                let readout = s.replay_plots.piezo_readout
-                interactive_value_row(mut v, "replay-piezo-signal", "Piezo signal", readout.signal_label, theme, rem)
-                interactive_value_row(mut v, "replay-piezo-contact", "Contact state", readout.contact_label, theme, rem)
-                interactive_value_row(mut v, "replay-piezo-onsets", "Onsets", readout.onsets_label, theme, rem)
-                interactive_value_row(mut v, "replay-piezo-selection", "Selection", interactive.replay.piezo_selection.label(), theme, rem)
-                v.text_box("replay-piezo-provenance", "${readout.provenance_label} · ${readout.caveat}", .Fill, .Hug, interactive_body_style(mut v, theme, rem))
-                draw_plot_model(mut v, "replay-piezo-contact-plot", s.replay_plots.piezo_contact, theme, rem)
-                if interactive_selection_can_clear(interactive.replay.piezo_selection) {
-                    interactive_button(mut v, "replay-piezo-clear", "Clear selection", theme, rem, msg_replay(InteractiveReplayMsg.ClearPiezoSelection))
+                if replay_session_metadata_available(s) {
+                    let readout = s.replay_plots.piezo_readout
+                    interactive_value_row(mut v, "replay-piezo-signal", "Piezo signal", readout.signal_label, theme, rem)
+                    interactive_value_row(mut v, "replay-piezo-contact", "Contact state", readout.contact_label, theme, rem)
+                    interactive_value_row(mut v, "replay-piezo-onsets", "Onsets", readout.onsets_label, theme, rem)
+                    interactive_value_row(mut v, "replay-piezo-selection", "Selection", interactive.replay.piezo_selection.label(), theme, rem)
+                    v.text_box("replay-piezo-provenance", "${readout.provenance_label} · ${readout.caveat}", .Fill, .Hug, interactive_body_style(mut v, theme, rem))
+                    draw_plot_model(mut v, "replay-piezo-contact-plot", s.replay_plots.piezo_contact, theme, rem)
+                    if interactive_selection_can_clear(interactive.replay.piezo_selection) {
+                        interactive_button(mut v, "replay-piezo-clear", "Clear selection", theme, rem, msg_replay(InteractiveReplayMsg.ClearPiezoSelection))
+                        v.on_key(ui.KeyIn.Space, ui.Mods {}, msg_replay(InteractiveReplayMsg.ClearPiezoSelection))
+                        v.on_key(ui.KeyIn.Enter, ui.Mods {}, msg_replay(InteractiveReplayMsg.ClearPiezoSelection))
+                    } else {
+                        interactive_disabled_button(mut v, "replay-piezo-clear", "Clear selection", "No piezo selection is active.", theme, rem)
+                    }
                 } else {
-                    pane_disabled_button(mut v, "replay-piezo-clear", "Clear selection", "No piezo selection is active.", theme, rem)
+                    v.text_box("replay-piezo-empty", "Open a recording to view contact data.", .Fill, .Hug, interactive_body_style(mut v, theme, rem))
                 }
             })
         }
     }
 }
 
-priv fn draw_replay_surface(mut v: ui.View<Msg>, s: AppState, interactive: InteractiveState, theme: ui.Theme, rem: f32, stacked: bool) {
+priv fn draw_replay_surface(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    interactive: InteractiveState,
+    theme: ui.Theme,
+    rem: f32,
+    stacked: bool,
+    decision: ShellLayoutDecision,
+) {
     let model = s.replay_ui.clone()
     let section = interactive.replay.section
+    let available_width = if stacked { decision.left_width_pts } else { decision.centre_width_pts }
+    let activity_bins: [ActivityBucket] = match s.replay_session.state {
+        .Loaded | .Empty => s.replay_session.metadata.activity_bins.view_of(),
+        _ => [],
+    }
+    let activity_available = s.replay_session.is_loaded()
+    let activity_summary = if replay_session_metadata_available(s) { s.replay_plots.activity_readout.label() } else { "" }
     v.col("replay-surface", ui.Box { w: .Fill, h: interactive_surface_height(stacked), gap: rem * PANE_GAP_REM }, |mut v| {
         interactive_header_pane(
             mut v,
@@ -278,16 +185,19 @@ priv fn draw_replay_surface(mut v: ui.View<Msg>, s: AppState, interactive: Inter
             theme,
             rem,
             |mut v| {
-                v.row("replay-tabs", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
-                    interactive_selected_button(mut v, replay_tab_key(InteractiveReplayTab.Controls), "Controls", section is .Controls, theme, rem, msg_replay(InteractiveReplayMsg.SelectTab(InteractiveReplayTab.Controls)))
-                    interactive_selected_button(mut v, replay_tab_key(InteractiveReplayTab.Timeline), "Timeline", section is .Timeline, theme, rem, msg_replay(InteractiveReplayMsg.SelectTab(InteractiveReplayTab.Timeline)))
-                    interactive_selected_button(mut v, replay_tab_key(InteractiveReplayTab.Needle), "Needle", section is .Needle, theme, rem, msg_replay(InteractiveReplayMsg.SelectTab(InteractiveReplayTab.Needle)))
-                    interactive_selected_button(mut v, replay_tab_key(InteractiveReplayTab.Piezo), "Piezo", section is .Piezo, theme, rem, msg_replay(InteractiveReplayMsg.SelectTab(InteractiveReplayTab.Piezo)))
+                v.row("replay-tabs", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+                    replay_tab_button(mut v, "Controls", section is .Controls, theme, rem, InteractiveReplayTab.Controls)
+                    replay_tab_button(mut v, "Timeline", section is .Timeline, theme, rem, InteractiveReplayTab.Timeline)
+                    replay_tab_button(mut v, "Needle", section is .Needle, theme, rem, InteractiveReplayTab.Needle)
+                    replay_tab_button(mut v, "Piezo", section is .Piezo, theme, rem, InteractiveReplayTab.Piezo)
+                    v.space()
+                    replay_open_button(mut v, theme, rem)
                 })
             },
         )
         interactive_scroll_region(mut v, "replay-content", stacked, rem, |mut v| {
-            draw_replay_transport(mut v, model, theme, rem)
+            draw_replay_preview(mut v, s, theme, rem, available_width)
+            draw_replay_ui_with(model, activity_bins, activity_available, activity_summary, theme, mut v, msg_replay_ui)
             draw_replay_section_content(mut v, s, interactive, theme, rem)
         })
     })

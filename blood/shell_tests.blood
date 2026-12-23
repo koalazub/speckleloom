@@ -403,9 +403,10 @@ test "replay pane navigates controls, timeline, needle and piezo without fabrica
     let tabs = replay.child("replay-header").child("replay-tabs")
     let content = replay.child("replay-content")
     assert w.rect_of(replay) is .Some(_)
+    assert w.rect_of(content.child("preview-pane")) is .Some(_)
     assert w.rect_of(content.child("replay-controls-pane")) is .Some(_)
     assert w.rect_of(content.child("replay-ui")) is .Some(_)
-    let primary = content.child("replay-ui").child("replay-transport-pane").child("replay-controls-actions").child("replay-primary")
+    let primary = content.child("replay-ui").child("replay-transport").child("replay-controls").child("replay-primary")
     let .Some(primary_sem) = w.a11y.node(primary) else { assert false; return }
     assert (primary_sem.flags & ui.DISABLED) != 0u8
     assert primary_sem.value_len > 0u32
@@ -415,6 +416,7 @@ test "replay pane navigates controls, timeline, needle and piezo without fabrica
     let _ = w.step_with(st, mut sh, text, draw)
     assert w.rect_of(content.child("replay-controls-pane")) is .None
     assert w.rect_of(content.child("replay-timeline-pane")) is .Some(_)
+    assert w.rect_of(content.child("replay-timeline-pane").child("replay-detail-timeline").child("replay-scrubber").child("action")) is .Some(_)
 
     w.input_with(mut st, ui.Input.Activate { id: tabs.child("replay-tab-needle") }, draw, on)
     assert st.replay_section is .Needle && !st.show_notice
@@ -1095,8 +1097,10 @@ test "replay transport updates replay_ui model and supervisor state with confirm
     let text = ui.OutlineText { advance: 8.5 }
     let _ = w.step_with(st, mut sh, text, draw)
     let body = ui.key("capture-root").child("capture-shell").child("capture-body")
-    let transport = body.child("replay-surface").child("replay-content").child("replay-ui").child("replay-transport-pane")
-    let primary = transport.child("replay-controls-actions").child("replay-primary")
+    let content = body.child("replay-surface").child("replay-content")
+    let replay_ui_path = content.child("replay-ui")
+    let transport = replay_ui_path.child("replay-transport")
+    let primary = transport.child("replay-controls").child("replay-primary")
     let .Some(primary_rect) = w.rect_of(primary) else { assert false; return }
     assert primary_rect.h >= 24.0
     w.input_with(mut st, ui.Input.Activate { id: primary }, draw, on)
@@ -1104,7 +1108,13 @@ test "replay transport updates replay_ui model and supervisor state with confirm
     assert st.runtime.replay is ReplayTransportLifecycle.Playing { generation: 1u64 }
     assert !st.show_notice
     let _ = w.step_with(st, mut sh, text, draw)
-    let half = transport.child("replay-rate-choices").child("replay-rate-half")
+    let preview = content.child("preview-pane")
+    let .Some(preview_rect) = w.rect_of(preview) else { assert false; return }
+    w.input_with(mut st, ui.Input.Wheel { x: preview_rect.x + preview_rect.w * 0.5, y: preview_rect.y + preview_rect.h * 0.5, dy: 320.0, dx: 0.0, precise: false }, draw, on)
+    assert w.scroll_of(content) > 0.0
+    w.invalidate()
+    let _ = w.step_with(st, mut sh, text, draw)
+    let half = replay_ui_path.child("replay-rate").child("replay-rate-choices").child("replay-rate-half")
     assert w.rect_of(half) is .Some(_)
     w.input_with(mut st, ui.Input.Activate { id: half }, draw, on)
     assert st.replay_ui.rate == Option.Some(ReplayUiRate.Half)

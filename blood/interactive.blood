@@ -3305,3 +3305,274 @@ priv fn draw_replay_piezo_interactive<Msg>(
         },
     )
 }
+
+pub const ABOUT_APPLICATION_NAME: str = "Prophesee Capture"
+pub const ABOUT_VERSION: str = "0.1.0"
+pub const ABOUT_PLATFORM: str = "macOS 27.3 arm64"
+pub const ABOUT_MINIMUM_MACOS: str = "27.3"
+pub const ABOUT_ARCHITECTURE: str = "arm64"
+pub const ABOUT_UI_STACK: str = "Blood v0.0.19 · pkg/ui"
+pub const ABOUT_BLOOD_VERSION: str = "v0.0.19"
+pub const ABOUT_BLOOD_COMMIT: str = "2d107f137191b2c89b36998034017627a48fbf34"
+pub const ABOUT_NOTICES_PATH: str = "THIRD_PARTY_NOTICES.md"
+pub const ABOUT_COPYRIGHT: str = "Copyright © 2026. Includes open-source software; see the bundled THIRD_PARTY_NOTICES.md."
+
+@derive(Eq, Show)
+pub struct AboutCreditDescriptor {
+    pub name: str
+    pub version: str
+    pub publisher: str
+    pub license: str
+}
+
+@derive(Eq, Show)
+pub struct AboutThirdPartyNotice {
+    pub component: str
+    pub version: str
+    pub license: str
+    pub repository: str
+    pub use_detail: str
+}
+
+@derive(Eq, Show)
+pub struct AboutDescriptor {
+    pub application_name: str
+    pub version: str
+    pub platform: str
+    pub minimum_macos: str
+    pub architecture: str
+    pub ui_stack: str
+    pub copyright: str
+    pub notices_path: str
+    pub notice_summary: str
+    pub credits: Vec<AboutCreditDescriptor>
+    pub notices: Vec<AboutThirdPartyNotice>
+    pub notes: Vec<str>
+    pub close_hint: str
+}
+
+pub fn about_credit_descriptors() -> Vec<AboutCreditDescriptor> {
+    let credits: Vec<AboutCreditDescriptor> = [
+        AboutCreditDescriptor { name: "Blood".clone(), version: "v0.0.19".clone(), publisher: "Anomaly".clone(), license: "MIT".clone() },
+        AboutCreditDescriptor { name: "Blood pkg/ui".clone(), version: "v0.0.19".clone(), publisher: "Anomaly".clone(), license: "MIT".clone() },
+        AboutCreditDescriptor { name: "Neuromorphic Drivers".clone(), version: "0.17.0".clone(), publisher: "ICNS".clone(), license: "MIT".clone() },
+        AboutCreditDescriptor { name: "Rerun".clone(), version: "0.43.2".clone(), publisher: "Rerun".clone(), license: "MIT OR Apache-2.0".clone() },
+        AboutCreditDescriptor { name: "MCAP".clone(), version: "0.26.0".clone(), publisher: "Foxglove".clone(), license: "MIT".clone() },
+        AboutCreditDescriptor { name: "FlatBuffers".clone(), version: "25.12.19".clone(), publisher: "Google".clone(), license: "Apache-2.0".clone() },
+    ]
+    credits
+}
+
+pub fn about_third_party_notices() -> Vec<AboutThirdPartyNotice> {
+    let notices: Vec<AboutThirdPartyNotice> = [
+        AboutThirdPartyNotice {
+            component: "Blood".clone()
+            version: "0.0.19, commit ${ABOUT_BLOOD_COMMIT}".clone()
+            license: "MIT".clone()
+            repository: "https://github.com/anomalyco/blood".clone()
+            use_detail: "Application language and compiler, standard library (std.compress.zstd, std.sys.Fs, std.sys.Clock) and upstream pkg/ui UI/runtime packages".clone()
+        },
+        AboutThirdPartyNotice {
+            component: "Rerun viewer".clone()
+            version: "0.43.2".clone()
+            license: "MIT OR Apache-2.0".clone()
+            repository: "https://github.com/rerun-io/rerun".clone()
+            use_detail: "Independent derived-visualization viewer bundled as Rerun.app in the packaged application; not linked into the Blood binary".clone()
+        },
+        AboutThirdPartyNotice {
+            component: "Minimal Swift helpers".clone()
+            version: "host Xcode toolchain".clone()
+            license: "Apple-provided macOS SDK".clone()
+            repository: "".clone()
+            use_detail: "AppKit, Foundation, Darwin, IOKit and Synchronization framework imports; no third-party Swift packages are linked".clone()
+        },
+    ]
+    notices
+}
+
+pub fn about_descriptor() -> AboutDescriptor {
+    let notes: Vec<str> = [
+        "Full notices are in ${ABOUT_NOTICES_PATH}.".clone(),
+        "Blood v0.0.19 is pinned to commit ${ABOUT_BLOOD_COMMIT} in tools/blood-pin.toml, blood/package.lock and flake.nix.".clone(),
+        "GPUI and Rune belong only to historical benchmark cohorts and are not shipped in this pure Blood application.".clone(),
+    ]
+    AboutDescriptor {
+        application_name: ABOUT_APPLICATION_NAME.clone()
+        version: ABOUT_VERSION.clone()
+        platform: ABOUT_PLATFORM.clone()
+        minimum_macos: ABOUT_MINIMUM_MACOS.clone()
+        architecture: ABOUT_ARCHITECTURE.clone()
+        ui_stack: ABOUT_UI_STACK.clone()
+        copyright: ABOUT_COPYRIGHT.clone()
+        notices_path: ABOUT_NOTICES_PATH.clone()
+        notice_summary: "Application runtime and minimal helper attribution; full notices are bundled with the app.".clone()
+        credits: about_credit_descriptors()
+        notices: about_third_party_notices()
+        notes: notes
+        close_hint: "Press Escape or Close to dismiss.".clone()
+    }
+}
+
+pub fn about_descriptor_from_state(state: InteractiveState) -> AboutDescriptor {
+    let descriptor = about_descriptor()
+    match state.version.clone() {
+        InteractiveTruth.Known { text } => {
+            if text.trim().len() > 0u64 {
+                descriptor.version = text.clone()
+            }
+        }
+        InteractiveTruth.Unknown | InteractiveTruth.Unavailable => ()
+    }
+    match state.platform.clone() {
+        InteractiveTruth.Known { text } => {
+            if text.trim().len() > 0u64 {
+                descriptor.platform = text.clone()
+            }
+        }
+        InteractiveTruth.Unknown | InteractiveTruth.Unavailable => ()
+    }
+    descriptor
+}
+
+pub fn InteractiveState.apply_build_metadata(mut s: InteractiveState) {
+    match s.version.clone() {
+        InteractiveTruth.Known { .. } => ()
+        InteractiveTruth.Unknown | InteractiveTruth.Unavailable => {
+            s.version = InteractiveTruth.Known { text: ABOUT_VERSION.clone() }
+        }
+    }
+    match s.platform.clone() {
+        InteractiveTruth.Known { .. } => ()
+        InteractiveTruth.Unknown | InteractiveTruth.Unavailable => {
+            s.platform = InteractiveTruth.Known { text: ABOUT_PLATFORM.clone() }
+        }
+    }
+}
+
+pub fn interactive_state_with_build_metadata(state: InteractiveState) -> InteractiveState {
+    let copy = state.clone()
+    copy.apply_build_metadata()
+    copy
+}
+
+priv fn about_row(key: str, label: str, value: str, detail: str, tone: ContextUiTone) -> ContextUiRow {
+    ContextUiRow {
+        key: key.clone()
+        label: label.clone()
+        value: value.clone()
+        detail: detail.clone()
+        tone: tone
+        control: .None
+    }
+}
+
+priv fn about_control(
+    metrics: ContextUiMetrics,
+    key: str,
+    label: str,
+    role: ContextUiControlRole,
+    state: ContextUiControlState,
+    description: str,
+    action: ContextUiAction,
+) -> ContextUiControl {
+    ContextUiControl {
+        key: key.clone()
+        label: label.clone()
+        role: role
+        state: state
+        focus_key: action.key()
+        description: description.clone()
+        action: action
+        min_target_height_pts: metrics.min_target_height_pts
+        min_target_width_pts: metrics.min_target_width_pts
+    }
+}
+
+pub fn about_outline(descriptor: AboutDescriptor, rem: f32) -> ContextUiOutline {
+    let metrics = context_ui_metrics(rem)
+    let application_rows: Vec<ContextUiRow> = [
+        about_row("about.application.name", "Application", descriptor.application_name.clone(), "Installed application name.", ContextUiTone.Neutral),
+        about_row("about.application.version", "Version", descriptor.version.clone(), "Applied bundle version from the build constants.", ContextUiTone.Neutral),
+        about_row("about.application.platform", "Platform", descriptor.platform.clone(), "Target platform and architecture.", ContextUiTone.Neutral),
+        about_row("about.application.minimum-macos", "Minimum macOS", descriptor.minimum_macos.clone(), "Deployment target from the app manifest and package.", ContextUiTone.Neutral),
+        about_row("about.application.architecture", "Architecture", descriptor.architecture.clone(), "Supported native architecture.", ContextUiTone.Neutral),
+        about_row("about.application.ui-stack", "UI stack", descriptor.ui_stack.clone(), "UI toolkit and runtime.", ContextUiTone.Neutral),
+        about_row("about.application.copyright", "Copyright", descriptor.copyright.clone(), "Bundled notice.", ContextUiTone.Neutral),
+    ]
+    let credit_rows: Vec<ContextUiRow> = []
+    let index = 0u64
+    for credit in descriptor.credits.clone() {
+        credit_rows.push(about_row(
+            "about.credit.${index}",
+            credit.name,
+            "${credit.version} · ${credit.publisher} · ${credit.license}",
+            "Open source component credit.",
+            ContextUiTone.Neutral,
+        ))
+        index += 1u64
+    }
+    let notice_rows: Vec<ContextUiRow> = []
+    let notice_index = 0u64
+    for notice in descriptor.notices.clone() {
+        let repository = if notice.repository.trim().len() > 0u64 { " · ${notice.repository}" } else { "".clone() }
+        notice_rows.push(about_row(
+            "about.notice.${notice_index}",
+            notice.component,
+            "${notice.version} · ${notice.license}${repository}",
+            notice.use_detail,
+            ContextUiTone.Neutral,
+        ))
+        notice_index += 1u64
+    }
+    notice_rows.push(about_row(
+        "about.notice.path",
+        "Third-party notices",
+        descriptor.notices_path.clone(),
+        descriptor.notice_summary,
+        ContextUiTone.Neutral,
+    ))
+    let note_index = 0u64
+    for note in descriptor.notes.clone() {
+        notice_rows.push(about_row(
+            "about.note.${note_index}",
+            "Notice",
+            note,
+            "Attribution detail.",
+            ContextUiTone.Neutral,
+        ))
+        note_index += 1u64
+    }
+    let close_control = about_control(
+        metrics,
+        "about-close",
+        "Close",
+        ContextUiControlRole.Button,
+        ContextUiControlState.Enabled,
+        "Close the About surface.",
+        ContextUiAction.AboutClose,
+    )
+    let close_row = ContextUiRow {
+        key: "about.action.close".clone()
+        label: "Close".clone()
+        value: "Enabled".clone()
+        detail: descriptor.close_hint.clone()
+        tone: ContextUiTone.Neutral
+        control: .Some(close_control)
+    }
+    ContextUiOutline {
+        surface: ContextUiSurface.About
+        role: ContextUiDialogRole.Dialog
+        title: "About Prophesee Capture".clone()
+        subtitle: descriptor.ui_stack.clone()
+        focus_key: ContextUiAction.AboutClose.key()
+        dirty: false
+        metrics: metrics
+        sections: [
+            ContextUiSection { key: "about-application".clone(), title: "Application".clone(), detail: "Build metadata from package and bundle constants.".clone(), rows: application_rows },
+            ContextUiSection { key: "about-credits".clone(), title: "Credits".clone(), detail: "Runtime and component attribution.".clone(), rows: credit_rows },
+            ContextUiSection { key: "about-notices".clone(), title: "Third-party notices".clone(), detail: descriptor.notice_summary.clone(), rows: notice_rows },
+            ContextUiSection { key: "about-actions".clone(), title: "Actions".clone(), detail: descriptor.close_hint.clone(), rows: [close_row] },
+        ]
+        notices: []
+    }
+}

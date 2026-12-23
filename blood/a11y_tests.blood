@@ -951,3 +951,308 @@ test "scene helpers apply annotations shortcuts and hit targets through pkg ui" 
     let theme_toggle = ui.key("a11y-root").child("a11y-theme")
     assert w.rect_of(theme_toggle) is .Some(_)
 }
+
+test "accessible descriptors expose selected expanded toggled disabled value and heading states" {
+    let annotation = accessible_annotation(A11yRole.Switch, "Light theme")
+        .with_toggled(true)
+        .with_selection(SelectionState.Selected)
+        .with_expansion(ExpansionState.Expanded)
+        .with_value("On")
+        .disabled(DisabledReason.Busy)
+    let descriptor = accessible_descriptor(annotation)
+    assert descriptor.role is A11yRole.Switch
+    assert descriptor.name == "Light theme"
+    assert descriptor.value == "On"
+    assert descriptor.selection is .Selected
+    assert descriptor.expansion is .Expanded
+    assert descriptor.toggled is .On
+    assert descriptor.toggled.is_on()
+    assert descriptor.availability == Availability.Disabled { reason: DisabledReason.Busy }
+    assert descriptor.requirement is .NotApplicable
+    assert descriptor.heading_level is .None
+    assert descriptor.is_selected()
+    assert descriptor.is_expanded()
+    assert descriptor.is_toggled_on()
+    assert descriptor.is_disabled()
+    assert descriptor.flags == annotation.state.ui_flags()
+    assert (descriptor.flags & ui.DISABLED) != 0u8
+    assert (descriptor.flags & ui.SELECTED) != 0u8
+    assert (descriptor.flags & ui.EXPANDED) != 0u8
+    assert (descriptor.flags & ui.CHECKED) != 0u8
+    assert annotation.toggled_descriptor() is .On
+    let off = accessible_annotation(A11yRole.Switch, "Dark theme").with_toggled(false)
+    assert off.toggled_descriptor() is .Off
+    assert off.toggled_descriptor().label() == "off"
+    assert !accessible_descriptor(off).is_toggled_on()
+    let plain = accessible_annotation(A11yRole.Button, "Run")
+    assert plain.toggled_descriptor() is .NotToggleable
+    assert plain.toggled_descriptor().label() == "not toggleable"
+    let mixed = accessible_annotation(A11yRole.Switch, "Mixed switch").with_checked(CheckedState.Mixed)
+    assert mixed.toggled_descriptor() is .Mixed
+    assert mixed.toggled_descriptor().label() == "mixed"
+    assert ToggledDescriptor.On.label() == "on"
+    let field = accessible_annotation(A11yRole.TextField, "Recording name")
+        .with_value("trial-01")
+        .required()
+    let field_descriptor = accessible_descriptor(field)
+    assert field_descriptor.role is A11yRole.TextField
+    assert field_descriptor.value == "trial-01"
+    assert field_descriptor.requirement is .Required
+    assert !field_descriptor.is_selected()
+    assert !field_descriptor.is_expanded()
+    assert !field_descriptor.is_toggled_on()
+    assert !field_descriptor.is_disabled()
+    let heading = accessible_annotation(A11yRole.Heading, "Preview").with_heading(.Level2)
+    let heading_descriptor = accessible_descriptor(heading)
+    assert heading_descriptor.heading_level is .Some(HeadingLevel.Level2)
+    assert heading_descriptor.role is A11yRole.Heading
+    assert field_descriptor.toggled is .NotToggleable
+}
+
+test "focus order traversal and overlay escape return focus without consuming unhandled keys" {
+    let items = a11y_test_roving_items()
+    let events_id = ui.key("tab-events")
+    let split_id = ui.key("tab-split")
+    let hidden_id = ui.key("tab-hidden")
+    let contact_id = ui.key("tab-contact")
+    let needle_id = ui.key("tab-needle")
+    let ids = focusable_focus_ids(items)
+    assert ids.len() == 3u64
+    assert ids.get_cloned(0u64) == .Some(events_id)
+    assert ids.get_cloned(1u64) == .Some(contact_id)
+    assert ids.get_cloned(2u64) == .Some(needle_id)
+    let order = FocusOrder.new(items)
+    assert order.focused == .Some(events_id)
+    assert order.ids().len() == 3u64
+    assert !order.focus(split_id)
+    assert !order.focus(hidden_id)
+    assert order.focused == .Some(events_id)
+    assert order.focus(contact_id)
+    assert !order.focus(contact_id)
+    let first_tab = order.step(true, true)
+    assert first_tab.reason is .Tab
+    assert first_tab.previous == .Some(contact_id)
+    assert first_tab.current == .Some(needle_id)
+    assert first_tab.moved && first_tab.consumed
+    assert first_tab.skipped == 0u64
+    let edge = order.step(true, false)
+    assert edge.current == .Some(needle_id)
+    assert !edge.moved && edge.consumed
+    order.focus(events_id)
+    let skip = order.step(true, true)
+    assert skip.current == .Some(contact_id)
+    assert skip.skipped == 2u64
+    order.focus(events_id)
+    let back_wrap = order.step(false, true)
+    assert back_wrap.current == .Some(needle_id)
+    assert back_wrap.moved
+    let from_none = focus_order_step(items, Option<ui.Id>.None, true, true)
+    assert from_none.previous is .None
+    assert from_none.current == .Some(events_id)
+    assert from_none.moved && from_none.consumed
+    let empty: Vec<RovingItem> = []
+    let empty_order = FocusOrder.new(empty)
+    let empty_step = empty_order.step(true, true)
+    assert !empty_step.consumed && !empty_step.moved
+    assert empty_step.current is .None
+
+    let opener = ui.key("opener")
+    let escape = overlay_escape_transition(true, true, opener, A11yKey.Escape, ShortcutModifiers {})
+    assert !escape.open
+    assert escape.consumed
+    match escape.action {
+        OverlayEscapeAction.Dismissed { focus_return } => assert focus_return == opener
+        _ => assert false,
+    }
+    assert escape.focus_target == .Some(opener)
+    let dismissed_marker = OverlayEscapeAction.Dismissed { focus_return: opener }
+    assert dismissed_marker.label() == "dismissed:focus=set"
+    let ignored_key = overlay_escape_transition(true, true, opener, A11yKey.Enter, ShortcutModifiers {})
+    assert ignored_key.open && !ignored_key.consumed
+    assert ignored_key.action is .Ignored
+    assert ignored_key.focus_target is .None
+    let modified = overlay_escape_transition(
+        true,
+        true,
+        opener,
+        A11yKey.Escape,
+        ShortcutModifiers { shift: true },
+    )
+    assert modified.open && !modified.consumed
+    assert modified.action is .Ignored
+    let closed = overlay_escape_transition(false, true, opener, A11yKey.Escape, ShortcutModifiers {})
+    assert !closed.open && !closed.consumed
+    assert closed.action is .Ignored
+    let pinned = overlay_escape_transition(true, false, opener, A11yKey.Escape, ShortcutModifiers {})
+    assert pinned.open && pinned.consumed
+    assert pinned.action is .Blocked
+    assert pinned.focus_target is .None
+    assert pinned.action.label() == "blocked"
+    let no_return = overlay_escape_transition(true, true, ui.NO_KEY, A11yKey.Escape, ShortcutModifiers {})
+    assert !no_return.open && no_return.consumed
+    assert no_return.focus_target is .None
+    assert no_return.action.label() == "dismissed:focus=none"
+    assert OverlayEscapeAction.Ignored.label() == "ignored"
+}
+
+test "focus-visible ring hides pointer and blurred focus and rejects missing or low-contrast rings" {
+    let owner = focus_for_owner(ui.key("shell-root"), "rail-handle")
+    let keyboard = focus_visible_ring_for_theme(
+        PaletteTheme.Dark,
+        PaletteToken.Surface,
+        owner,
+        true,
+        FocusInputModality.Keyboard,
+        false,
+    )
+    assert keyboard.visible
+    assert keyboard.visibility is .Visible
+    assert keyboard.selection.status is .Ready
+    assert keyboard.selection.focus_for_bound
+    assert keyboard.selection.width_rem == A11Y_FOCUS_RING_WIDTH_REM
+    assert keyboard.selection.contrast >= A11Y_FOCUS_RING_MIN_CONTRAST
+    let pointer = focus_visible_ring_for_theme(
+        PaletteTheme.Dark,
+        PaletteToken.Surface,
+        owner,
+        true,
+        FocusInputModality.Pointer,
+        false,
+    )
+    assert !pointer.visible
+    assert pointer.visibility is .HiddenPointer
+    assert pointer.selection.focus_for_bound
+    let blurred = focus_visible_ring_for_theme(
+        PaletteTheme.Dark,
+        PaletteToken.Surface,
+        owner,
+        false,
+        FocusInputModality.Keyboard,
+        false,
+    )
+    assert !blurred.visible
+    assert blurred.visibility is .HiddenBlurred
+    let missing = focus_visible_ring_for_theme(
+        PaletteTheme.Dark,
+        PaletteToken.Surface,
+        ui.NO_KEY,
+        true,
+        FocusInputModality.Keyboard,
+        false,
+    )
+    assert !missing.visible
+    assert missing.visibility is .MissingTarget
+    assert missing.selection.status is .MissingFocusFor
+    let dark = Palette.dark()
+    let bad_palette = dark.with_color(PaletteToken.FocusRing, dark.surface)
+    let low = focus_visible_ring(
+        bad_palette,
+        PaletteToken.Surface,
+        owner,
+        true,
+        FocusInputModality.Keyboard,
+        false,
+    )
+    assert !low.visible
+    assert low.visibility is .InsufficientContrast
+    assert low.selection.status is .InsufficientContrast
+    let increased = focus_visible_ring_for_theme(
+        PaletteTheme.Light,
+        PaletteToken.Bg,
+        owner,
+        true,
+        FocusInputModality.Keyboard,
+        true,
+    )
+    assert increased.visible
+    assert increased.selection.width_rem == A11Y_FOCUS_RING_INCREASED_WIDTH_REM
+    assert FocusRingVisibility.Visible.label() == "visible"
+    assert FocusRingVisibility.HiddenPointer.label() == "hidden_pointer"
+    assert FocusRingVisibility.HiddenBlurred.label() == "hidden_blurred"
+    assert FocusRingVisibility.MissingTarget.label() == "missing_target"
+    assert FocusRingVisibility.InsufficientContrast.label() == "insufficient_contrast"
+    assert FocusInputModality.Keyboard.label() == "keyboard"
+    assert FocusInputModality.Pointer.label() == "pointer"
+    assert hit_target_meets_minimum(24.0, 24.0)
+    assert hit_target_meets_minimum(24.0, 40.0)
+    assert !hit_target_meets_minimum(23.9, 40.0)
+    assert !hit_target_meets_minimum(40.0, 23.9)
+    assert !hit_target_meets_minimum(std.f32.NAN, 40.0)
+    assert HitTargetStatus.Minimum.meets_minimum()
+    assert !HitTargetStatus.BelowMinimum.meets_minimum()
+}
+
+test "WCAG contrast validators enforce text large text UI focus thresholds and palette audits" {
+    assert A11Y_TEXT_CONTRAST_MIN == 4.5
+    assert A11Y_LARGE_TEXT_CONTRAST_MIN == 3.0
+    assert A11Y_UI_CONTRAST_MIN == 3.0
+    assert WcagContrastTarget.NormalText.minimum() == A11Y_TEXT_CONTRAST_MIN
+    assert WcagContrastTarget.LargeText.minimum() == A11Y_LARGE_TEXT_CONTRAST_MIN
+    assert WcagContrastTarget.UiComponent.minimum() == A11Y_UI_CONTRAST_MIN
+    assert WcagContrastTarget.FocusIndicator.minimum() == A11Y_FOCUS_RING_MIN_CONTRAST
+    assert WcagContrastTarget.NormalText.label() == "normal_text"
+    assert WcagContrastTarget.LargeText.label() == "large_text"
+    assert WcagContrastTarget.UiComponent.label() == "ui_component"
+    assert WcagContrastTarget.FocusIndicator.label() == "focus_indicator"
+    let white = Color.rgb(255u8, 255u8, 255u8)
+    let black = Color.rgb(0u8, 0u8, 0u8)
+    let extremes = wcag_contrast(black, white, WcagContrastTarget.NormalText)
+    assert extremes.passes
+    assert extremes.required == 4.5
+    assert extremes.ratio > 20.99 && extremes.ratio <= 21.0
+    assert extremes.target is .NormalText
+    let pass_normal = wcag_contrast(
+        Color.rgb(118u8, 118u8, 118u8),
+        white,
+        WcagContrastTarget.NormalText,
+    )
+    assert pass_normal.passes
+    assert pass_normal.ratio >= 4.5
+    let fail_normal = wcag_contrast(
+        Color.rgb(119u8, 119u8, 119u8),
+        white,
+        WcagContrastTarget.NormalText,
+    )
+    assert !fail_normal.passes
+    assert fail_normal.ratio < 4.5
+    let pass_large = wcag_contrast(
+        Color.rgb(119u8, 119u8, 119u8),
+        white,
+        WcagContrastTarget.LargeText,
+    )
+    assert pass_large.passes
+    assert pass_large.required == 3.0
+    let low_ui = wcag_contrast(
+        Color.rgb(110u8, 110u8, 110u8),
+        Color.rgb(120u8, 120u8, 120u8),
+        WcagContrastTarget.UiComponent,
+    )
+    assert !low_ui.passes
+    assert low_ui.required == 3.0
+    let pass_focus = wcag_contrast(black, white, WcagContrastTarget.FocusIndicator)
+    assert pass_focus.passes
+    assert !wcag_contrast(
+        Color.rgb(100u8, 100u8, 100u8),
+        Color.rgb(110u8, 110u8, 110u8),
+        WcagContrastTarget.FocusIndicator,
+    ).passes
+    assert wcag_palette_audit(Palette.dark()).is_empty()
+    assert wcag_palette_audit(Palette.light()).is_empty()
+    assert wcag_palette_accessible(Palette.dark())
+    assert wcag_palette_accessible(Palette.light())
+    let dark = Palette.dark()
+    let broken = dark.with_color(PaletteToken.Text, dark.bg)
+    let failures = wcag_palette_audit(broken)
+    assert !failures.is_empty()
+    assert !wcag_palette_accessible(broken)
+    let found_text_bg = false
+    for failure in failures {
+        if failure.foreground == PaletteToken.Text && failure.background == PaletteToken.Bg {
+            found_text_bg = true
+            assert failure.target is .NormalText
+            assert failure.required == A11Y_TEXT_CONTRAST_MIN
+            assert failure.actual < failure.required
+        }
+    }
+    assert found_text_bg
+}

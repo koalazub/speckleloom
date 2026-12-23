@@ -1202,3 +1202,391 @@ pub fn NotificationRegistry.all_layout_neutral(registry: NotificationRegistry) -
 pub fn NotificationRegistry.active_notices(registry: NotificationRegistry) -> Vec<NoticeRecord> {
     registry.active.clone()
 }
+
+pub const MAX_DIAGNOSTICS_REPORT_BYTES: u64 = 262_144u64
+
+pub const DIAGNOSTIC_GROUPS: [DiagnosticGroup; 5] = [
+    DiagnosticGroup.Device,
+    DiagnosticGroup.Acquisition,
+    DiagnosticGroup.Recording,
+    DiagnosticGroup.Preview,
+    DiagnosticGroup.Visualization,
+]
+
+pub fn DiagnosticGroup.title(group: DiagnosticGroup) -> str {
+    match group {
+        DiagnosticGroup.Device => "Devices"
+        DiagnosticGroup.Acquisition => "Acquisition health"
+        DiagnosticGroup.Recording => "Recording"
+        DiagnosticGroup.Preview => "Preview"
+        DiagnosticGroup.Visualization => "Visualization"
+    }
+}
+
+pub fn DiagnosticSeverity.label(severity: DiagnosticSeverity) -> str {
+    match severity {
+        DiagnosticSeverity.Recoverable => "Recoverable"
+        DiagnosticSeverity.DataIntegrity => "Data integrity"
+    }
+}
+
+pub fn Provider.label(provider: Provider) -> str {
+    match provider {
+        Provider.Unknown => "Unknown provider"
+        Provider.Prophesee => "Prophesee"
+        Provider.Bench => "Bench"
+        Provider.System => "System"
+    }
+}
+
+pub fn DeviceModel.label(model: DeviceModel) -> str {
+    match model {
+        DeviceModel.Unknown => "Unknown device"
+        DeviceModel.Evk4 => "EVK4"
+        DeviceModel.Evk3Hd => "EVK3 HD"
+        DeviceModel.WaveformGenerator => "Waveform generator"
+        DeviceModel.Oscilloscope => "Oscilloscope"
+        DeviceModel.Piezo => "Piezo sensor"
+        DeviceModel.Display => "Bench display"
+    }
+}
+
+pub fn DeviceIdentity.label(identity: DeviceIdentity) -> str {
+    "${identity.provider.label()} ${identity.model.label()} · serial ${identity.serial_label()}"
+}
+
+@derive(Eq)
+pub struct DiagnosticDeviceGroup {
+    pub device: DeviceIdentity
+    pub label: str
+    pub entries: Vec<SessionDiagnostic>
+}
+
+@derive(Eq)
+pub struct DiagnosticGroupSection {
+    pub group: DiagnosticGroup
+    pub title: str
+    pub entries: Vec<SessionDiagnostic>
+    pub devices: Vec<DiagnosticDeviceGroup>
+    pub primary_kind: Option<DiagnosticKind>
+    pub has_data_integrity: bool
+}
+
+@derive(Eq)
+pub struct DiagnosticsReport {
+    pub sections: Vec<DiagnosticGroupSection>
+    pub total: u64
+    pub has_data_integrity: bool
+    pub primary_group: Option<DiagnosticGroup>
+}
+
+pub fn group_diagnostics_by_device(entries: Vec<SessionDiagnostic>) -> Vec<DiagnosticDeviceGroup> {
+    let groups: Vec<DiagnosticDeviceGroup> = []
+    for i in 0..entries.len() {
+        match entries.get_cloned(i) {
+            .Some(entry) => {
+                let existing: Option<u64> = .None
+                for g in 0..groups.len() {
+                    match groups.get_view(g) {
+                        .Some(group) => {
+                            if group.device == entry.device {
+                                existing = .Some(g)
+                                break
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+                match existing {
+                    .Some(index) => {
+                        let updated: Vec<DiagnosticDeviceGroup> = []
+                        for g in 0..groups.len() {
+                            match groups.get_cloned(g) {
+                                .Some(group) => {
+                                    if g == index {
+                                        group.entries.push(entry.clone())
+                                    }
+                                    updated.push(group)
+                                }
+                                .None => ()
+                            }
+                        }
+                        groups = updated
+                    }
+                    .None => {
+                        let list: Vec<SessionDiagnostic> = []
+                        list.push(entry.clone())
+                        groups.push(DiagnosticDeviceGroup {
+                            device: entry.device
+                            label: entry.device.label()
+                            entries: list
+                        })
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
+    groups
+}
+
+priv fn diagnostics_primary_kind(entries: Vec<SessionDiagnostic>) -> Option<DiagnosticKind> {
+    for i in 0..entries.len() {
+        match entries.get_view(i) {
+            .Some(entry) => {
+                if entry.kind.severity() is DiagnosticSeverity.DataIntegrity {
+                    return .Some(entry.kind)
+                }
+            }
+            .None => ()
+        }
+    }
+    match entries.get_view(0u64) {
+        .Some(entry) => .Some(entry.kind),
+        .None => .None
+    }
+}
+
+priv fn diagnostics_contains_data_integrity(entries: Vec<SessionDiagnostic>) -> bool {
+    for i in 0..entries.len() {
+        match entries.get_view(i) {
+            .Some(entry) => {
+                if entry.kind.severity() is DiagnosticSeverity.DataIntegrity {
+                    return true
+                }
+            }
+            .None => ()
+        }
+    }
+    false
+}
+
+pub fn diagnostics_report(entries: Vec<SessionDiagnostic>) -> DiagnosticsReport {
+    let sections: Vec<DiagnosticGroupSection> = []
+    let total = entries.len()
+    let has_data_integrity = false
+    let primary_group: Option<DiagnosticGroup> = .None
+    let primary_integrity = false
+    for group in DIAGNOSTIC_GROUPS {
+        let group_entries: Vec<SessionDiagnostic> = []
+        for i in 0..entries.len() {
+            match entries.get_cloned(i) {
+                .Some(entry) => {
+                    if entry.group == group {
+                        group_entries.push(entry)
+                    }
+                }
+                .None => ()
+            }
+        }
+        let devices = group_diagnostics_by_device(group_entries.clone())
+        let primary_kind = diagnostics_primary_kind(group_entries.clone())
+        let section_integrity = diagnostics_contains_data_integrity(group_entries.clone())
+        if section_integrity {
+            has_data_integrity = true
+            if !primary_integrity {
+                primary_group = .Some(group)
+                primary_integrity = true
+            }
+        } else if primary_group is .None && group_entries.len() > 0u64 {
+            primary_group = .Some(group)
+        }
+        let title = group.title()
+        sections.push(DiagnosticGroupSection {
+            group
+            title
+            entries: group_entries
+            devices
+            primary_kind
+            has_data_integrity: section_integrity
+        })
+    }
+    DiagnosticsReport {
+        sections
+        total
+        has_data_integrity
+        primary_group
+    }
+}
+
+pub fn DiagnosticGroupSection.device_count(section: DiagnosticGroupSection) -> u64 {
+    section.devices.len()
+}
+
+pub fn DiagnosticsReport.section(
+    report: DiagnosticsReport,
+    group: DiagnosticGroup,
+) -> Option<DiagnosticGroupSection> {
+    for i in 0..report.sections.len() {
+        match report.sections.get_cloned(i) {
+            .Some(section) => {
+                if section.group == group {
+                    return .Some(section)
+                }
+            }
+            .None => ()
+        }
+    }
+    .None
+}
+
+pub fn diagnostics_report_text(report: DiagnosticsReport) -> str {
+    let out = ""
+    for section in report.sections {
+        out.push("## ${section.title} (${section.entries.len()})\n")
+        if section.devices.len() == 0u64 {
+            out.push("No diagnostics.\n")
+        } else {
+            for device_group in section.devices {
+                out.push("### ${device_group.label}\n")
+                for entry in device_group.entries {
+                    out.push("- [${entry.severity().label()}] ${entry.title()} (${entry.category.wire_name()})\n")
+                    let detail = diagnostics_redact_text(entry.display_detail())
+                    if detail.trim().len() > 0u64 {
+                        out.push("  Detail: ${detail}\n")
+                    }
+                    out.push("  Cause: ${entry.cause()}\n")
+                    out.push("  Recovery: ${entry.recovery()}\n")
+                }
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq)
+pub struct DiagnosticsClipboardPayload {
+    pub text: str
+    pub bytes: u64
+}
+
+pub fn DiagnosticsClipboardPayload.is_empty(payload: DiagnosticsClipboardPayload) -> bool {
+    payload.text.len() == 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiagnosticsActionError {
+    NoDiagnostics
+    EmptyDetail
+    MissingEntry { index: u64 }
+    ReportTooLarge { bytes: u64, limit: u64 }
+    DetailTooLarge { bytes: u64, limit: u64 }
+}
+
+pub fn DiagnosticsActionError.label(error: DiagnosticsActionError) -> str {
+    match error {
+        DiagnosticsActionError.NoDiagnostics => "No diagnostics are available."
+        DiagnosticsActionError.EmptyDetail => "This diagnostic has no detail to copy."
+        DiagnosticsActionError.MissingEntry { index } => "Diagnostic entry ${index} is missing."
+        DiagnosticsActionError.ReportTooLarge { bytes, limit } => {
+            "Diagnostics report is ${bytes} bytes, above the ${limit} byte limit."
+        }
+        DiagnosticsActionError.DetailTooLarge { bytes, limit } => {
+            "Diagnostic detail is ${bytes} bytes, above the ${limit} byte limit."
+        }
+    }
+}
+
+pub fn copy_diagnostics_report(
+    report: DiagnosticsReport,
+) -> Result<DiagnosticsClipboardPayload, DiagnosticsActionError> {
+    if report.total == 0u64 {
+        return .Err(DiagnosticsActionError.NoDiagnostics)
+    }
+    let text = diagnostics_report_text(report)
+    if text.len() > MAX_DIAGNOSTICS_REPORT_BYTES {
+        return .Err(DiagnosticsActionError.ReportTooLarge {
+            bytes: text.len()
+            limit: MAX_DIAGNOSTICS_REPORT_BYTES
+        })
+    }
+    .Ok(DiagnosticsClipboardPayload {
+        text: text.clone()
+        bytes: text.len()
+    })
+}
+
+pub fn copy_diagnostic_details(
+    diagnostic: SessionDiagnostic,
+) -> Result<DiagnosticsClipboardPayload, DiagnosticsActionError> {
+    let detail = diagnostics_redact_text(diagnostic.display_detail())
+    if detail.trim().len() == 0u64 {
+        return .Err(DiagnosticsActionError.EmptyDetail)
+    }
+    let text = "Title: ${diagnostic.title()}\nGroup: ${diagnostic.group.title()}\nDevice: ${diagnostic.device.label()}\nSeverity: ${diagnostic.severity().label()}\nDetail: ${detail}\nCause: ${diagnostic.cause()}\nRecovery: ${diagnostic.recovery()}"
+    if text.len() > MAX_DIAGNOSTICS_REPORT_BYTES {
+        return .Err(DiagnosticsActionError.DetailTooLarge {
+            bytes: text.len()
+            limit: MAX_DIAGNOSTICS_REPORT_BYTES
+        })
+    }
+    .Ok(DiagnosticsClipboardPayload {
+        text: text.clone()
+        bytes: text.len()
+    })
+}
+
+@derive(Eq)
+pub struct DiagnosticsOpenRequest {
+    pub report: DiagnosticsReport
+    pub selected_group: DiagnosticGroup
+    pub selected_device: Option<DeviceIdentity>
+}
+
+pub fn open_diagnostics_report(
+    report: DiagnosticsReport,
+) -> Result<DiagnosticsOpenRequest, DiagnosticsActionError> {
+    if report.total == 0u64 {
+        return .Err(DiagnosticsActionError.NoDiagnostics)
+    }
+    let selected_group = match report.primary_group {
+        .Some(group) => group,
+        .None => return .Err(DiagnosticsActionError.NoDiagnostics)
+    }
+    let selected_device: Option<DeviceIdentity> = .None
+    for i in 0..report.sections.len() {
+        match report.sections.get_cloned(i) {
+            .Some(section) => {
+                if section.group == selected_group {
+                    match section.devices.get_cloned(0u64) {
+                        .Some(device_group) => selected_device = .Some(device_group.device),
+                        .None => ()
+                    }
+                    break
+                }
+            }
+            .None => ()
+        }
+    }
+    .Ok(DiagnosticsOpenRequest {
+        report: report.clone()
+        selected_group
+        selected_device
+    })
+}
+
+pub fn DiagnosticRegistry.report(registry: DiagnosticRegistry) -> DiagnosticsReport {
+    diagnostics_report(registry.entries.clone())
+}
+
+pub fn DiagnosticRegistry.copy_report(
+    registry: DiagnosticRegistry,
+) -> Result<DiagnosticsClipboardPayload, DiagnosticsActionError> {
+    copy_diagnostics_report(registry.report())
+}
+
+pub fn DiagnosticRegistry.copy_entry_details(
+    registry: DiagnosticRegistry,
+    index: u64,
+) -> Result<DiagnosticsClipboardPayload, DiagnosticsActionError> {
+    match registry.entries.get_cloned(index) {
+        .Some(entry) => copy_diagnostic_details(entry),
+        .None => .Err(DiagnosticsActionError.MissingEntry { index })
+    }
+}
+
+pub fn DiagnosticRegistry.open_report(
+    registry: DiagnosticRegistry,
+) -> Result<DiagnosticsOpenRequest, DiagnosticsActionError> {
+    open_diagnostics_report(registry.report())
+}

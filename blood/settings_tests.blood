@@ -599,3 +599,79 @@ test "settings enum parsing covers every typed variant" {
     assert SnapshotMissingReason.parse("missing") == .None
     assert unescape_config_value("%00") == .None
 }
+
+test "settings groups accumulation parsing and scoped group copies stay pure" {
+    let defaults = Settings.default()
+    assert SETTINGS_GROUPS.len() == 6u64
+    let seen_startup = false
+    let seen_developer = false
+    for group in SETTINGS_GROUPS {
+        assert group.key().len() > 0u64
+        assert group.label().len() > 0u64
+        assert defaults.group_equal(defaults, group)
+        if group is SettingsGroup.Startup {
+            seen_startup = true
+        }
+        if group is SettingsGroup.Developer {
+            seen_developer = true
+        }
+    }
+    assert seen_startup && seen_developer
+    assert settings_edit_group(SettingsEdit.SetDefaultSource(DefaultSource.Replay)) is SettingsGroup.Startup
+    assert settings_edit_group(SettingsEdit.SetWindowSize(WindowSize.Compact)) is SettingsGroup.Startup
+    assert settings_edit_group(SettingsEdit.SetOutputDir("x")) is SettingsGroup.Recordings
+    assert settings_edit_group(SettingsEdit.SetVoiceCommands(false)) is SettingsGroup.Recordings
+    assert settings_edit_group(SettingsEdit.SetAccumulationMs(80u32)) is SettingsGroup.Preview
+    assert settings_edit_group(SettingsEdit.SetNeedleCalibration(.None)) is SettingsGroup.Preview
+    assert settings_edit_group(SettingsEdit.SetPlaybackShortcuts(PlaybackShortcuts.new())) is SettingsGroup.Playback
+    assert settings_edit_group(SettingsEdit.SetBenchPreset(BenchPreset.new())) is SettingsGroup.Bench
+    assert settings_edit_group(SettingsEdit.SetDarkenBenchDisplays(true)) is SettingsGroup.Bench
+    assert settings_edit_group(SettingsEdit.SetDeveloperMode(true)) is SettingsGroup.Developer
+
+    let changed = Settings.default()
+    changed.output_dir = "recordings/other".clone()
+    changed.accumulation_ms = 250u32
+    changed.developer_mode = true
+    changed.bench_preset.wavegen.waveform = WaveformFunction.Ramp
+    assert !defaults.group_equal(changed, SettingsGroup.Recordings)
+    assert !defaults.group_equal(changed, SettingsGroup.Preview)
+    assert !defaults.group_equal(changed, SettingsGroup.Developer)
+    assert !defaults.group_equal(changed, SettingsGroup.Bench)
+    assert defaults.group_equal(changed, SettingsGroup.Startup)
+    assert defaults.group_equal(changed, SettingsGroup.Playback)
+    assert !defaults.same_as(changed)
+
+    let merged = defaults.with_group_from(changed, SettingsGroup.Preview)
+    assert merged.accumulation_ms == 250u32
+    assert merged.theme is ThemeMode.Dark
+    assert merged.output_dir == DEFAULT_OUTPUT_DIR
+    assert merged.developer_mode == false
+    let all_merged = defaults
+        .with_group_from(changed, SettingsGroup.Startup)
+        .with_group_from(changed, SettingsGroup.Recordings)
+        .with_group_from(changed, SettingsGroup.Preview)
+        .with_group_from(changed, SettingsGroup.Playback)
+        .with_group_from(changed, SettingsGroup.Bench)
+        .with_group_from(changed, SettingsGroup.Developer)
+    assert all_merged.same_as(changed.clone())
+
+    assert parse_accumulation_window_ms("80") == .Some(80u32)
+    assert parse_accumulation_window_ms(" 1 ") == .Some(1u32)
+    assert parse_accumulation_window_ms("2000") == .Some(2000u32)
+    assert parse_accumulation_window_ms("0") == .None
+    assert parse_accumulation_window_ms("2001") == .None
+    assert parse_accumulation_window_ms("-5") == .None
+    assert parse_accumulation_window_ms("12.5") == .None
+    assert parse_accumulation_window_ms("") == .None
+    match settings_ui_parse_accumulation_text("125") {
+        .Ok(value) => assert value == 125u32,
+        .Err(_) => assert false,
+    }
+    match settings_ui_parse_accumulation_text("bad") {
+        .Err(issue) => {
+            assert issue.kind is SettingsUiIssueKind.InvalidNumber
+            assert issue.field == .Some(SettingsField.AccumulationMs)
+        }
+        .Ok(_) => assert false,
+    }
+}

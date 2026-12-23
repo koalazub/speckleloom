@@ -1,0 +1,766 @@
+namespace prophesee_capture
+
+priv fn preview_test_close_f32(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.0001f32
+}
+
+priv fn preview_test_camera_state() -> PreviewInteractionState {
+    let state = PreviewInteractionState.new(PreviewSource.Camera)
+    let resized = preview_interaction_update(mut state, PreviewInteractionMsg.Resize {
+        width_pt: 800.0f32
+        height_pt: 600.0f32
+    })
+    assert resized is .Ok(_)
+    let presented = preview_interaction_update(mut state, PreviewInteractionMsg.FramePresented {
+        source: PreviewSource.Camera
+        sequence: 1u64
+        width: 1280u32
+        height: 720u32
+    })
+    assert presented is .Ok(_)
+    state
+}
+
+priv fn preview_test_replay_state() -> PreviewInteractionState {
+    let state = PreviewInteractionState.new(PreviewSource.Replay)
+    let resized = preview_interaction_update(mut state, PreviewInteractionMsg.Resize {
+        width_pt: 1000.0f32
+        height_pt: 500.0f32
+    })
+    assert resized is .Ok(_)
+    let presented = preview_interaction_update(mut state, PreviewInteractionMsg.FramePresented {
+        source: PreviewSource.Replay
+        sequence: 3u64
+        width: 1000u32
+        height: 500u32
+    })
+    assert presented is .Ok(_)
+    state
+}
+
+test "preview interaction zoom anchors at cursor and clamps bounds" {
+    let state = preview_test_camera_state()
+    let wheel = preview_interaction_update(mut state, PreviewInteractionMsg.WheelZoom {
+        x_pt: 600.0f32
+        y_pt: 300.0f32
+        delta_pt: -100.0f32
+        precise: false
+    })
+    assert wheel is .Ok(PreviewInteractionEffect.TransformChanged)
+    assert preview_test_close_f32(state.transform.zoom, 1.25f32)
+    assert preview_test_close_f32(state.transform.center_x, 0.55f32)
+    assert preview_test_close_f32(state.transform.center_y, 0.5f32)
+    let anchor = preview_pointer_sensor_fraction(state.transform, state.viewport, 600.0f32, 300.0f32)
+    let .Some(fraction) = anchor else { assert false; return }
+    assert preview_test_close_f32(fraction.0, 0.75f32)
+    assert preview_test_close_f32(fraction.1, 0.5f32)
+    let precise = preview_interaction_update(mut state, PreviewInteractionMsg.WheelZoom {
+        x_pt: 600.0f32
+        y_pt: 300.0f32
+        delta_pt: -50.0f32
+        precise: true
+    })
+    assert precise is .Ok(PreviewInteractionEffect.TransformChanged)
+    assert preview_test_close_f32(state.transform.zoom, 1.5625f32)
+    let zero = preview_interaction_update(mut state, PreviewInteractionMsg.WheelZoom {
+        x_pt: 600.0f32
+        y_pt: 300.0f32
+        delta_pt: 0.0f32
+        precise: false
+    })
+    assert zero is .Ok(PreviewInteractionEffect.None)
+    let wheel_index = 0u64
+    while wheel_index < 80u64 {
+        let pushed = preview_interaction_update(mut state, PreviewInteractionMsg.WheelZoom {
+            x_pt: 0.0f32
+            y_pt: 0.0f32
+            delta_pt: -200.0f32
+            precise: false
+        })
+        assert pushed is .Ok(_)
+        assert state.transform.is_valid()
+        wheel_index += 1u64
+    }
+    assert preview_test_close_f32(state.transform.zoom, PREVIEW_MAX_ZOOM)
+    assert state.transform.center_x >= 0.5f32 / PREVIEW_MAX_ZOOM - 0.0001f32
+    assert state.transform.center_y >= 0.5f32 / PREVIEW_MAX_ZOOM - 0.0001f32
+    wheel_index = 0u64
+    while wheel_index < 100u64 {
+        let popped = preview_interaction_update(mut state, PreviewInteractionMsg.WheelZoom {
+            x_pt: 800.0f32
+            y_pt: 600.0f32
+            delta_pt: 500.0f32
+            precise: false
+        })
+        assert popped is .Ok(_)
+        assert state.transform.is_valid()
+        wheel_index += 1u64
+    }
+    assert preview_test_close_f32(state.transform.zoom, PREVIEW_MIN_ZOOM)
+    assert preview_test_close_f32(state.transform.center_x, 0.5f32)
+    assert preview_test_close_f32(state.transform.center_y, 0.5f32)
+    let pinch = preview_interaction_update(mut state, PreviewInteractionMsg.PinchZoom {
+        x_pt: 400.0f32
+        y_pt: 300.0f32
+        scale_factor: 2.0f32
+    })
+    assert pinch is .Ok(PreviewInteractionEffect.TransformChanged)
+    assert preview_test_close_f32(state.transform.zoom, 2.0f32)
+    assert preview_test_close_f32(state.transform.center_x, 0.5f32)
+    assert preview_test_close_f32(state.transform.center_y, 0.5f32)
+}
+
+test "preview interaction pan drag arrows and keyboard zoom fit reset" {
+    let state = preview_test_camera_state()
+    let zoom = preview_interaction_update(mut state, PreviewInteractionMsg.Key(PreviewInteractionKey.ZoomIn))
+    assert zoom is .Ok(PreviewInteractionEffect.TransformChanged)
+    assert preview_test_close_f32(state.transform.zoom, PREVIEW_KEY_ZOOM_FACTOR)
+    let down = preview_interaction_update(mut state, PreviewInteractionMsg.PointerDown {
+        x_pt: 400.0f32
+        y_pt: 300.0f32
+        shift: false
+    })
+    assert down is .Ok(PreviewInteractionEffect.None)
+    let moved = preview_interaction_update(mut state, PreviewInteractionMsg.PointerMove {
+        x_pt: 480.0f32
+        y_pt: 330.0f32
+    })
+    assert moved is .Ok(PreviewInteractionEffect.TransformChanged)
+    assert preview_test_close_f32(state.transform.center_x, 0.5f32 - 80.0f32 / 800.0f32 / PREVIEW_KEY_ZOOM_FACTOR)
+    assert preview_test_close_f32(state.transform.center_y, 0.5f32 - 30.0f32 / 600.0f32 / PREVIEW_KEY_ZOOM_FACTOR)
+    let up = preview_interaction_update(mut state, PreviewInteractionMsg.PointerUp {
+        x_pt: 480.0f32
+        y_pt: 330.0f32
+    })
+    assert up is .Ok(PreviewInteractionEffect.None)
+    let stray_up = preview_interaction_update(mut state, PreviewInteractionMsg.PointerUp {
+        x_pt: 480.0f32
+        y_pt: 330.0f32
+    })
+    assert stray_up is .Err(PreviewInteractionError.NoActiveGesture)
+    let idle_move = preview_interaction_update(mut state, PreviewInteractionMsg.PointerMove {
+        x_pt: 1.0f32
+        y_pt: 1.0f32
+    })
+    assert idle_move is .Ok(PreviewInteractionEffect.None)
+    let left = preview_interaction_update(mut state, PreviewInteractionMsg.Key(PreviewInteractionKey.PanLeft))
+    assert left is .Ok(PreviewInteractionEffect.TransformChanged)
+    assert state.transform.center_x < 0.5f32
+    let right = preview_interaction_update(mut state, PreviewInteractionMsg.Key(PreviewInteractionKey.PanRight))
+    assert right is .Ok(PreviewInteractionEffect.TransformChanged)
+    let up_key = preview_interaction_update(mut state, PreviewInteractionMsg.Key(PreviewInteractionKey.PanUp))
+    assert up_key is .Ok(PreviewInteractionEffect.TransformChanged)
+    let down_key = preview_interaction_update(mut state, PreviewInteractionMsg.Key(PreviewInteractionKey.PanDown))
+    assert down_key is .Ok(PreviewInteractionEffect.TransformChanged)
+    let zoom_out = preview_interaction_update(mut state, PreviewInteractionMsg.Key(PreviewInteractionKey.ZoomOut))
+    assert zoom_out is .Ok(PreviewInteractionEffect.TransformChanged)
+    assert preview_test_close_f32(state.transform.zoom, 1.0f32)
+    let fit_key = preview_interaction_update(mut state, PreviewInteractionMsg.Key(PreviewInteractionKey.Fit))
+    assert fit_key is .Ok(PreviewInteractionEffect.Fit)
+    assert state.transform == PreviewTransform.fit()
+    let pan_at_fit = preview_interaction_update(mut state, PreviewInteractionMsg.Key(PreviewInteractionKey.PanLeft))
+    assert pan_at_fit is .Ok(PreviewInteractionEffect.None)
+    assert state.transform == PreviewTransform.fit()
+    let zoom_again = preview_interaction_update(mut state, PreviewInteractionMsg.Key(PreviewInteractionKey.ZoomIn))
+    assert zoom_again is .Ok(PreviewInteractionEffect.TransformChanged)
+    let double_click = preview_interaction_update(mut state, PreviewInteractionMsg.DoubleClickFit {
+        x_pt: 100.0f32
+        y_pt: 100.0f32
+    })
+    assert double_click is .Ok(PreviewInteractionEffect.Fit)
+    assert state.transform == PreviewTransform.fit()
+    let _ = preview_interaction_update(mut state, PreviewInteractionMsg.Key(PreviewInteractionKey.ZoomIn))
+    let fit_msg = preview_interaction_update(mut state, PreviewInteractionMsg.Fit)
+    assert fit_msg is .Ok(PreviewInteractionEffect.Fit)
+    assert state.transform == PreviewTransform.fit()
+    for key in [
+        PreviewInteractionKey.ZoomIn,
+        PreviewInteractionKey.ZoomOut,
+        PreviewInteractionKey.Fit,
+        PreviewInteractionKey.ClearRoi,
+        PreviewInteractionKey.PanLeft,
+        PreviewInteractionKey.PanRight,
+        PreviewInteractionKey.PanUp,
+        PreviewInteractionKey.PanDown,
+        PreviewInteractionKey.Cancel,
+    ] {
+        assert key.label().len() > 0u64
+        assert key.shortcut().len() > 0u64
+    }
+}
+
+test "preview interaction shift drag freezes live magnifier and escape unfreezes" {
+    let state = preview_test_camera_state()
+    let down = preview_interaction_update(mut state, PreviewInteractionMsg.PointerDown {
+        x_pt: 200.0f32
+        y_pt: 150.0f32
+        shift: true
+    })
+    assert down is .Ok(PreviewInteractionEffect.FreezeChanged { frozen: true })
+    assert state.frozen()
+    match state.freeze {
+        PreviewFreezeState.Frozen { anchor_u, anchor_v, zoom } => {
+            assert preview_test_close_f32(anchor_u, 0.25f32)
+            assert preview_test_close_f32(anchor_v, 0.25f32)
+            assert preview_test_close_f32(zoom, PREVIEW_MAGNIFIER_ZOOM)
+        }
+        PreviewFreezeState.Live => assert false,
+    }
+    let moved = preview_interaction_update(mut state, PreviewInteractionMsg.PointerMove {
+        x_pt: 400.0f32
+        y_pt: 300.0f32
+    })
+    assert moved is .Ok(PreviewInteractionEffect.FreezeChanged { frozen: true })
+    let released = preview_interaction_update(mut state, PreviewInteractionMsg.PointerUp {
+        x_pt: 400.0f32
+        y_pt: 300.0f32
+    })
+    assert released is .Ok(PreviewInteractionEffect.FreezeChanged { frozen: true })
+    assert state.frozen()
+    assert state.gesture is PreviewActiveGesture.None
+    let held = preview_interaction_update(mut state, PreviewInteractionMsg.FramePresented {
+        source: PreviewSource.Camera
+        sequence: 2u64
+        width: 1280u32
+        height: 720u32
+    })
+    assert held is .Ok(PreviewInteractionEffect.FrameHeldFrozen)
+    assert state.descriptor.sequence() == .Some(1u64)
+    let cancel = preview_interaction_update(mut state, PreviewInteractionMsg.Key(PreviewInteractionKey.Cancel))
+    assert cancel is .Ok(PreviewInteractionEffect.GestureCancelled)
+    assert !state.frozen()
+    let live_frame = preview_interaction_update(mut state, PreviewInteractionMsg.FramePresented {
+        source: PreviewSource.Camera
+        sequence: 2u64
+        width: 1280u32
+        height: 720u32
+    })
+    assert live_frame is .Ok(PreviewInteractionEffect.FrameUpdated)
+    assert state.descriptor.sequence() == .Some(2u64)
+    let synthetic = PreviewInteractionState.new(PreviewSource.Synthetic)
+    let _ = preview_interaction_update(mut synthetic, PreviewInteractionMsg.Resize { width_pt: 800.0f32, height_pt: 600.0f32 })
+    let _ = preview_interaction_update(mut synthetic, PreviewInteractionMsg.FramePresented {
+        source: PreviewSource.Synthetic
+        sequence: 1u64
+        width: 640u32
+        height: 360u32
+    })
+    let synthetic_down = preview_interaction_update(mut synthetic, PreviewInteractionMsg.PointerDown {
+        x_pt: 100.0f32
+        y_pt: 100.0f32
+        shift: true
+    })
+    assert synthetic_down is .Ok(PreviewInteractionEffect.FreezeChanged { frozen: true })
+    assert synthetic.frozen()
+    let cancelled = preview_interaction_update(mut synthetic, PreviewInteractionMsg.PointerCancel)
+    assert cancelled is .Ok(PreviewInteractionEffect.GestureCancelled)
+    assert synthetic.gesture is PreviewActiveGesture.None
+    assert synthetic.frozen()
+}
+
+test "preview interaction replay shift drag selects spatial roi and clears it" {
+    let state = preview_test_replay_state()
+    let down = preview_interaction_update(mut state, PreviewInteractionMsg.PointerDown {
+        x_pt: 250.0f32
+        y_pt: 100.0f32
+        shift: true
+    })
+    assert down is .Ok(PreviewInteractionEffect.RoiStarted)
+    assert state.gesture is PreviewActiveGesture.Roi { .. }
+    let moved = preview_interaction_update(mut state, PreviewInteractionMsg.PointerMove {
+        x_pt: 500.0f32
+        y_pt: 300.0f32
+    })
+    assert moved is .Ok(PreviewInteractionEffect.RoiUpdated)
+    let drafted = state.active_roi()
+    match drafted {
+        .Some(roi) => {
+            assert roi.x_min_px == 250u32 && roi.y_min_px == 100u32
+            assert roi.x_max_exclusive_px == 501u32 && roi.y_max_exclusive_px == 301u32
+        }
+        .None => assert false,
+    }
+    let up = preview_interaction_update(mut state, PreviewInteractionMsg.PointerUp {
+        x_pt: 500.0f32
+        y_pt: 300.0f32
+    })
+    match up {
+        .Ok(PreviewInteractionEffect.RoiSelected { roi }) => {
+            assert roi == PreviewRoi {
+                x_min_px: 250u32
+                y_min_px: 100u32
+                x_max_exclusive_px: 501u32
+                y_max_exclusive_px: 301u32
+            }
+        }
+        _ => assert false,
+    }
+    assert state.gesture is PreviewActiveGesture.None
+    let .Some(roi) = state.roi else { assert false; return }
+    assert roi.width_px() == 251u32 && roi.height_px() == 201u32
+    assert roi.is_valid_for(1000u32, 500u32)
+    assert roi.label() == "X [250, 501) · Y [100, 301) px"
+    let spec = state.roi_filter_spec()
+    assert spec == .Some(EventFilterSpec.SpatialRoi {
+        x_min: 250u32
+        y_min: 100u32
+        x_max_exclusive: 501u32
+        y_max_exclusive: 301u32
+    })
+    let active_descriptor = state.render_descriptor()
+    assert active_descriptor.roi is .Some(_)
+    assert active_descriptor.roi_label == "X [250, 501) · Y [100, 301) px"
+    assert active_descriptor.roi_filter == spec
+    let cleared = preview_interaction_update(mut state, PreviewInteractionMsg.Key(PreviewInteractionKey.ClearRoi))
+    assert cleared is .Ok(PreviewInteractionEffect.RoiCleared)
+    assert state.roi is .None
+    assert state.active_roi() is .None
+    let tiny_down = preview_interaction_update(mut state, PreviewInteractionMsg.PointerDown {
+        x_pt: 100.0f32
+        y_pt: 100.0f32
+        shift: true
+    })
+    assert tiny_down is .Ok(PreviewInteractionEffect.RoiStarted)
+    let tiny_up = preview_interaction_update(mut state, PreviewInteractionMsg.PointerUp {
+        x_pt: 101.0f32
+        y_pt: 101.0f32
+    })
+    assert tiny_up is .Err(PreviewInteractionError.RoiTooSmall { width_px: 2u32, height_px: 2u32 })
+    assert state.roi is .None
+    let down2 = preview_interaction_update(mut state, PreviewInteractionMsg.PointerDown {
+        x_pt: 250.0f32
+        y_pt: 100.0f32
+        shift: true
+    })
+    assert down2 is .Ok(PreviewInteractionEffect.RoiStarted)
+    let up2 = preview_interaction_update(mut state, PreviewInteractionMsg.PointerUp {
+        x_pt: 500.0f32
+        y_pt: 300.0f32
+    })
+    assert up2 is .Ok(PreviewInteractionEffect.RoiSelected { .. })
+    let escape = preview_interaction_update(mut state, PreviewInteractionMsg.Key(PreviewInteractionKey.Cancel))
+    assert escape is .Ok(PreviewInteractionEffect.GestureCancelled)
+    assert state.roi is .None
+    assert !state.frozen()
+    let camera = preview_test_camera_state()
+    let camera_roi = preview_interaction_update(mut camera, PreviewInteractionMsg.PointerDown {
+        x_pt: 200.0f32
+        y_pt: 150.0f32
+        shift: true
+    })
+    assert camera_roi is .Ok(PreviewInteractionEffect.FreezeChanged { frozen: true })
+    assert camera.roi is .None
+}
+
+test "preview interaction descriptors preserve truthful source provenance and dimensions" {
+    assert preview_source_from_selection(0u64) is PreviewSource.Camera
+    assert preview_source_from_selection(1u64) is PreviewSource.Synthetic
+    assert preview_source_from_selection(2u64) is PreviewSource.Replay
+    assert preview_source_from_selection(9u64) is PreviewSource.Unknown
+    let state = PreviewInteractionState.new(PreviewSource.Camera)
+    assert state.source() is PreviewSource.Camera
+    assert state.provenance() is PlotProvenance.Live
+    assert state.dimensions() is PreviewSensorDimensions.Unknown
+    assert state.descriptor.sensor_label() == "Unknown dimensions"
+    assert state.descriptor.provenance_label() == "Live"
+    let empty_label = state.descriptor.accessible_label()
+    assert empty_label.contains("Camera")
+    assert empty_label.contains("no frame")
+    assert empty_label.contains("Unknown")
+    assert !empty_label.contains("0 × 0")
+    let unknown = PreviewInteractionState.new(PreviewSource.Unknown)
+    assert unknown.provenance() is PlotProvenance.Unknown
+    assert unknown.descriptor.provenance_label() == "Unknown source"
+    assert unknown.descriptor.accessible_label().contains("no source selected")
+    let replay = preview_test_replay_state()
+    assert replay.descriptor.sensor_label() == "1000 × 500 px"
+    assert replay.descriptor.provenance_label() == "Replay"
+    assert replay.descriptor.accessible_label().contains("frame 3")
+    assert replay.frozen() == false
+    let replay_descriptor = replay.render_descriptor()
+    assert replay_descriptor.source is PreviewSource.Replay
+    assert replay_descriptor.source_label == "Replay"
+    assert replay_descriptor.provenance_label == "Replay"
+    assert replay_descriptor.sensor_label == "1000 × 500 px"
+    assert replay_descriptor.view_label == "Fit to window"
+    assert replay_descriptor.freeze_label == "Live"
+    assert !replay_descriptor.frozen
+    assert replay_descriptor.roi is .None
+    assert replay_descriptor.roi_label == "No spatial ROI"
+    assert replay_descriptor.roi_filter is .None
+    assert replay_descriptor.accessible_label.contains("Replay")
+    let changed = replay
+    let _ = preview_interaction_update(mut changed, PreviewInteractionMsg.PointerDown {
+        x_pt: 250.0f32
+        y_pt: 100.0f32
+        shift: true
+    })
+    let _ = preview_interaction_update(mut changed, PreviewInteractionMsg.PointerUp {
+        x_pt: 500.0f32
+        y_pt: 300.0f32
+    })
+    assert changed.roi is .Some(_)
+    let source_changed = preview_interaction_update(mut changed, PreviewInteractionMsg.FramePresented {
+        source: PreviewSource.Camera
+        sequence: 9u64
+        width: 1280u32
+        height: 720u32
+    })
+    assert source_changed is .Ok(PreviewInteractionEffect.FrameUpdated)
+    assert changed.source() is PreviewSource.Camera
+    assert changed.provenance() is PlotProvenance.Live
+    assert changed.roi is .None
+    assert changed.transform == PreviewTransform.fit()
+    let dims_changed = preview_interaction_update(mut changed, PreviewInteractionMsg.FramePresented {
+        source: PreviewSource.Camera
+        sequence: 10u64
+        width: 640u32
+        height: 360u32
+    })
+    assert dims_changed is .Ok(PreviewInteractionEffect.FrameUpdated)
+    let _ = preview_interaction_update(mut changed, PreviewInteractionMsg.Key(PreviewInteractionKey.ZoomIn))
+    let _ = preview_interaction_update(mut changed, PreviewInteractionMsg.FrameCleared { source: PreviewSource.Camera })
+    assert changed.dimensions() is PreviewSensorDimensions.Unknown
+    assert changed.transform == PreviewTransform.fit()
+    assert changed.descriptor.sequence() is .None
+}
+
+test "preview interaction rejects invalid gestures viewports frames and sequences" {
+    let state = PreviewInteractionState.new(PreviewSource.Camera)
+    let idle = preview_interaction_update(mut state, PreviewInteractionMsg.PointerMove {
+        x_pt: 1.0f32
+        y_pt: 1.0f32
+    })
+    assert idle is .Err(PreviewInteractionError.InvalidViewport)
+    let bad_resize = preview_interaction_update(mut state, PreviewInteractionMsg.Resize {
+        width_pt: 0.0f32
+        height_pt: 600.0f32
+    })
+    assert bad_resize is .Err(PreviewInteractionError.InvalidViewport)
+    let nan_resize = preview_interaction_update(mut state, PreviewInteractionMsg.Resize {
+        width_pt: std.f32.NAN
+        height_pt: 600.0f32
+    })
+    assert nan_resize is .Err(PreviewInteractionError.InvalidViewport)
+    let _ = preview_interaction_update(mut state, PreviewInteractionMsg.Resize {
+        width_pt: 800.0f32
+        height_pt: 600.0f32
+    })
+    let bad_pointer = preview_interaction_update(mut state, PreviewInteractionMsg.PointerDown {
+        x_pt: std.f32.NAN
+        y_pt: 1.0f32
+        shift: false
+    })
+    assert bad_pointer is .Err(PreviewInteractionError.InvalidPointer)
+    let bad_down = preview_interaction_update(mut state, PreviewInteractionMsg.PointerDown {
+        x_pt: 10.0f32
+        y_pt: 10.0f32
+        shift: false
+    })
+    assert bad_down is .Ok(PreviewInteractionEffect.None)
+    let bad_move = preview_interaction_update(mut state, PreviewInteractionMsg.PointerMove {
+        x_pt: std.f32.INFINITY
+        y_pt: 1.0f32
+    })
+    assert bad_move is .Err(PreviewInteractionError.InvalidPointer)
+    let _ = preview_interaction_update(mut state, PreviewInteractionMsg.PointerUp { x_pt: 10.0f32, y_pt: 10.0f32 })
+    let live_without_frame = preview_interaction_update(mut state, PreviewInteractionMsg.PointerDown {
+        x_pt: 100.0f32
+        y_pt: 100.0f32
+        shift: true
+    })
+    assert live_without_frame is .Err(PreviewInteractionError.FrameUnavailable)
+    let replay_without_frame = preview_interaction_update(mut state, PreviewInteractionMsg.FrameCleared { source: PreviewSource.Replay })
+    assert replay_without_frame is .Ok(PreviewInteractionEffect.FrameCleared)
+    let roi_without_frame = preview_interaction_update(mut state, PreviewInteractionMsg.PointerDown {
+        x_pt: 100.0f32
+        y_pt: 100.0f32
+        shift: true
+    })
+    assert roi_without_frame is .Err(PreviewInteractionError.SensorGeometryUnknown)
+    let zero_frame = preview_interaction_update(mut state, PreviewInteractionMsg.FramePresented {
+        source: PreviewSource.Replay
+        sequence: 1u64
+        width: 0u32
+        height: 500u32
+    })
+    assert zero_frame is .Err(PreviewInteractionError.InvalidFrameDimensions { width: 0u32, height: 500u32 })
+    let _ = preview_interaction_update(mut state, PreviewInteractionMsg.FramePresented {
+        source: PreviewSource.Replay
+        sequence: 5u64
+        width: 1000u32
+        height: 500u32
+    })
+    let regressed = preview_interaction_update(mut state, PreviewInteractionMsg.FramePresented {
+        source: PreviewSource.Replay
+        sequence: 4u64
+        width: 1000u32
+        height: 500u32
+    })
+    assert regressed is .Err(PreviewInteractionError.FrameSequenceRegressed { previous: 5u64, received: 4u64 })
+    assert state.descriptor.sequence() == .Some(5u64)
+    let bad_wheel = preview_interaction_update(mut state, PreviewInteractionMsg.WheelZoom {
+        x_pt: 10.0f32
+        y_pt: 10.0f32
+        delta_pt: std.f32.NAN
+        precise: false
+    })
+    assert bad_wheel is .Err(PreviewInteractionError.InvalidWheelDelta { .. })
+    let bad_pinch = preview_interaction_update(mut state, PreviewInteractionMsg.PinchZoom {
+        x_pt: 10.0f32
+        y_pt: 10.0f32
+        scale_factor: 0.0f32
+    })
+    assert bad_pinch is .Err(PreviewInteractionError.InvalidPinchScale { .. })
+    let bad_click = preview_interaction_update(mut state, PreviewInteractionMsg.DoubleClickFit {
+        x_pt: std.f32.NAN
+        y_pt: 0.0f32
+    })
+    assert bad_click is .Err(PreviewInteractionError.InvalidPointer)
+    let invalid_zoom = preview_transform_zoom_at(
+        PreviewTransform { zoom: 2.0f32, center_x: 0.75f32, center_y: 0.5f32 },
+        PreviewViewport { width_pt: 100.0f32, height_pt: 100.0f32 },
+        50.0f32,
+        50.0f32,
+        0.0f32,
+    )
+    match invalid_zoom {
+        .Err(PreviewInteractionError.InvalidZoomFactor { factor }) => {
+            assert preview_test_close_f32(factor, 0.0f32)
+        }
+        _ => assert false,
+    }
+    let invalid_pan = preview_transform_pan(
+        PreviewTransform.fit(),
+        PreviewViewport { width_pt: 100.0f32, height_pt: 0.0f32 },
+        1.0f32,
+        1.0f32,
+    )
+    assert invalid_pan is .Err(PreviewInteractionError.InvalidViewport)
+    let cancel_idle = preview_interaction_update(mut state, PreviewInteractionMsg.Cancel)
+    assert cancel_idle is .Ok(PreviewInteractionEffect.None)
+    let pointer_cancel_idle = preview_interaction_update(mut state, PreviewInteractionMsg.PointerCancel)
+    assert pointer_cancel_idle is .Ok(PreviewInteractionEffect.None)
+    assert PreviewInteractionError.InvalidViewport.message().len() > 0u64
+    assert PreviewInteractionError.InvalidPointer.message().len() > 0u64
+    assert PreviewInteractionError.SensorGeometryUnknown.message().len() > 0u64
+    assert PreviewInteractionError.NoActiveGesture.message().len() > 0u64
+}
+
+test "preview view pause and resume semantics are honest and independent of replay" {
+    let unavailable = PreviewViewState.unavailable()
+    assert unavailable.phase is PreviewRunPhase.Unavailable
+    assert unavailable.source() is PreviewSource.Unknown
+    assert unavailable.phase.preview_status() is prophesee_capture.commands.PreviewStatus.Unavailable
+    assert unavailable.phase.label() == "Unavailable"
+    assert unavailable.phase.status_label() == "Preview unavailable"
+    assert !unavailable.pause_enabled()
+    assert !unavailable.fit_enabled()
+    assert unavailable.pause_action_label() == "Preview unavailable"
+    assert preview_view_update(mut unavailable, PreviewViewMsg.Started) is .Err(PreviewViewError.SourceUnknown)
+    assert preview_view_update(mut unavailable, PreviewViewMsg.Pause) is .Err(PreviewViewError.PreviewNotRunning)
+    assert preview_view_update(mut unavailable, PreviewViewMsg.Resume) is .Err(PreviewViewError.PreviewNotRunning)
+    assert preview_view_update(mut unavailable, PreviewViewMsg.Fit) is .Err(PreviewViewError.FitUnavailable)
+    let unavailable_after = preview_view_update(mut unavailable, PreviewViewMsg.Stopped)
+    assert unavailable_after is .Err(PreviewViewError.PreviewUnavailable)
+    let model = PreviewViewState.new(PreviewSource.Camera)
+    assert model.phase is PreviewRunPhase.Stopped
+    assert model.source() is PreviewSource.Camera
+    assert model.phase.preview_status() is prophesee_capture.commands.PreviewStatus.Stopped
+    assert model.pause_action_label() == "Preview stopped"
+    assert model.pause_disabled_reason() == "Start preview first"
+    assert model.fit_enabled()
+    let fit_stopped = preview_view_update(mut model, PreviewViewMsg.Fit)
+    assert fit_stopped is .Ok(PreviewViewEffect.FitRequested)
+    assert preview_view_update(mut model, PreviewViewMsg.Pause) is .Err(PreviewViewError.PreviewNotRunning)
+    let started = preview_view_update(mut model, PreviewViewMsg.Started)
+    assert started is .Ok(PreviewViewEffect.None)
+    assert model.phase is PreviewRunPhase.Running
+    assert model.phase.preview_status() is prophesee_capture.commands.PreviewStatus.Running
+    assert model.phase.status_label() == "Preview running"
+    assert model.pause_enabled()
+    assert model.pause_action_label() == "Pause preview"
+    assert preview_view_update(mut model, PreviewViewMsg.Started) is .Err(PreviewViewError.PreviewAlreadyRunning)
+    let paused = preview_view_update(mut model, PreviewViewMsg.Pause)
+    assert paused is .Ok(PreviewViewEffect.PauseRequested)
+    assert model.phase is PreviewRunPhase.Paused
+    assert model.phase.preview_status() is prophesee_capture.commands.PreviewStatus.Paused
+    assert model.phase.status_label() == "Preview paused"
+    assert model.pause_action_label() == "Resume preview"
+    assert preview_view_update(mut model, PreviewViewMsg.Pause) is .Err(PreviewViewError.PreviewAlreadyPaused)
+    let resumed = preview_view_update(mut model, PreviewViewMsg.Resume)
+    assert resumed is .Ok(PreviewViewEffect.ResumeRequested)
+    assert model.phase is PreviewRunPhase.Running
+    assert preview_view_update(mut model, PreviewViewMsg.Resume) is .Err(PreviewViewError.PreviewAlreadyRunning)
+    let source_changed = preview_view_update(mut model, PreviewViewMsg.SourceChanged { source: PreviewSource.Synthetic })
+    assert source_changed is .Ok(PreviewViewEffect.UploadCleared)
+    assert model.phase is PreviewRunPhase.Stopped
+    assert model.source() is PreviewSource.Synthetic
+    assert model.upload_label() == "No frame from Test source"
+    let _ = preview_view_update(mut model, PreviewViewMsg.Started)
+    let toggled = preview_view_update(mut model, PreviewViewMsg.ToggleFitPolicy)
+    assert toggled is .Ok(PreviewViewEffect.None)
+    assert model.fit_policy is PreviewFitPolicy.FreeZoom
+    assert model.fit_policy.label() == "Free zoom"
+    assert !model.fit_policy.is_fit_to_window()
+    assert preview_fit_policy_from_fit_to_window(true) is PreviewFitPolicy.FitToWindow
+    assert preview_fit_policy_from_fit_to_window(false) is PreviewFitPolicy.FreeZoom
+    assert model.fit_policy_label() == "Free zoom"
+    let policy = preview_view_update(mut model, PreviewViewMsg.SetFitPolicy(PreviewFitPolicy.FitToWindow))
+    assert policy is .Ok(PreviewViewEffect.FitRequested)
+    assert model.fit_policy is PreviewFitPolicy.FitToWindow
+    let view_descriptor = model.descriptor()
+    assert view_descriptor.phase_label == "Preview running"
+    assert view_descriptor.pause_label == "Pause preview"
+    assert view_descriptor.pause_enabled
+    assert view_descriptor.pause_disabled_reason == ""
+    assert view_descriptor.fit_label == "Fit preview"
+    assert view_descriptor.fit_enabled
+    assert view_descriptor.fit_policy_label == "Fit to window"
+    assert view_descriptor.source_label == "Test source"
+    assert view_descriptor.image_present == false
+    assert view_descriptor.frame is PreviewFrameDescriptor.NoFrame { .. }
+    let unavailable_descriptor = PreviewViewState.unavailable().descriptor()
+    assert unavailable_descriptor.phase_label == "Preview unavailable"
+    assert unavailable_descriptor.pause_label == "Preview unavailable"
+    assert !unavailable_descriptor.pause_enabled
+    assert unavailable_descriptor.pause_disabled_reason == "Select a preview source first"
+    assert unavailable_descriptor.fit_label == "Preview unavailable"
+    assert !unavailable_descriptor.fit_enabled
+    let fill = PreviewViewState.new(PreviewSource.Camera)
+    assert fill.accessibility_summary().contains("Preview stopped")
+    assert !fill.image_present()
+    let fill_descriptor = fill.descriptor()
+    assert fill_descriptor.phase_label == "Preview stopped"
+    assert fill_descriptor.pause_label == "Preview stopped"
+    assert fill_descriptor.pause_disabled_reason == "Start preview first"
+    assert fill_descriptor.fit_label == "Fit preview"
+    assert fill_descriptor.fit_enabled
+    assert fill_descriptor.source_label == "Camera"
+}
+
+test "preview view upload failure retry and empty states never fabricate pixels" {
+    let model = PreviewViewState.new(PreviewSource.Replay)
+    let frame = PreviewFrameSummary {
+        source: PreviewSource.Replay
+        sequence: 7u64
+        width: 1280u32
+        height: 720u32
+    }
+    assert preview_view_update(mut model, PreviewViewMsg.FrameReady { frame: frame }) is .Err(PreviewViewError.PreviewNotRunning)
+    let empty_stopped = preview_view_update(mut model, PreviewViewMsg.FrameEmpty { source: PreviewSource.Replay })
+    assert empty_stopped is .Err(PreviewViewError.PreviewNotRunning)
+    let _ = preview_view_update(mut model, PreviewViewMsg.Started)
+    let bad_frame = PreviewFrameSummary {
+        source: PreviewSource.Replay
+        sequence: 7u64
+        width: 0u32
+        height: 720u32
+    }
+    assert preview_view_update(mut model, PreviewViewMsg.FrameReady { frame: bad_frame }) is .Err(PreviewViewError.InvalidFrameDimensions { width: 0u32, height: 720u32 })
+    let wrong_source = PreviewFrameSummary {
+        source: PreviewSource.Camera
+        sequence: 7u64
+        width: 1280u32
+        height: 720u32
+    }
+    assert preview_view_update(mut model, PreviewViewMsg.FrameReady { frame: wrong_source }) is .Err(PreviewViewError.SourceMismatch {
+        expected: PreviewSource.Replay
+        received: PreviewSource.Camera
+    })
+    let pending = preview_view_update(mut model, PreviewViewMsg.FrameReady { frame: frame })
+    assert pending is .Ok(PreviewViewEffect.UploadRequested { sequence: 7u64, attempt: 1u32 })
+    assert model.upload == PreviewUploadState.Pending { frame: frame, attempt: 1u32 }
+    assert !model.image_present()
+    assert model.frame_descriptor() == PreviewFrameDescriptor.NoFrame { source: PreviewSource.Replay }
+    assert model.image_label().contains("no image presented yet")
+    assert model.upload_label() == "Uploading frame 7 (attempt 1)"
+    let wrong_completion = preview_view_update(mut model, PreviewViewMsg.UploadSucceeded { sequence: 8u64 })
+    assert wrong_completion is .Err(PreviewViewError.UploadSequenceMismatch { expected: 7u64, received: 8u64 })
+    let pause_while_pending = preview_view_update(mut model, PreviewViewMsg.Pause)
+    assert pause_while_pending is .Ok(PreviewViewEffect.PauseRequested)
+    let success = preview_view_update(mut model, PreviewViewMsg.UploadSucceeded { sequence: 7u64 })
+    assert success is .Ok(PreviewViewEffect.None)
+    assert model.phase is PreviewRunPhase.Paused
+    assert model.upload == PreviewUploadState.Presented { frame: frame }
+    assert model.image_present()
+    assert model.frame_descriptor() == PreviewFrameDescriptor.Frame {
+        source: PreviewSource.Replay
+        sequence: 7u64
+        width: 1280u32
+        height: 720u32
+    }
+    assert model.image_label().contains("1280 × 720 px")
+    assert model.image_label().contains("image ready")
+    assert model.upload_label() == "Preview ready · frame 7"
+    assert preview_view_update(mut model, PreviewViewMsg.UploadFailed { sequence: 7u64, failure: PreviewUploadFailure.BackendRejected }) is .Err(PreviewViewError.UploadNotPending)
+    let _ = preview_view_update(mut model, PreviewViewMsg.Resume)
+    let next_frame = PreviewFrameSummary {
+        source: PreviewSource.Replay
+        sequence: 8u64
+        width: 1280u32
+        height: 720u32
+    }
+    let pending2 = preview_view_update(mut model, PreviewViewMsg.FrameReady { frame: next_frame })
+    assert pending2 is .Ok(PreviewViewEffect.UploadRequested { sequence: 8u64, attempt: 1u32 })
+    let failed = preview_view_update(mut model, PreviewViewMsg.UploadFailed {
+        sequence: 8u64
+        failure: PreviewUploadFailure.BackendRejected
+    })
+    assert failed is .Ok(PreviewViewEffect.UploadCleared)
+    assert model.upload == PreviewUploadState.Failed {
+        frame: next_frame
+        failure: PreviewUploadFailure.BackendRejected
+        attempt: 1u32
+    }
+    assert !model.image_present()
+    assert model.frame_descriptor() == PreviewFrameDescriptor.NoFrame { source: PreviewSource.Replay }
+    assert model.image_label().contains("upload failed")
+    assert model.image_label().contains("no image presented")
+    assert model.upload_label().contains("Upload failed for frame 8 on attempt 1")
+    let failed_state = PreviewUploadState.Failed {
+        frame: next_frame
+        failure: PreviewUploadFailure.BackendRejected
+        attempt: 1u32
+    }
+    assert failed_state.can_retry()
+    let retried = preview_view_update(mut model, PreviewViewMsg.RetryUpload)
+    assert retried is .Ok(PreviewViewEffect.UploadRequested { sequence: 8u64, attempt: 2u32 })
+    assert model.upload == PreviewUploadState.Pending { frame: next_frame, attempt: 2u32 }
+    assert model.upload_label() == "Uploading frame 8 (attempt 2)"
+    let reset_by_frame = preview_view_update(mut model, PreviewViewMsg.FrameReady { frame: next_frame })
+    assert reset_by_frame is .Ok(PreviewViewEffect.UploadRequested { sequence: 8u64, attempt: 1u32 })
+    let success2 = preview_view_update(mut model, PreviewViewMsg.UploadSucceeded { sequence: 8u64 })
+    assert success2 is .Ok(PreviewViewEffect.None)
+    assert model.image_present()
+    assert preview_view_update(mut model, PreviewViewMsg.RetryUpload) is .Err(PreviewViewError.UploadNotFailed)
+    let empty_frame = preview_view_update(mut model, PreviewViewMsg.FrameEmpty { source: PreviewSource.Replay })
+    assert empty_frame is .Ok(PreviewViewEffect.UploadCleared)
+    assert model.upload == PreviewUploadState.Empty { source: PreviewSource.Replay }
+    assert !model.image_present()
+    assert model.image_label().contains("no frame presented")
+    let empty_wrong_source = preview_view_update(mut model, PreviewViewMsg.FrameEmpty { source: PreviewSource.Camera })
+    assert empty_wrong_source is .Err(PreviewViewError.SourceMismatch {
+        expected: PreviewSource.Replay
+        received: PreviewSource.Camera
+    })
+    let regressed = PreviewFrameSummary {
+        source: PreviewSource.Replay
+        sequence: 6u64
+        width: 1280u32
+        height: 720u32
+    }
+    let _ = preview_view_update(mut model, PreviewViewMsg.FrameReady { frame: next_frame })
+    let _ = preview_view_update(mut model, PreviewViewMsg.UploadSucceeded { sequence: 8u64 })
+    assert preview_view_update(mut model, PreviewViewMsg.FrameReady { frame: regressed }) is .Err(PreviewViewError.FrameSequenceRegressed { previous: 8u64, received: 6u64 })
+    let stopped = preview_view_update(mut model, PreviewViewMsg.Stopped)
+    assert stopped is .Ok(PreviewViewEffect.UploadCleared)
+    assert model.phase is PreviewRunPhase.Stopped
+    assert model.upload == PreviewUploadState.Empty { source: PreviewSource.Replay }
+    assert !model.image_present()
+    assert model.frame_descriptor() == PreviewFrameDescriptor.NoFrame { source: PreviewSource.Replay }
+    assert PreviewUploadFailure.EmptyFrame.label() == "No pixels in frame"
+    assert PreviewUploadFailure.InvalidDimensions { width: 0u32, height: 4u32 }.label().contains("Invalid frame dimensions")
+    assert PreviewUploadFailure.PixelsUnavailable.label().len() > 0u64
+    assert PreviewUploadFailure.DeviceLost.label().len() > 0u64
+}

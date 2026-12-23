@@ -709,8 +709,92 @@ test "menu action codes round-trip through default menu order" {
     assert prophesee_capture.platform.menu_command_from_action_code(1i32) == .Some(prophesee_capture.platform.MenuCommand.About)
     assert prophesee_capture.platform.menu_command_from_action_code(8i32) == .Some(prophesee_capture.platform.MenuCommand.DisarmShaker)
     assert prophesee_capture.platform.menu_command_from_action_code(10i32) == .Some(prophesee_capture.platform.MenuCommand.Quit)
-    assert prophesee_capture.platform.menu_command_from_action_code(11i32) is .None
+    assert prophesee_capture.platform.menu_command_from_action_code(11i32) == .Some(prophesee_capture.platform.MenuCommand.Undo)
+    assert prophesee_capture.platform.menu_command_from_action_code(20i32) == .Some(prophesee_capture.platform.MenuCommand.StartRecording)
+    assert prophesee_capture.platform.menu_command_from_action_code(29i32) == .Some(prophesee_capture.platform.MenuCommand.RestoreBenchDisplays)
+    assert prophesee_capture.platform.menu_command_from_action_code(30i32) is .None
     assert prophesee_capture.platform.menu_command_from_action_code(-1i32) is .None
+}
+
+test "complete native menu model covers sections commands shortcuts and install descriptors" {
+    let sections = prophesee_capture.platform.MENU_SECTIONS
+    assert sections.len() == 7u64
+    let ordered = prophesee_capture.platform.native_menu_commands_in_order()
+    assert ordered.len() == 29u64
+    let seen: Vec<prophesee_capture.platform.MenuCommand> = []
+    for command in ordered {
+        assert !seen.contains(command)
+        seen.push(command)
+        let code = command.action_code()
+        assert code >= 1i32 && code <= 29i32
+        assert prophesee_capture.platform.menu_command_from_action_code(code) == .Some(command)
+        assert command.section().title().len() > 0u64
+        assert command.label().len() > 0u64
+        assert prophesee_capture.platform.menu_modifiers_valid(command.modifier_mask())
+        let key = command.key_equivalent()
+        assert key.len() <= 1u64
+    }
+    assert prophesee_capture.platform.MenuCommand.Quit.section() is prophesee_capture.platform.MenuSection.Application
+    assert prophesee_capture.platform.MenuCommand.CloseWindow.section() is prophesee_capture.platform.MenuSection.Window
+    assert prophesee_capture.platform.MenuCommand.EnterFullScreen.section() is prophesee_capture.platform.MenuSection.View
+    assert prophesee_capture.platform.MenuCommand.Undo.section() is prophesee_capture.platform.MenuSection.Edit
+    assert prophesee_capture.platform.MenuCommand.HideApp.section() is prophesee_capture.platform.MenuSection.Application
+    assert prophesee_capture.platform.MenuCommand.OpenRecording.section() is prophesee_capture.platform.MenuSection.File
+    assert prophesee_capture.platform.MenuSection.Edit.title() == "Edit"
+    assert prophesee_capture.platform.MenuSection.Application.title() == "Prophesee Capture"
+
+    let states: Vec<prophesee_capture.platform.MenuCommandStateEntry> = [
+        prophesee_capture.platform.MenuCommandStateEntry {
+            command: prophesee_capture.platform.MenuCommand.ToggleFocus
+            state: prophesee_capture.platform.MenuCommandState { enabled: true, checked: true }
+        },
+        prophesee_capture.platform.MenuCommandStateEntry {
+            command: prophesee_capture.platform.MenuCommand.StopRecording
+            state: prophesee_capture.platform.MenuCommandState { enabled: false, checked: false }
+        },
+    ]
+    let descriptor = prophesee_capture.platform.native_menu_install_descriptor(states)
+    assert descriptor.roots.len() == 7u64
+    assert descriptor.item_count() == 29u64
+    assert descriptor.contains_command(prophesee_capture.platform.MenuCommand.Quit)
+    assert descriptor.contains_command(prophesee_capture.platform.MenuCommand.CloseWindow)
+    assert descriptor.contains_command(prophesee_capture.platform.MenuCommand.EnterFullScreen)
+    assert descriptor.contains_command(prophesee_capture.platform.MenuCommand.ShowAll)
+    assert descriptor.contains_command(prophesee_capture.platform.MenuCommand.SelectAll)
+    assert descriptor.state_for(prophesee_capture.platform.MenuCommand.ToggleFocus) == .Some(prophesee_capture.platform.MenuCommandState {
+        enabled: true
+        checked: true
+    })
+    assert descriptor.state_for(prophesee_capture.platform.MenuCommand.StopRecording) == .Some(prophesee_capture.platform.MenuCommandState {
+        enabled: false
+        checked: false
+    })
+    assert descriptor.state_for(prophesee_capture.platform.MenuCommand.Quit) == .Some(prophesee_capture.platform.MenuCommandState {
+        enabled: true
+        checked: false
+    })
+    for root in descriptor.roots {
+        assert root.title.len() > 0u64
+        assert root.items.len() > 0u64
+        for item in root.items {
+            match item {
+                prophesee_capture.platform.NativeMenuItemSpec.Command {
+                    command
+                    title
+                    action_code
+                    key_equivalent
+                    modifiers
+                    ..
+                } => {
+                    assert action_code == command.action_code()
+                    assert title == command.label()
+                    assert key_equivalent == command.key_equivalent()
+                    assert modifiers == command.modifier_mask()
+                }
+                prophesee_capture.platform.NativeMenuItemSpec.Separator => ()
+            }
+        }
+    }
 }
 
 test "platform host events dispatch to existing blood domain models" {

@@ -416,3 +416,313 @@ test "responsive contracts leave hardware state and surface labels truthful" {
     assert state.camera_state is .Unknown
     assert state.wavegen_output is .Unknown
 }
+
+test "responsive transport and rate rows wrap and flag overflow without clipping" {
+    assert ScrollAxis.None.label() == "none"
+    assert ScrollAxis.Horizontal.has_horizontal() && !ScrollAxis.Horizontal.has_vertical()
+    assert ScrollAxis.Vertical.has_vertical() && !ScrollAxis.Vertical.has_horizontal()
+    assert ScrollAxis.Both.has_horizontal() && ScrollAxis.Both.has_vertical()
+    assert scroll_axis_for_deltas(4.0, 0.0) is .Horizontal
+    assert scroll_axis_for_deltas(0.0, -3.0) is .Vertical
+    assert scroll_axis_for_deltas(1.0, 1.0) is .Both
+    assert scroll_axis_for_deltas(0.0, 0.0) is ScrollAxis.None
+    assert scroll_axis_for_deltas(std.f32.NAN, std.f32.INFINITY) is ScrollAxis.None
+
+    let narrow = responsive_transport_metrics(236.0, 14.0)
+    assert narrow.primary_row.row_count == 1u64
+    assert narrow.primary_row.fits
+    assert narrow.range_row.item_count == 4u64
+    assert narrow.range_row.row_count == 2u64
+    assert narrow.range_row.fits
+    assert narrow.rate_row.item_count == 5u64
+    assert narrow.rate_row.row_count == 2u64
+    assert narrow.rate_row.fits
+    assert narrow.fits
+    assert narrow.primary_row.row_height_pts == RESPONSIVE_CONTROL_HIT_HEIGHT_REM * 14.0
+    assert narrow.primary_height_pts == narrow.primary_row.height_pts
+    assert narrow.transport_height_pts == narrow.primary_row.height_pts + REPLAY_UI_ROW_GAP_REM * 14.0 + narrow.range_row.height_pts
+    assert narrow.rate_height_pts == narrow.rate_row.height_pts
+    assert narrow.rate_row.height_pts > narrow.primary_row.height_pts
+
+    let wide = responsive_transport_metrics(400.0, 16.0)
+    assert wide.primary_row.row_count == 1u64
+    assert wide.range_row.row_count == 1u64
+    assert wide.rate_row.row_count == 1u64
+    assert wide.primary_row.fits && wide.range_row.fits && wide.rate_row.fits
+    assert wide.fits
+    assert wide.rate_height_pts == RESPONSIVE_CONTROL_HIT_HEIGHT_REM * 16.0
+
+    let wrapped = responsive_transport_metrics(100.0, 14.0)
+    assert wrapped.primary_row.row_count == 2u64
+    assert wrapped.range_row.row_count == 4u64
+    assert wrapped.range_row.widest_row_pts <= 100.0 + 0.001
+    assert wrapped.fits
+
+    let too_narrow = responsive_transport_metrics(40.0, 14.0)
+    assert !too_narrow.fits
+    assert too_narrow.primary_row.overflow_pts > 0.0
+    assert !too_narrow.rate_row.fits
+    assert !responsive_transport_metrics(std.f32.NAN, 14.0).fits
+    let zero_rem = responsive_transport_metrics(300.0, 0.0)
+    assert zero_rem.fits
+    assert zero_rem.rate_row.row_height_pts == RESPONSIVE_CONTROL_HIT_HEIGHT_REM * MIN_REM
+}
+
+test "responsive window minimums traffic-light clearance labels and tabular units stay bounded" {
+    let minimum = responsive_window_metrics(640.0, 480.0)
+    assert minimum.fit is .Minimum
+    assert minimum.minimum_width_pts == RESPONSIVE_MIN_WINDOW_WIDTH_PTS
+    assert minimum.minimum_height_pts == RESPONSIVE_MIN_WINDOW_HEIGHT_PTS
+    assert minimum.width_pts == 640.0 && minimum.height_pts == 480.0
+    assert minimum.compact
+    assert responsive_window_meets_minimum(640.0, 480.0)
+    assert ResponsiveWindowFit.Minimum.label() == "minimum"
+    assert responsive_window_metrics(700.0, 500.0).fit is .AboveMinimum
+    assert responsive_window_metrics(1440.0, 900.0).fit is .AboveMinimum
+    assert !responsive_window_metrics(1440.0, 900.0).compact
+    assert responsive_window_metrics(639.0, 480.0).fit is .BelowMinimum
+    assert responsive_window_metrics(640.0, 479.0).fit is .BelowMinimum
+    assert responsive_window_metrics(std.f32.NAN, 480.0).fit is .BelowMinimum
+    assert responsive_window_metrics(-10.0, 480.0).fit is .BelowMinimum
+    assert !responsive_window_meets_minimum(0.0, 0.0)
+    assert ResponsiveWindowFit.BelowMinimum.label() == "below_minimum"
+    assert ResponsiveWindowFit.AboveMinimum.label() == "above_minimum"
+    assert responsive_layout_plan(640.0, 480.0).fits
+
+    let traffic = responsive_traffic_light_metrics(14.0)
+    assert traffic.rem_size == 14.0
+    assert traffic.leading_inset_pts == 14.0 * TITLEBAR_LEADING_INSET_REM
+    assert traffic.leading_inset_pts >= MACOS_TRAFFIC_LIGHT_CLEARANCE_PT
+    assert traffic.clearance_width_pts == MACOS_TRAFFIC_LIGHT_CLEARANCE_PT
+    assert traffic.clearance_height_pts == MACOS_TRAFFIC_LIGHT_HEIGHT_PT
+    assert traffic.safe_title_offset_pts >= traffic.clearance_width_pts
+    assert traffic.clears_traffic_lights
+    let invalid_rem = responsive_traffic_light_metrics(0.0)
+    assert invalid_rem.rem_size == MIN_REM
+    assert invalid_rem.clears_traffic_lights
+    assert invalid_rem.safe_title_offset_pts >= invalid_rem.clearance_width_pts
+
+    let title = responsive_window_title_metrics("  Prophesee Capture  ", 160.0, 14.0)
+    assert title.label == "Prophesee Capture"
+    assert title.leading_inset_pts == traffic.safe_title_offset_pts
+    assert title.clearance_width_pts == MACOS_TRAFFIC_LIGHT_CLEARANCE_PT
+    assert title.clears_traffic_lights
+    assert !responsive_window_title_metrics("", 160.0, 14.0).clears_traffic_lights
+    assert !responsive_window_title_metrics("   ", 160.0, 14.0).clears_traffic_lights
+    assert !responsive_window_title_metrics("Prophesee Capture", 0.0, 14.0).clears_traffic_lights
+    assert responsive_window_title_metrics("Prophesee Capture", 160.0, 16.0).clears_traffic_lights
+
+    let text = responsive_text_metrics(14.0)
+    assert text.rem_size == 14.0
+    assert text.heading_font_pts == HEADING_FONT_REM * 14.0
+    assert text.section_font_pts == SECTION_FONT_REM * 14.0
+    assert text.body_font_pts == BODY_FONT_REM * 14.0
+    assert text.small_font_pts == SMALL_FONT_REM * 14.0
+    assert text.body_line_height_pts == BODY_LINE_HEIGHT_REM * 14.0
+    assert text.tabular_values && text.baseline_aligned
+    let wider_text = responsive_text_metrics(16.0)
+    assert wider_text.body_font_pts > text.body_font_pts
+    assert responsive_text_metrics(0.0).rem_size == MIN_REM
+    assert responsive_quantity_label(" 12.5 ", " ms ") == .Some("12.5 ms")
+    assert responsive_quantity_label("1", "") == .Some("1")
+    assert responsive_quantity_label("   ", "ms") is .None
+}
+
+test "responsive stacked pane metrics preserve non-shrinking geometry at minimum sizes" {
+    let compact = responsive_layout_plan(640.0, 480.0)
+    let stacked = responsive_stacked_metrics(compact)
+    assert stacked.stacked
+    assert !stacked.panes_fill
+    assert stacked.panes_non_shrinking
+    assert stacked.fits
+    assert stacked.scroll_extent_pts > 0.0
+    assert stacked.content_height_pts > stacked.inner_height_pts
+    assert compact.left_rail.non_shrinking
+    assert compact.preview_pane.non_shrinking
+    assert compact.right_rail.non_shrinking
+    assert compact.left_rail.height_sizing is .Hug
+    assert compact.preview_pane.height_sizing is .Hug
+    assert compact.right_rail.height_sizing is .Hug
+    assert compact.preview_pane.height_pts >= compact.preview_pane.min_height_pts
+    let tall = responsive_stacked_metrics(responsive_layout_plan(900.0, 700.0))
+    assert tall.stacked && tall.fits && tall.panes_non_shrinking && !tall.panes_fill
+    let wide = responsive_stacked_metrics(responsive_layout_plan(1440.0, 480.0))
+    assert !wide.stacked
+    assert wide.panes_non_shrinking
+    assert wide.panes_fill
+    assert wide.fits
+    assert wide.scroll_extent_pts == 0.0
+}
+
+test "nested rail log and plot scroll stay bounded while parent scroll is unchanged" {
+    let limits = [(120.0f32, 400.0f32), (320.0f32, 1000.0f32), (40.0f32, 120.0f32)]
+    let parent_scroll = 0.0f32
+    for limit in limits {
+        let (max_x, max_y) = limit
+        let offset0 = nested_scroll_offset(max_x, max_y)
+        assert offset0.x_pts == 0.0 && offset0.y_pts == 0.0
+        let began = apply_nested_scroll_wheel(
+            offset0,
+            ScrollContainmentState.Idle,
+            ResponsiveWheelEvent {
+                dx: 0.0
+                dy: 20.0
+                phase: ui.ScrollPhase.Began
+                momentum_phase: ui.ScrollPhase.None
+                precise: true
+            },
+        )
+        assert began.transition.consumed
+        assert !began.transition.bubbles_to_ancestor
+        assert began.transition.propagation_stopped
+        assert began.transition.state is .Direct
+        assert began.transition.axis is .Vertical
+        assert began.transition.vertical_motion && !began.transition.horizontal_motion
+        assert !began.transition.momentum
+        assert began.transition.forwarded.dy == 20.0
+        assert began.transition.forwarded.precise
+        assert began.offset.y_pts == 20.0
+        assert began.scrolled_y_pts == 20.0
+        if began.transition.bubbles_to_ancestor {
+            parent_scroll += began.transition.forwarded.dy
+        }
+        assert parent_scroll == 0.0
+
+        let moved = apply_nested_scroll_wheel(
+            began.offset,
+            began.transition.state,
+            ResponsiveWheelEvent {
+                dx: 8.0
+                dy: 30.0
+                phase: ui.ScrollPhase.Changed
+                momentum_phase: ui.ScrollPhase.None
+                precise: true
+            },
+        )
+        assert moved.transition.state is .Direct
+        assert moved.transition.axis is .Both
+        assert moved.transition.horizontal_motion && moved.transition.vertical_motion
+        assert moved.transition.forwarded.dx == 8.0
+        assert moved.transition.forwarded.dy == 30.0
+        assert moved.offset.x_pts == 8.0
+        assert moved.offset.y_pts == 50.0
+        assert moved.scrolled_x_pts == 8.0
+        assert moved.scrolled_y_pts == 30.0
+        assert moved.offset.x_pts >= 0.0 && moved.offset.x_pts <= max_x
+        assert moved.offset.y_pts >= 0.0 && moved.offset.y_pts <= max_y
+        if moved.transition.bubbles_to_ancestor {
+            parent_scroll += moved.transition.forwarded.dy
+        }
+        assert parent_scroll == 0.0
+
+        let momentum = apply_nested_scroll_wheel(
+            moved.offset,
+            moved.transition.state,
+            ResponsiveWheelEvent {
+                dx: 2.0
+                dy: 60.0
+                phase: ui.ScrollPhase.Ended
+                momentum_phase: ui.ScrollPhase.Changed
+                precise: true
+            },
+        )
+        assert momentum.transition.state is .Momentum
+        assert momentum.transition.momentum
+        assert momentum.transition.consumed && !momentum.transition.bubbles_to_ancestor
+        assert momentum.transition.propagation_stopped
+        assert momentum.transition.axis is .Both
+        assert momentum.transition.forwarded.phase is .Ended
+        assert momentum.transition.forwarded.momentum_phase is .Changed
+        assert momentum.transition.forwarded.precise
+        assert momentum.offset.x_pts >= 0.0 && momentum.offset.x_pts <= max_x
+        assert momentum.offset.y_pts >= 0.0 && momentum.offset.y_pts <= max_y
+        assert !momentum.at_edge
+        if momentum.transition.bubbles_to_ancestor {
+            parent_scroll += momentum.transition.forwarded.dy
+        }
+        assert parent_scroll == 0.0
+
+        let ended = apply_nested_scroll_wheel(
+            momentum.offset,
+            momentum.transition.state,
+            ResponsiveWheelEvent {
+                dx: 0.0
+                dy: 0.0
+                phase: ui.ScrollPhase.None
+                momentum_phase: ui.ScrollPhase.Ended
+                precise: true
+            },
+        )
+        assert ended.transition.state is .Ended
+        assert ended.transition.momentum
+        assert ended.transition.axis is ScrollAxis.None
+        assert !ended.transition.horizontal_motion && !ended.transition.vertical_motion
+        assert ended.offset == momentum.offset
+        assert ended.scrolled_x_pts == 0.0 && ended.scrolled_y_pts == 0.0
+        if ended.transition.bubbles_to_ancestor {
+            parent_scroll += ended.transition.forwarded.dy
+        }
+        assert parent_scroll == 0.0
+
+        let clamped = apply_nested_scroll_wheel(
+            ended.offset,
+            ended.transition.state,
+            ResponsiveWheelEvent {
+                dx: 9999.0
+                dy: 9999.0
+                phase: ui.ScrollPhase.Changed
+                momentum_phase: ui.ScrollPhase.None
+                precise: false
+            },
+        )
+        assert clamped.at_edge
+        assert clamped.offset.x_pts == max_x
+        assert clamped.offset.y_pts == max_y
+        assert clamped.transition.state is .Direct
+        assert clamped.transition.consumed && !clamped.transition.bubbles_to_ancestor
+        assert clamped.transition.propagation_stopped
+        if clamped.transition.bubbles_to_ancestor {
+            parent_scroll += clamped.transition.forwarded.dy
+        }
+        assert parent_scroll == 0.0
+
+        let back = apply_nested_scroll_wheel(
+            clamped.offset,
+            clamped.transition.state,
+            ResponsiveWheelEvent {
+                dx: -9999.0
+                dy: -9999.0
+                phase: ui.ScrollPhase.Changed
+                momentum_phase: ui.ScrollPhase.None
+                precise: false
+            },
+        )
+        assert back.at_edge
+        assert back.offset.x_pts == 0.0
+        assert back.offset.y_pts == 0.0
+        assert back.scrolled_x_pts == -max_x
+        assert back.scrolled_y_pts == -max_y
+        if back.transition.bubbles_to_ancestor {
+            parent_scroll += back.transition.forwarded.dy
+        }
+        assert parent_scroll == 0.0
+    }
+    let base = nested_scroll_offset(100.0, 200.0)
+    let filtered = apply_nested_scroll_wheel(
+        base,
+        ScrollContainmentState.Idle,
+        ResponsiveWheelEvent {
+            dx: std.f32.NAN
+            dy: std.f32.INFINITY
+            phase: ui.ScrollPhase.None
+            momentum_phase: ui.ScrollPhase.None
+            precise: false
+        },
+    )
+    assert filtered.transition.axis is ScrollAxis.None
+    assert filtered.transition.forwarded.dx == 0.0
+    assert filtered.transition.forwarded.dy == 0.0
+    assert filtered.offset.x_pts == 0.0 && filtered.offset.y_pts == 0.0
+    assert filtered.transition.consumed && !filtered.transition.bubbles_to_ancestor
+    assert !filtered.at_edge
+}

@@ -2408,3 +2408,479 @@ pub fn draw_setup_bench_notice<Msg>(mut v: ui.View<Msg>, s: SetupBenchState, the
         })
     })
 }
+
+priv fn bench_wavegen_readiness(s: SetupBenchState) -> Result<(), SetupBenchRejection> {
+    match require_bench_device(s, s.bench.wavegen, HardwareDomain.WaveformGenerator) {
+        .Err(rejection) => .Err(rejection)
+        .Ok(()) => match s.wavegen.settings() {
+            .Err(validation) => .Err(SetupBenchRejection.Validation(validation))
+            .Ok(settings) => match validate_wavegen(settings, s.bench.wavegen_envelope) {
+                .Err(validation) => .Err(SetupBenchRejection.Validation(validation))
+                .Ok(()) => .Ok(())
+            }
+        }
+    }
+}
+
+priv fn bench_scope_readiness(s: SetupBenchState) -> Result<(), SetupBenchRejection> {
+    match require_bench_device(s, s.bench.scope, HardwareDomain.Oscilloscope) {
+        .Err(rejection) => .Err(rejection)
+        .Ok(()) => match s.scope.settings() {
+            .Err(validation) => .Err(SetupBenchRejection.Validation(validation))
+            .Ok(settings) => match validate_scope(settings, s.bench.scope_limits) {
+                .Err(validation) => .Err(SetupBenchRejection.Validation(validation))
+                .Ok(()) => .Ok(())
+            }
+        }
+    }
+}
+
+priv fn bench_needle_limits_readiness(s: SetupBenchState) -> Result<(), SetupBenchRejection> {
+    match require_bench_device(s, s.bench.scope, HardwareDomain.Oscilloscope) {
+        .Err(rejection) => .Err(rejection)
+        .Ok(()) => match s.bench.needle_calibration {
+            NeedleCalibrationReading.Unknown => {
+                .Err(SetupBenchRejection.Unavailable(RailReason.CalibrationUnknown))
+            }
+            NeedleCalibrationReading.Unavailable { reason } => {
+                .Err(SetupBenchRejection.Unavailable(reason))
+            }
+            NeedleCalibrationReading.Supplied { .. } => match s.needle.limits() {
+                .Err(validation) => .Err(SetupBenchRejection.Validation(validation))
+                .Ok(limits) => match validate_needle_limits(limits) {
+                    .Err(validation) => .Err(SetupBenchRejection.Validation(validation))
+                    .Ok(()) => .Ok(())
+                }
+            }
+        }
+    }
+}
+
+pub fn SetupBenchState.operation_readiness(
+    s: SetupBenchState,
+    operation: SetupBenchOperation,
+) -> Result<(), SetupBenchRejection> {
+    match operation {
+        SetupBenchOperation.CheckCamera | SetupBenchOperation.SelectSource => require_setup_control(s),
+        SetupBenchOperation.ChooseDestinationFolder
+        | SetupBenchOperation.OpenRecordingContext
+        | SetupBenchOperation.OpenProvenance => .Ok(()),
+        SetupBenchOperation.OpenDestinationFolder => if s.setup.destination.is_configured() {
+            .Ok(())
+        } else {
+            .Err(SetupBenchRejection.Validation(RailValidation.DestinationNotConfigured))
+        },
+        SetupBenchOperation.ApplyStartupRequirements => match require_setup_control(s) {
+            .Err(rejection) => .Err(rejection)
+            .Ok(()) => match s.startup_requirements() {
+                .Ok(_) => .Ok(())
+                .Err(validation) => .Err(SetupBenchRejection.Validation(validation))
+            }
+        },
+        SetupBenchOperation.ReconnectPiezo => require_bench_control(s),
+        SetupBenchOperation.ConfigureWavegen
+        | SetupBenchOperation.ArmWavegenShaker => bench_wavegen_readiness(s),
+        SetupBenchOperation.DisarmShaker => match require_bench_device(s, s.bench.wavegen, HardwareDomain.WaveformGenerator) {
+            .Err(rejection) => .Err(rejection)
+            .Ok(()) => .Ok(())
+        },
+        SetupBenchOperation.ConfigureScope => bench_scope_readiness(s),
+        SetupBenchOperation.CalibrateNeedle => match require_bench_device(s, s.bench.scope, HardwareDomain.Oscilloscope) {
+            .Err(rejection) => .Err(rejection)
+            .Ok(()) => .Ok(())
+        },
+        SetupBenchOperation.ApplyNeedleSoftLimits => bench_needle_limits_readiness(s),
+        SetupBenchOperation.RestoreBenchDisplays => match require_bench_control(s) {
+            .Err(rejection) => .Err(rejection)
+            .Ok(()) => match s.bench.display_restore {
+                DisplayRestoreState.Restorable => .Ok(())
+                DisplayRestoreState.Unknown => {
+                    .Err(SetupBenchRejection.Unavailable(RailReason.DisplayRestoreUnknown))
+                }
+                DisplayRestoreState.Unavailable { reason } => {
+                    .Err(SetupBenchRejection.Unavailable(reason))
+                }
+            }
+        }
+    }
+}
+
+pub const BENCH_APPLY_TIMEOUT_MS: u64 = 15_000u64;
+priv const BENCH_READBACK_TOLERANCE: f64 = 0.000000001;
+
+@derive(Copy, Eq)
+pub enum BenchReadbackError {
+    NoPending
+    InvalidGeneration { generation: u64 }
+    StaleGeneration { expected: u64, received: u64 }
+    DeadlineNotReached { deadline_ms: u64, now_ms: u64 }
+    DeadlineExceeded { generation: u64, deadline_ms: u64, now_ms: u64 }
+    DeviceUnavailable(HardwareDomain)
+    ReadbackUnknown(HardwareDomain)
+    ReadbackMismatch
+}
+
+pub fn BenchReadbackError.label(error: BenchReadbackError) -> str {
+    match error {
+        BenchReadbackError.NoPending => "No bench update is pending"
+        BenchReadbackError.InvalidGeneration { generation } => "Invalid bench generation ${generation}"
+        BenchReadbackError.StaleGeneration { expected, received } => "Stale bench update ${received}; expected ${expected}"
+        BenchReadbackError.DeadlineNotReached { deadline_ms, now_ms } => "Bench deadline ${deadline_ms} ms not reached at ${now_ms} ms"
+        BenchReadbackError.DeadlineExceeded { generation, deadline_ms, now_ms } => "Bench update ${generation} timed out at ${now_ms} ms (deadline ${deadline_ms} ms)"
+        BenchReadbackError.DeviceUnavailable(domain) => "${rail_domain_name(domain)} is unavailable"
+        BenchReadbackError.ReadbackUnknown(domain) => "${rail_domain_name(domain)} readback is unknown"
+        BenchReadbackError.ReadbackMismatch => "Hardware readback did not confirm the requested settings"
+    }
+}
+
+pub fn BenchReadbackError.remedy(error: BenchReadbackError) -> str {
+    match error {
+        BenchReadbackError.NoPending => "Apply the settings again."
+        BenchReadbackError.InvalidGeneration { .. } => "Retry the bench update."
+        BenchReadbackError.StaleGeneration { .. } => "Wait for the current bench update to finish."
+        BenchReadbackError.DeadlineNotReached { .. } => "Wait for the bench hardware to respond."
+        BenchReadbackError.DeadlineExceeded { .. } => "Check the instrument connection, then apply the settings again."
+        BenchReadbackError.DeviceUnavailable(_) => "Reconnect the instrument, then apply the settings again."
+        BenchReadbackError.ReadbackUnknown(_) => "Reconnect and query the instrument readback before retrying."
+        BenchReadbackError.ReadbackMismatch => "Check the instrument front panel and reapply the settings."
+    }
+}
+
+@derive(Copy, Eq)
+pub enum BenchApplyState {
+    Idle
+    Pending { generation: u64, deadline_ms: u64 }
+    Confirmed { generation: u64 }
+    Rejected { rejection: SetupBenchRejection }
+    Failed { generation: u64, cause: BenchReadbackError }
+}
+
+pub fn BenchApplyState.is_pending(state: BenchApplyState) -> bool {
+    match state {
+        BenchApplyState.Pending { .. } => true
+        BenchApplyState.Idle
+        | BenchApplyState.Confirmed { .. }
+        | BenchApplyState.Rejected { .. }
+        | BenchApplyState.Failed { .. } => false
+    }
+}
+
+pub fn BenchApplyState.is_confirmed(state: BenchApplyState) -> bool {
+    match state {
+        BenchApplyState.Confirmed { .. } => true
+        BenchApplyState.Idle
+        | BenchApplyState.Pending { .. }
+        | BenchApplyState.Rejected { .. }
+        | BenchApplyState.Failed { .. } => false
+    }
+}
+
+pub fn BenchApplyState.label(state: BenchApplyState) -> str {
+    match state {
+        BenchApplyState.Idle => "Idle"
+        BenchApplyState.Pending { .. } => "Waiting for hardware readback"
+        BenchApplyState.Confirmed { generation } => "Confirmed by readback (${generation})"
+        BenchApplyState.Rejected { rejection } => "Rejected: ${rejection.label()}"
+        BenchApplyState.Failed { cause, .. } => "Failed: ${cause.label()}"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct BenchApplyTransaction {
+    pub state: BenchApplyState = BenchApplyState.Idle
+    pub expected_wavegen: Option<WavegenSettings> = Option.None
+    pub expected_scope: Option<ScopeSettings> = Option.None
+    pub expected_needle: Option<NeedleLimits> = Option.None
+}
+
+pub fn BenchApplyTransaction.new() -> BenchApplyTransaction {
+    BenchApplyTransaction {
+        state: BenchApplyState.Idle
+        expected_wavegen: Option.None
+        expected_scope: Option.None
+        expected_needle: Option.None
+    }
+}
+
+priv fn bench_close_f64(left: f64, right: f64) -> bool {
+    if !std.f64.is_finite(left) || !std.f64.is_finite(right) {
+        return false
+    }
+    let diff: f64 = std.f64.abs(left - right)
+    let left_abs: f64 = std.f64.abs(left)
+    let right_abs: f64 = std.f64.abs(right)
+    let scale: f64 = if left_abs > right_abs { left_abs } else { right_abs }
+    let scaled: f64 = scale * BENCH_READBACK_TOLERANCE
+    let tolerance: f64 = if scaled > BENCH_READBACK_TOLERANCE { scaled } else { BENCH_READBACK_TOLERANCE }
+    diff <= tolerance
+}
+
+priv fn bench_option_f64_matches(expected: Option<f64>, actual: f64) -> bool {
+    if !std.f64.is_finite(actual) {
+        return false
+    }
+    match expected {
+        Option.Some(value) => bench_close_f64(value, actual)
+        Option.None => true
+    }
+}
+
+priv fn bench_pending_matches(state: BenchApplyState, generation: u64) -> Result<(), BenchReadbackError> {
+    match state {
+        BenchApplyState.Pending { generation: current, .. } => {
+            if current != generation {
+                .Err(BenchReadbackError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            } else {
+                .Ok(())
+            }
+        }
+        BenchApplyState.Idle
+        | BenchApplyState.Confirmed { .. }
+        | BenchApplyState.Rejected { .. }
+        | BenchApplyState.Failed { .. } => .Err(BenchReadbackError.NoPending)
+    }
+}
+
+priv fn bench_transaction_clear_expectations(mut t: BenchApplyTransaction) {
+    t.expected_wavegen = Option.None
+    t.expected_scope = Option.None
+    t.expected_needle = Option.None
+}
+
+pub fn BenchApplyTransaction.begin_wavegen(
+    mut t: BenchApplyTransaction,
+    settings: WavegenSettings,
+    generation: u64,
+    now_ms: u64,
+) -> Result<(), BenchReadbackError> {
+    if generation == 0u64 {
+        return .Err(BenchReadbackError.InvalidGeneration { generation })
+    }
+    t.state = BenchApplyState.Pending {
+        generation
+        deadline_ms: std.u64.saturating_add(now_ms, BENCH_APPLY_TIMEOUT_MS)
+    }
+    t.expected_wavegen = Option.Some(settings)
+    t.expected_scope = Option.None
+    t.expected_needle = Option.None
+    .Ok(())
+}
+
+pub fn BenchApplyTransaction.begin_scope(
+    mut t: BenchApplyTransaction,
+    settings: ScopeSettings,
+    generation: u64,
+    now_ms: u64,
+) -> Result<(), BenchReadbackError> {
+    if generation == 0u64 {
+        return .Err(BenchReadbackError.InvalidGeneration { generation })
+    }
+    t.state = BenchApplyState.Pending {
+        generation
+        deadline_ms: std.u64.saturating_add(now_ms, BENCH_APPLY_TIMEOUT_MS)
+    }
+    t.expected_wavegen = Option.None
+    t.expected_scope = Option.Some(settings)
+    t.expected_needle = Option.None
+    .Ok(())
+}
+
+pub fn BenchApplyTransaction.begin_needle_limits(
+    mut t: BenchApplyTransaction,
+    limits: NeedleLimits,
+    generation: u64,
+    now_ms: u64,
+) -> Result<(), BenchReadbackError> {
+    if generation == 0u64 {
+        return .Err(BenchReadbackError.InvalidGeneration { generation })
+    }
+    t.state = BenchApplyState.Pending {
+        generation
+        deadline_ms: std.u64.saturating_add(now_ms, BENCH_APPLY_TIMEOUT_MS)
+    }
+    t.expected_wavegen = Option.None
+    t.expected_scope = Option.None
+    t.expected_needle = Option.Some(limits)
+    .Ok(())
+}
+
+pub fn BenchApplyTransaction.reject(
+    mut t: BenchApplyTransaction,
+    rejection: SetupBenchRejection,
+) {
+    t.state = BenchApplyState.Rejected { rejection }
+    t.expected_wavegen = Option.None
+    t.expected_scope = Option.None
+    t.expected_needle = Option.None
+}
+
+pub fn BenchApplyTransaction.confirm_wavegen(
+    mut t: BenchApplyTransaction,
+    generation: u64,
+    parameters: WavegenParameters,
+    load: LoadReadback,
+    sync: SyncReadback,
+) -> Result<BenchApplyState, BenchReadbackError> {
+    match bench_pending_matches(t.state, generation) {
+        .Err(error) => return .Err(error)
+        .Ok(()) => ()
+    }
+    let settings = match t.expected_wavegen {
+        Option.Some(value) => value
+        Option.None => return .Err(BenchReadbackError.NoPending)
+    }
+    let readback = match parameters {
+        WavegenParameters.Supplied { function, amplitude_vpp, offset_v, frequency_hz } => (function, amplitude_vpp, offset_v, frequency_hz)
+        WavegenParameters.Unknown => return .Err(BenchReadbackError.ReadbackUnknown(HardwareDomain.WaveformGenerator))
+        WavegenParameters.Unavailable { .. } => return .Err(BenchReadbackError.DeviceUnavailable(HardwareDomain.WaveformGenerator))
+    }
+    let function = readback.0
+    let amplitude = readback.1
+    let offset = readback.2
+    let frequency = readback.3
+    if function != settings.function {
+        return .Err(BenchReadbackError.ReadbackMismatch)
+    }
+    if !bench_option_f64_matches(settings.amplitude_vpp, amplitude)
+        || !bench_option_f64_matches(settings.offset_v, offset)
+        || !bench_option_f64_matches(settings.frequency_hz, frequency)
+    {
+        return .Err(BenchReadbackError.ReadbackMismatch)
+    }
+    if !(settings.load is WavegenLoad.Ohm50) {
+        return .Err(BenchReadbackError.ReadbackMismatch)
+    }
+    match load {
+        LoadReadback.FiftyOhm => ()
+        LoadReadback.Unknown => return .Err(BenchReadbackError.ReadbackUnknown(HardwareDomain.WaveformGenerator))
+        LoadReadback.Unavailable { .. } => return .Err(BenchReadbackError.DeviceUnavailable(HardwareDomain.WaveformGenerator))
+        LoadReadback.HighImpedance => return .Err(BenchReadbackError.ReadbackMismatch)
+    }
+    let expected_sync: SyncReadback = match settings.sync {
+        SyncRequest.Off => SyncReadback.Off
+        SyncRequest.On => SyncReadback.On
+    }
+    match sync {
+        SyncReadback.Unknown => return .Err(BenchReadbackError.ReadbackUnknown(HardwareDomain.WaveformGenerator))
+        SyncReadback.Unavailable { .. } => return .Err(BenchReadbackError.DeviceUnavailable(HardwareDomain.WaveformGenerator))
+        SyncReadback.Off | SyncReadback.On => {
+            if sync != expected_sync {
+                return .Err(BenchReadbackError.ReadbackMismatch)
+            }
+        }
+    }
+    t.state = BenchApplyState.Confirmed { generation }
+    bench_transaction_clear_expectations(mut t)
+    .Ok(t.state)
+}
+
+pub fn BenchApplyTransaction.confirm_scope(
+    mut t: BenchApplyTransaction,
+    generation: u64,
+    readback: ScopeReadback,
+) -> Result<BenchApplyState, BenchReadbackError> {
+    match bench_pending_matches(t.state, generation) {
+        .Err(error) => return .Err(error)
+        .Ok(()) => ()
+    }
+    let settings = match t.expected_scope {
+        Option.Some(value) => value
+        Option.None => return .Err(BenchReadbackError.NoPending)
+    }
+    match readback {
+        ScopeReadback.Unknown => return .Err(BenchReadbackError.ReadbackUnknown(HardwareDomain.Oscilloscope))
+        ScopeReadback.Unavailable { .. } => return .Err(BenchReadbackError.DeviceUnavailable(HardwareDomain.Oscilloscope))
+        ScopeReadback.Supplied { channel, scale_v_per_div, timebase_s_per_div, coupling } => {
+            if channel != settings.channel
+                || coupling != settings.coupling
+                || !bench_close_f64(scale_v_per_div, settings.scale_v_per_div)
+                || !bench_close_f64(timebase_s_per_div, settings.timebase_s_per_div)
+            {
+                return .Err(BenchReadbackError.ReadbackMismatch)
+            }
+        }
+    }
+    t.state = BenchApplyState.Confirmed { generation }
+    bench_transaction_clear_expectations(mut t)
+    .Ok(t.state)
+}
+
+pub fn BenchApplyTransaction.confirm_needle_limits(
+    mut t: BenchApplyTransaction,
+    generation: u64,
+    readback: NeedleLimitsReading,
+) -> Result<BenchApplyState, BenchReadbackError> {
+    match bench_pending_matches(t.state, generation) {
+        .Err(error) => return .Err(error)
+        .Ok(()) => ()
+    }
+    let limits = match t.expected_needle {
+        Option.Some(value) => value
+        Option.None => return .Err(BenchReadbackError.NoPending)
+    }
+    match readback {
+        NeedleLimitsReading.Unknown => return .Err(BenchReadbackError.ReadbackUnknown(HardwareDomain.Oscilloscope))
+        NeedleLimitsReading.Unavailable { .. } => return .Err(BenchReadbackError.DeviceUnavailable(HardwareDomain.Oscilloscope))
+        NeedleLimitsReading.Configured { min_mm, max_mm } => {
+            if !bench_close_f64(min_mm, limits.min_mm) || !bench_close_f64(max_mm, limits.max_mm) {
+                return .Err(BenchReadbackError.ReadbackMismatch)
+            }
+        }
+    }
+    t.state = BenchApplyState.Confirmed { generation }
+    bench_transaction_clear_expectations(mut t)
+    .Ok(t.state)
+}
+
+pub fn BenchApplyTransaction.fail(
+    mut t: BenchApplyTransaction,
+    generation: u64,
+    cause: BenchReadbackError,
+) -> Result<(), BenchReadbackError> {
+    match bench_pending_matches(t.state, generation) {
+        .Err(error) => .Err(error)
+        .Ok(()) => {
+            t.state = BenchApplyState.Failed { generation, cause }
+            bench_transaction_clear_expectations(mut t)
+            .Ok(())
+        }
+    }
+}
+
+pub fn BenchApplyTransaction.expire(
+    mut t: BenchApplyTransaction,
+    generation: u64,
+    now_ms: u64,
+) -> Result<(), BenchReadbackError> {
+    let deadline_ms = match t.state {
+        BenchApplyState.Pending { generation: current, deadline_ms } => {
+            if current != generation {
+                return .Err(BenchReadbackError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            deadline_ms
+        }
+        BenchApplyState.Idle
+        | BenchApplyState.Confirmed { .. }
+        | BenchApplyState.Rejected { .. }
+        | BenchApplyState.Failed { .. } => return .Err(BenchReadbackError.NoPending)
+    }
+    if now_ms < deadline_ms {
+        return .Err(BenchReadbackError.DeadlineNotReached { deadline_ms, now_ms })
+    }
+    t.state = BenchApplyState.Failed {
+        generation
+        cause: BenchReadbackError.DeadlineExceeded {
+            generation
+            deadline_ms
+            now_ms
+        }
+    }
+    bench_transaction_clear_expectations(mut t)
+    .Ok(())
+}

@@ -19,6 +19,8 @@ pub const RESPONSIVE_PANE_MIN_HEIGHT_REM: f32 = 8.0
 pub const RESPONSIVE_PREVIEW_MIN_HEIGHT_REM: f32 = 16.0
 pub const RESPONSIVE_LEFT_RAIL_INTRINSIC_HEIGHT_REM: f32 = 26.0
 pub const RESPONSIVE_RIGHT_RAIL_INTRINSIC_HEIGHT_REM: f32 = 14.0
+pub const RESPONSIVE_MIN_WINDOW_WIDTH_PTS: f32 = 640.0
+pub const RESPONSIVE_MIN_WINDOW_HEIGHT_PTS: f32 = 480.0
 
 @derive(Copy, Eq, Show)
 pub enum ResponsiveSizing {
@@ -129,6 +131,110 @@ pub struct ResponsiveLayoutPlan {
 }
 
 @derive(Copy, Eq, Show)
+pub struct ResponsiveTransportMetrics {
+    pub primary_row: ResponsiveWrapMetrics
+    pub range_row: ResponsiveWrapMetrics
+    pub rate_row: ResponsiveWrapMetrics
+    pub primary_height_pts: f32
+    pub range_height_pts: f32
+    pub transport_height_pts: f32
+    pub rate_height_pts: f32
+    pub fits: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResponsiveWindowFit {
+    BelowMinimum
+    Minimum
+    AboveMinimum
+}
+
+pub fn ResponsiveWindowFit.label(fit: ResponsiveWindowFit) -> str {
+    match fit {
+        ResponsiveWindowFit.BelowMinimum => "below_minimum"
+        ResponsiveWindowFit.Minimum => "minimum"
+        ResponsiveWindowFit.AboveMinimum => "above_minimum"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResponsiveWindowMetrics {
+    pub width_pts: f32
+    pub height_pts: f32
+    pub minimum_width_pts: f32
+    pub minimum_height_pts: f32
+    pub compact: bool
+    pub fit: ResponsiveWindowFit
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResponsiveTrafficLightMetrics {
+    pub rem_size: f32
+    pub leading_inset_pts: f32
+    pub clearance_width_pts: f32
+    pub clearance_height_pts: f32
+    pub titlebar_height_pts: f32
+    pub safe_title_offset_pts: f32
+    pub clears_traffic_lights: bool
+}
+
+@derive(Eq, Show)
+pub struct ResponsiveWindowTitleMetrics {
+    pub label: str
+    pub leading_inset_pts: f32
+    pub clearance_width_pts: f32
+    pub clears_traffic_lights: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResponsiveTextMetrics {
+    pub rem_size: f32
+    pub heading_font_pts: f32
+    pub section_font_pts: f32
+    pub body_font_pts: f32
+    pub small_font_pts: f32
+    pub body_line_height_pts: f32
+    pub tabular_values: bool
+    pub baseline_aligned: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResponsiveStackedMetrics {
+    pub stacked: bool
+    pub content_height_pts: f32
+    pub inner_height_pts: f32
+    pub scroll_extent_pts: f32
+    pub panes_non_shrinking: bool
+    pub panes_fill: bool
+    pub fits: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScrollAxis {
+    None
+    Horizontal
+    Vertical
+    Both
+}
+
+pub fn ScrollAxis.label(axis: ScrollAxis) -> str {
+    match axis {
+        ScrollAxis.None => "none"
+        ScrollAxis.Horizontal => "horizontal"
+        ScrollAxis.Vertical => "vertical"
+        ScrollAxis.Both => "both"
+    }
+}
+
+pub fn ScrollAxis.has_horizontal(axis: ScrollAxis) -> bool {
+    axis is .Horizontal || axis is .Both
+}
+
+pub fn ScrollAxis.has_vertical(axis: ScrollAxis) -> bool {
+    axis is .Vertical || axis is .Both
+}
+
+@derive(Copy, Eq, Show)
 pub enum ScrollContainmentState {
     Idle
     Direct
@@ -152,7 +258,27 @@ pub struct ScrollContainmentTransition {
     pub bubbles_to_ancestor: bool
     pub forwarded: ResponsiveWheelEvent
     pub horizontal_motion: bool
+    pub vertical_motion: bool
     pub momentum: bool
+    pub axis: ScrollAxis
+    pub propagation_stopped: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct NestedScrollOffset {
+    pub x_pts: f32
+    pub y_pts: f32
+    pub max_x_pts: f32
+    pub max_y_pts: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct NestedScrollStep {
+    pub transition: ScrollContainmentTransition
+    pub offset: NestedScrollOffset
+    pub scrolled_x_pts: f32
+    pub scrolled_y_pts: f32
+    pub at_edge: bool
 }
 
 priv fn responsive_finite_nonneg(value: f32) -> f32 {
@@ -348,6 +474,185 @@ pub fn responsive_control_metrics(rem: f32) -> ResponsiveControlMetrics {
         rem_size: safe_rem
         hit_height_pts: RESPONSIVE_CONTROL_HIT_HEIGHT_REM * safe_rem
         pad_y_pts: RESPONSIVE_CONTROL_HIT_PAD_Y_REM * safe_rem
+    }
+}
+
+pub fn responsive_transport_metrics(available_width_pts: f32, rem: f32) -> ResponsiveTransportMetrics {
+    let safe_rem: f32 = responsive_safe_rem(rem)
+    let available_width: f32 = responsive_finite_nonneg(available_width_pts)
+    let row_height: f32 = RESPONSIVE_CONTROL_HIT_HEIGHT_REM * safe_rem
+    let row_gap: f32 = REPLAY_UI_ROW_GAP_REM * safe_rem
+    let compact_gap: f32 = REPLAY_UI_COMPACT_GAP_REM * safe_rem
+    let primary_width: f32 = REPLAY_UI_PRIMARY_WIDTH_REM * safe_rem
+    let step_width: f32 = REPLAY_UI_STEP_WIDTH_REM * safe_rem
+    let range_width: f32 = REPLAY_UI_RANGE_BUTTON_WIDTH_REM * safe_rem
+    let loop_width: f32 = REPLAY_UI_LOOP_WIDTH_REM * safe_rem
+    let clear_width: f32 = REPLAY_UI_CLEAR_WIDTH_REM * safe_rem
+    let rate_width: f32 = REPLAY_UI_RATE_BUTTON_WIDTH_REM * safe_rem
+    let primary_items: [f32; 2] = [primary_width, step_width]
+    let range_items: [f32; 4] = [range_width, range_width, loop_width, clear_width]
+    let rate_items: [f32; 5] = [rate_width, rate_width, rate_width, rate_width, rate_width]
+    let primary_row: ResponsiveWrapMetrics = responsive_wrap_metrics(
+        available_width,
+        primary_items,
+        row_height,
+        row_gap,
+        0.0,
+    )
+    let range_row: ResponsiveWrapMetrics = responsive_wrap_metrics(
+        available_width,
+        range_items,
+        row_height,
+        compact_gap,
+        0.0,
+    )
+    let rate_row: ResponsiveWrapMetrics = responsive_wrap_metrics(
+        available_width,
+        rate_items,
+        row_height,
+        compact_gap,
+        0.0,
+    )
+    let transport_height_pts: f32 = primary_row.height_pts + row_gap + range_row.height_pts
+    ResponsiveTransportMetrics {
+        primary_row
+        range_row
+        rate_row
+        primary_height_pts: primary_row.height_pts
+        range_height_pts: range_row.height_pts
+        transport_height_pts
+        rate_height_pts: rate_row.height_pts
+        fits: primary_row.fits && range_row.fits && rate_row.fits
+    }
+}
+
+pub fn responsive_window_metrics(width_pts: f32, height_pts: f32) -> ResponsiveWindowMetrics {
+    let width: f32 = responsive_finite_nonneg(width_pts)
+    let height: f32 = responsive_finite_nonneg(height_pts)
+    let fit: ResponsiveWindowFit = if width < RESPONSIVE_MIN_WINDOW_WIDTH_PTS
+        || height < RESPONSIVE_MIN_WINDOW_HEIGHT_PTS
+    {
+        ResponsiveWindowFit.BelowMinimum
+    } else if width == RESPONSIVE_MIN_WINDOW_WIDTH_PTS && height == RESPONSIVE_MIN_WINDOW_HEIGHT_PTS {
+        ResponsiveWindowFit.Minimum
+    } else {
+        ResponsiveWindowFit.AboveMinimum
+    }
+    ResponsiveWindowMetrics {
+        width_pts: width
+        height_pts: height
+        minimum_width_pts: RESPONSIVE_MIN_WINDOW_WIDTH_PTS
+        minimum_height_pts: RESPONSIVE_MIN_WINDOW_HEIGHT_PTS
+        compact: shell_rails_compact(width, height)
+        fit
+    }
+}
+
+pub fn responsive_window_meets_minimum(width_pts: f32, height_pts: f32) -> bool {
+    let metrics = responsive_window_metrics(width_pts, height_pts)
+    !(metrics.fit is .BelowMinimum)
+}
+
+pub fn responsive_traffic_light_metrics(rem: f32) -> ResponsiveTrafficLightMetrics {
+    let safe_rem: f32 = responsive_safe_rem(rem)
+    let leading_inset: f32 = titlebar_inset_pt(safe_rem)
+    let clearance_width: f32 = MACOS_TRAFFIC_LIGHT_CLEARANCE_PT
+    let clearance_height: f32 = MACOS_TRAFFIC_LIGHT_HEIGHT_PT
+    let safe_title_offset: f32 = if leading_inset > clearance_width {
+        leading_inset
+    } else {
+        clearance_width
+    }
+    let clears: bool = safe_title_offset >= clearance_width
+        && clearance_width > 0.0
+        && clearance_height > 0.0
+    ResponsiveTrafficLightMetrics {
+        rem_size: safe_rem
+        leading_inset_pts: leading_inset
+        clearance_width_pts: clearance_width
+        clearance_height_pts: clearance_height
+        titlebar_height_pts: clearance_height
+        safe_title_offset_pts: safe_title_offset
+        clears_traffic_lights: clears
+    }
+}
+
+pub fn responsive_window_title_metrics(
+    title: str,
+    title_width_pts: f32,
+    rem: f32,
+) -> ResponsiveWindowTitleMetrics {
+    let safe_rem: f32 = responsive_safe_rem(rem)
+    let traffic: ResponsiveTrafficLightMetrics = responsive_traffic_light_metrics(safe_rem)
+    let label: str = title.trim().clone()
+    let title_width: f32 = responsive_finite_nonneg(title_width_pts)
+    let clears: bool = if label.len() > 0u64 && title_width > 0.0 {
+        let rect = ui.Rect.new(
+            traffic.safe_title_offset_pts,
+            0.0,
+            title_width,
+            traffic.titlebar_height_pts,
+        )
+        titlebar_clearance_ok(rect, safe_rem)
+    } else {
+        false
+    }
+    ResponsiveWindowTitleMetrics {
+        label
+        leading_inset_pts: traffic.safe_title_offset_pts
+        clearance_width_pts: traffic.clearance_width_pts
+        clears_traffic_lights: clears
+    }
+}
+
+pub fn responsive_text_metrics(rem: f32) -> ResponsiveTextMetrics {
+    let safe_rem: f32 = responsive_safe_rem(rem)
+    ResponsiveTextMetrics {
+        rem_size: safe_rem
+        heading_font_pts: HEADING_FONT_REM * safe_rem
+        section_font_pts: SECTION_FONT_REM * safe_rem
+        body_font_pts: BODY_FONT_REM * safe_rem
+        small_font_pts: SMALL_FONT_REM * safe_rem
+        body_line_height_pts: BODY_LINE_HEIGHT_REM * safe_rem
+        tabular_values: true
+        baseline_aligned: true
+    }
+}
+
+pub fn responsive_quantity_label(value: str, unit: str) -> Option<str> {
+    let trimmed_value: str = value.trim()
+    if trimmed_value.len() == 0u64 {
+        return .None
+    }
+    let trimmed_unit: str = unit.trim()
+    if trimmed_unit.len() == 0u64 {
+        .Some(trimmed_value.clone())
+    } else {
+        .Some("${trimmed_value} ${trimmed_unit}")
+    }
+}
+
+pub fn responsive_stacked_metrics(plan: ResponsiveLayoutPlan) -> ResponsiveStackedMetrics {
+    let stacked: bool = plan.mode is ShellMode.Stacked
+    let panes_non_shrinking: bool = plan.left_rail.non_shrinking
+        && plan.preview_pane.non_shrinking
+        && plan.right_rail.non_shrinking
+    let panes_fill: bool = plan.left_rail.height_sizing.is_fill()
+        || plan.preview_pane.height_sizing.is_fill()
+        || plan.right_rail.height_sizing.is_fill()
+    let fits: bool = if stacked {
+        plan.fits && !plan.fills_inside_scroll && !panes_fill && panes_non_shrinking
+    } else {
+        plan.fits && panes_non_shrinking
+    }
+    ResponsiveStackedMetrics {
+        stacked
+        content_height_pts: plan.body_scroll_content_height_pts
+        inner_height_pts: plan.body_inner_height_pts
+        scroll_extent_pts: plan.body_scroll_extent_pts
+        panes_non_shrinking
+        panes_fill
+        fits
     }
 }
 
@@ -569,6 +874,22 @@ priv fn scroll_phase_terminal(phase: ui.ScrollPhase) -> bool {
     }
 }
 
+pub fn scroll_axis_for_deltas(dx: f32, dy: f32) -> ScrollAxis {
+    let safe_dx: f32 = responsive_finite_signed(dx)
+    let safe_dy: f32 = responsive_finite_signed(dy)
+    let has_x: bool = safe_dx != 0.0
+    let has_y: bool = safe_dy != 0.0
+    if has_x && has_y {
+        ScrollAxis.Both
+    } else if has_x {
+        ScrollAxis.Horizontal
+    } else if has_y {
+        ScrollAxis.Vertical
+    } else {
+        ScrollAxis.None
+    }
+}
+
 pub fn contain_nested_scroll_wheel(
     state: ScrollContainmentState,
     event: ResponsiveWheelEvent,
@@ -600,12 +921,67 @@ pub fn contain_nested_scroll_wheel(
         || event.momentum_phase is .Ended
         || event.momentum_phase is .Cancelled
         || state is .Momentum
+    let consumed: bool = true
+    let bubbles: bool = false
     ScrollContainmentTransition {
         state: next_state
-        consumed: true
-        bubbles_to_ancestor: false
+        consumed
+        bubbles_to_ancestor: bubbles
         forwarded: forwarded
         horizontal_motion: dx != 0.0
+        vertical_motion: dy != 0.0
         momentum: momentum_event
+        axis: scroll_axis_for_deltas(dx, dy)
+        propagation_stopped: consumed && !bubbles
+    }
+}
+
+pub fn nested_scroll_offset(max_x_pts: f32, max_y_pts: f32) -> NestedScrollOffset {
+    NestedScrollOffset {
+        x_pts: 0.0
+        y_pts: 0.0
+        max_x_pts: responsive_finite_nonneg(max_x_pts)
+        max_y_pts: responsive_finite_nonneg(max_y_pts)
+    }
+}
+
+priv fn nested_scroll_clamp(value: f32, maximum: f32) -> f32 {
+    let safe_value: f32 = if std.f32.is_finite(value) { value } else { 0.0 }
+    let safe_max: f32 = responsive_finite_nonneg(maximum)
+    if safe_value < 0.0 {
+        0.0
+    } else if safe_value > safe_max {
+        safe_max
+    } else {
+        safe_value
+    }
+}
+
+pub fn apply_nested_scroll_wheel(
+    offset: NestedScrollOffset,
+    state: ScrollContainmentState,
+    event: ResponsiveWheelEvent,
+) -> NestedScrollStep {
+    let max_x: f32 = responsive_finite_nonneg(offset.max_x_pts)
+    let max_y: f32 = responsive_finite_nonneg(offset.max_y_pts)
+    let current_x: f32 = nested_scroll_clamp(offset.x_pts, max_x)
+    let current_y: f32 = nested_scroll_clamp(offset.y_pts, max_y)
+    let transition: ScrollContainmentTransition = contain_nested_scroll_wheel(state, event)
+    let raw_x: f32 = current_x + transition.forwarded.dx
+    let raw_y: f32 = current_y + transition.forwarded.dy
+    let next_x: f32 = nested_scroll_clamp(raw_x, max_x)
+    let next_y: f32 = nested_scroll_clamp(raw_y, max_y)
+    let at_edge: bool = raw_x != next_x || raw_y != next_y
+    NestedScrollStep {
+        transition
+        offset: NestedScrollOffset {
+            x_pts: next_x
+            y_pts: next_y
+            max_x_pts: max_x
+            max_y_pts: max_y
+        }
+        scrolled_x_pts: next_x - current_x
+        scrolled_y_pts: next_y - current_y
+        at_edge
     }
 }

@@ -6,11 +6,158 @@ pub const RECORDING_PICKER_ROW_HEIGHT_REM: f32 = 2.25
 pub const RECORDING_PICKER_FIELD_HEIGHT_REM: f32 = 2.25
 pub const RECORDING_PICKER_GAP_REM: f32 = 0.5
 pub const RECORDING_PICKER_PATH_ERROR_REM: f32 = 1.5
+pub const RECORDING_PICKER_VISIBLE_ROWS: u64 = 5u64
+pub const RECORDING_PICKER_FILENAME_MAX_BYTES: u64 = 255u64
 
 @derive(Copy, Eq, Show)
 pub enum RecordingPickerTab {
     Recent
     DefaultFolder
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordingPickerFocus {
+    List
+    DirectPath
+    FolderChooser
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecordingPickerScrollPlan {
+    pub row_count: u64
+    pub visible_rows: u64
+    pub selected: u64
+    pub scroll_top_before: u64
+    pub scroll_top_after: u64
+    pub visible_start: u64
+    pub visible_end: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordingPickerScrollMotion {
+    Stationary
+    TowardStart { rows: u64 }
+    TowardEnd { rows: u64 }
+}
+
+@derive(Eq)
+pub enum RecordingPickerFolder {
+    Default
+    Selected { directory: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordingPickerFolderDefect {
+    Empty
+    ControlCharacter
+}
+
+pub fn RecordingPickerFolderDefect.message(defect: RecordingPickerFolderDefect) -> str {
+    match defect {
+        RecordingPickerFolderDefect.Empty => "Enter a folder path."
+        RecordingPickerFolderDefect.ControlCharacter => "Folder path contains a control character."
+    }
+}
+
+pub enum RecordingPickerFolderChooser {
+    Closed
+    Choosing {
+        draft: ui.TextField
+        defect: Option<RecordingPickerFolderDefect>
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordingRenameDefect {
+    Empty
+    PathSeparator
+    ControlCharacter
+    TooLong
+    ReservedName
+}
+
+pub fn RecordingRenameDefect.message(defect: RecordingRenameDefect) -> str {
+    match defect {
+        RecordingRenameDefect.Empty => "Enter a filename."
+        RecordingRenameDefect.PathSeparator => "Filename can't contain / or \\."
+        RecordingRenameDefect.ControlCharacter => "Filename contains a control character."
+        RecordingRenameDefect.TooLong => "Filename is too long."
+        RecordingRenameDefect.ReservedName => "Choose a different filename."
+    }
+}
+
+pub struct RecordingRenamePlan {
+    pub source_path: str
+    pub source_filename: str
+    pub target_filename: str
+    pub target_path: str
+}
+
+pub enum RecordingRenameValidation {
+    Valid { plan: RecordingRenamePlan }
+    Invalid { defect: RecordingRenameDefect }
+}
+
+pub enum RecordingRenameState {
+    Unloaded
+    Viewing {
+        source_path: str
+        filename: str
+    }
+    Editing {
+        source_path: str
+        original_filename: str
+        draft: ui.TextField
+        defect: Option<RecordingRenameDefect>
+    }
+    PendingConfirm {
+        source_path: str
+        original_filename: str
+        target_filename: str
+        target_path: str
+    }
+}
+
+pub enum RecordingRenameMsg {
+    Begin
+    DraftChanged { change: ui.FieldChange }
+    Submit
+    Cancel
+}
+
+pub enum RecordingRenameAction {
+    None
+    Confirm {
+        source_path: str
+        old_filename: str
+        target_filename: str
+        target_path: str
+    }
+    Cancelled
+}
+
+pub struct RecordingRenameUpdate {
+    pub state: RecordingRenameState
+    pub action: RecordingRenameAction
+}
+
+pub enum ReplayOpenPhase {
+    Unloaded
+    Loaded { generation: u64, path: str }
+    Loading { generation: u64, request_input: str, preserved_path: Option<str> }
+    ReopenFailed {
+        generation: u64
+        request_input: str
+        preserved_path: str
+        error: ReplayOpenError
+    }
+    OpenFailed { generation: u64, request_input: str, error: ReplayOpenError }
+}
+
+pub struct RecordingPickerErrorCopy {
+    pub message: str
+    pub retry_label: str
+    pub guidance: str
 }
 
 pub fn RecordingPickerTab.label(tab: RecordingPickerTab) -> str {
@@ -89,6 +236,7 @@ pub fn app_services_error_message(error: AppServicesError) -> str {
             RecordingPathDefect.HomeUnavailable => "Home directory is unavailable for recording path: ${input}"
             RecordingPathDefect.HomeNotAbsolute => "Home directory is not absolute for recording path: ${input}"
             RecordingPathDefect.NotMcap => "Choose a recording file ending in .mcap: ${input}"
+            RecordingPathDefect.RawEvt3Unsupported => raw_evt3_replay_refusal(input).message()
         }
         AppServicesError.ClipboardWrite { path, source } => "Clipboard file write failed at ${path}: ${source.kind.message()}"
     }
@@ -101,6 +249,12 @@ pub struct RecordingPickerDialog {
     pub direct_path: ui.TextField = ui.TextField {}
     pub open_error: Option<ReplayOpenError> = .None
     pub selection_error: str = ""
+    pub scroll_top: u64 = 0u64
+    pub visible_rows: u64 = RECORDING_PICKER_VISIBLE_ROWS
+    pub focus: RecordingPickerFocus = RecordingPickerFocus.List
+    pub folder: RecordingPickerFolder = RecordingPickerFolder.Default
+    pub folder_chooser: RecordingPickerFolderChooser = RecordingPickerFolderChooser.Closed
+    pub last_open_input: str = ""
 }
 
 pub enum RecordingPickerState {
@@ -121,12 +275,23 @@ pub enum RecordingPickerMsg {
     Refresh
     Previous
     Next
+    PageUp
+    PageDown
     First
     Last
     ActivateSelected
     OpenEntry { index: u64 }
     DirectPathChanged { change: ui.FieldChange }
     SubmitDirectPath
+    FocusList
+    FocusDirectPath
+    RetryOpen
+    BeginFolderChoice
+    FolderChoiceChanged { change: ui.FieldChange }
+    SubmitFolderChoice
+    CancelFolderChoice
+    ChooseFolder { directory: str }
+    ChooseDefaultFolder
 }
 
 pub struct RecordingPickerUpdate {
@@ -141,6 +306,12 @@ pub fn recording_picker_open_default() -> RecordingPickerState {
         direct_path: ui.TextField {}
         open_error: .None
         selection_error: ""
+        scroll_top: 0u64
+        visible_rows: RECORDING_PICKER_VISIBLE_ROWS
+        focus: RecordingPickerFocus.DirectPath
+        folder: RecordingPickerFolder.Default
+        folder_chooser: RecordingPickerFolderChooser.Closed
+        last_open_input: ""
     })
 }
 
@@ -172,6 +343,84 @@ pub fn recording_picker_entry_at(
     }
 }
 
+pub fn recording_picker_visible_rows(dialog: RecordingPickerDialog) -> u64 {
+    if dialog.visible_rows == 0u64 { 1u64 } else { dialog.visible_rows }
+}
+
+pub fn recording_picker_scroll_plan(
+    dialog: RecordingPickerDialog,
+    recent: Vec<RecordingFileEntry>,
+) -> RecordingPickerScrollPlan {
+    let rows = recording_picker_entry_count(dialog, recent)
+    let visible = recording_picker_visible_rows(dialog)
+    let selected = if rows == 0u64 {
+        0u64
+    } else if dialog.selected >= rows {
+        rows - 1u64
+    } else {
+        dialog.selected
+    }
+    let max_top = if rows > visible { rows - visible } else { 0u64 }
+    let top = if dialog.scroll_top > max_top { max_top } else { dialog.scroll_top }
+    if rows > 0u64 {
+        if selected < top {
+            top = selected
+        } else if selected >= top + visible {
+            top = selected - visible + 1u64
+        }
+    }
+    if top > max_top {
+        top = max_top
+    }
+    let start = if rows == 0u64 { 0u64 } else if top > rows { rows } else { top }
+    let end_candidate = start.saturating_add(visible)
+    let end = if end_candidate > rows { rows } else { end_candidate }
+    RecordingPickerScrollPlan {
+        row_count: rows
+        visible_rows: visible
+        selected
+        scroll_top_before: dialog.scroll_top
+        scroll_top_after: top
+        visible_start: start
+        visible_end: end
+    }
+}
+
+pub fn RecordingPickerScrollPlan.motion(plan: RecordingPickerScrollPlan) -> RecordingPickerScrollMotion {
+    if plan.scroll_top_after < plan.scroll_top_before {
+        RecordingPickerScrollMotion.TowardStart { rows: plan.scroll_top_before - plan.scroll_top_after }
+    } else if plan.scroll_top_after > plan.scroll_top_before {
+        RecordingPickerScrollMotion.TowardEnd { rows: plan.scroll_top_after - plan.scroll_top_before }
+    } else {
+        RecordingPickerScrollMotion.Stationary
+    }
+}
+
+pub fn RecordingPickerScrollPlan.revealed(plan: RecordingPickerScrollPlan) -> bool {
+    plan.row_count > 0u64 && plan.selected >= plan.visible_start && plan.selected < plan.visible_end
+}
+
+pub fn RecordingPickerScrollPlan.descriptor(plan: RecordingPickerScrollPlan) -> str {
+    "rows=${plan.visible_start}..${plan.visible_end}/${plan.row_count};selected=${plan.selected};scroll=${plan.scroll_top_before}->${plan.scroll_top_after}"
+}
+
+pub fn recording_picker_auto_scroll_descriptor(
+    dialog: RecordingPickerDialog,
+    recent: Vec<RecordingFileEntry>,
+) -> str {
+    recording_picker_scroll_plan(dialog, recent).descriptor()
+}
+
+pub fn recording_picker_ensure_selected(
+    mut dialog: RecordingPickerDialog,
+    recent: Vec<RecordingFileEntry>,
+) -> RecordingPickerDialog {
+    let plan = recording_picker_scroll_plan(dialog, recent)
+    dialog.selected = plan.selected
+    dialog.scroll_top = plan.scroll_top_after
+    dialog.clone()
+}
+
 priv fn recording_picker_clamp_selection(mut dialog: RecordingPickerDialog, recent: Vec<RecordingFileEntry>) {
     let count = recording_picker_entry_count(dialog, recent)
     if count == 0u64 {
@@ -189,8 +438,16 @@ pub fn recording_picker_update_listing(
     dialog.listing = move listing
     dialog.open_error = .None
     dialog.selection_error = ""
-    recording_picker_clamp_selection(mut dialog, recent)
-    dialog.clone()
+    let count = recording_picker_entry_count(dialog, recent.clone())
+    recording_picker_clamp_selection(mut dialog, recent.clone())
+    if count > 0u64 && dialog.focus is RecordingPickerFocus.DirectPath {
+        if dialog.direct_path.value.len() == 0u64 {
+            dialog.focus = RecordingPickerFocus.List
+        }
+    } else if count == 0u64 {
+        dialog.focus = RecordingPickerFocus.DirectPath
+    }
+    recording_picker_ensure_selected(mut dialog, recent)
 }
 
 pub fn recording_picker_record_open_error(
@@ -200,6 +457,67 @@ pub fn recording_picker_record_open_error(
     dialog.open_error = .Some(move error)
     dialog.selection_error = ""
     dialog.clone()
+}
+
+pub fn recording_picker_default_directory_display() -> str {
+    APP_SERVICES_RECORDINGS_DIRECTORY_DEFAULT.clone()
+}
+
+pub fn recording_picker_folder_display(folder: RecordingPickerFolder) -> str {
+    match folder {
+        RecordingPickerFolder.Default => recording_picker_default_directory_display()
+        RecordingPickerFolder.Selected { directory } => directory.clone(),
+    }
+}
+
+pub fn recording_picker_dialog_directory_display(dialog: RecordingPickerDialog) -> str {
+    match dialog.listing {
+        RecordingPickerListing.Loaded { directory, .. } => directory.clone()
+        RecordingPickerListing.Failed { directory, .. } => directory.clone()
+        RecordingPickerListing.Pending => recording_picker_folder_display(dialog.folder),
+    }
+}
+
+pub fn recording_picker_folder_defect(input: str) -> Option<RecordingPickerFolderDefect> {
+    for code in input.chars() {
+        let scalar: u32 = code
+        if scalar < 32u32 || scalar == 127u32 {
+            return .Some(RecordingPickerFolderDefect.ControlCharacter)
+        }
+    }
+    let trimmed = std.text.trim(input)
+    if trimmed.len() == 0u64 {
+        return .Some(RecordingPickerFolderDefect.Empty)
+    }
+    .None
+}
+
+pub fn recording_picker_load_directory(directory: str) -> RecordingPickerListing needs { std.sys.Env, std.sys.Fs } {
+    let listing = try {
+        list_recording_directory(directory.clone())?
+    } catch {
+        error => {
+            let display = try {
+                resolve_user_path(directory.clone())?
+            } catch {
+                _ => directory.clone()
+            }
+            return RecordingPickerListing.Failed { directory: display, error }
+        }
+    }
+    RecordingPickerListing.Loaded {
+        directory: listing.directory
+        entries: listing.entries
+        truncated: listing.truncated
+        skipped_unreadable: listing.skipped_unreadable
+    }
+}
+
+pub fn recording_picker_load_selected(dialog: RecordingPickerDialog) -> RecordingPickerListing needs { std.sys.Env, std.sys.Fs } {
+    match dialog.folder {
+        RecordingPickerFolder.Default => recording_picker_load_default()
+        RecordingPickerFolder.Selected { directory } => recording_picker_load_directory(directory)
+    }
 }
 
 pub fn recording_picker_load_default() -> RecordingPickerListing needs { std.sys.Env, std.sys.Fs } {
@@ -223,6 +541,88 @@ pub fn recording_picker_load_default() -> RecordingPickerListing needs { std.sys
     }
 }
 
+pub fn recording_picker_open_error_copy(error: ReplayOpenError) -> RecordingPickerErrorCopy {
+    RecordingPickerErrorCopy {
+        message: error.message()
+        retry_label: "Retry opening"
+        guidance: "Check the path, then try again or choose another recording."
+    }
+}
+
+pub fn recording_picker_listing_error_copy(error: AppServicesError) -> RecordingPickerErrorCopy {
+    RecordingPickerErrorCopy {
+        message: app_services_error_message(error)
+        retry_label: "Retry listing"
+        guidance: "Check the folder, then refresh or choose another folder."
+    }
+}
+
+pub enum RecordingPickerFolderSelectionResult {
+    Selected { dialog: RecordingPickerDialog }
+    Rejected { dialog: RecordingPickerDialog, defect: RecordingPickerFolderDefect }
+}
+
+priv fn recording_picker_set_selected_folder(mut dialog: RecordingPickerDialog, directory: str) {
+    dialog.folder = RecordingPickerFolder.Selected { directory: directory.clone() }
+    dialog.folder_chooser = RecordingPickerFolderChooser.Closed
+    dialog.tab = RecordingPickerTab.DefaultFolder
+    dialog.listing = RecordingPickerListing.Pending
+    dialog.selected = 0u64
+    dialog.scroll_top = 0u64
+    dialog.focus = RecordingPickerFocus.List
+    dialog.selection_error = ""
+    dialog.open_error = .None
+}
+
+pub fn recording_picker_choose_folder(
+    dialog: RecordingPickerDialog,
+    input: str,
+) -> RecordingPickerFolderSelectionResult {
+    let working = dialog.clone()
+    match recording_picker_folder_defect(input.clone()) {
+        .Some(defect) => {
+            let draft = ui.TextField {}
+            draft.set(input.clone())
+            working.folder_chooser = RecordingPickerFolderChooser.Choosing { draft, defect: .Some(defect) }
+            working.focus = RecordingPickerFocus.FolderChooser
+            working.selection_error = ""
+            working.open_error = .None
+            RecordingPickerFolderSelectionResult.Rejected { dialog: working.clone(), defect }
+        }
+        .None => {
+            let trimmed = std.text.trim(input).clone()
+            recording_picker_set_selected_folder(mut working, trimmed)
+            RecordingPickerFolderSelectionResult.Selected { dialog: working.clone() }
+        }
+    }
+}
+
+priv fn recording_picker_begin_folder_choice(mut dialog: RecordingPickerDialog) {
+    let draft = ui.TextField {}
+    match dialog.folder {
+        RecordingPickerFolder.Selected { directory } => draft.set(directory.clone()),
+        RecordingPickerFolder.Default => draft.set(recording_picker_default_directory_display()),
+    }
+    dialog.folder_chooser = RecordingPickerFolderChooser.Choosing { draft, defect: .None }
+    dialog.focus = RecordingPickerFocus.FolderChooser
+    dialog.selection_error = ""
+    dialog.open_error = .None
+}
+
+priv fn recording_picker_submit_direct_path(mut dialog: RecordingPickerDialog) -> RecordingPickerAction {
+    let trimmed = std.text.trim(dialog.direct_path.value).clone()
+    if trimmed.len() == 0u64 {
+        dialog.open_error = .None
+        dialog.selection_error = "Enter a recording path."
+        RecordingPickerAction.None
+    } else {
+        dialog.open_error = .None
+        dialog.selection_error = ""
+        dialog.last_open_input = trimmed.clone()
+        RecordingPickerAction.OpenPath { input: trimmed }
+    }
+}
+
 pub fn recording_picker_update(
     mut dialog: RecordingPickerDialog,
     recent: Vec<RecordingFileEntry>,
@@ -236,6 +636,9 @@ pub fn recording_picker_update(
         RecordingPickerMsg.SelectTab(tab) => {
             dialog.tab = tab
             dialog.selected = 0u64
+            dialog.scroll_top = 0u64
+            dialog.focus = RecordingPickerFocus.List
+            dialog.folder_chooser = RecordingPickerFolderChooser.Closed
             dialog.selection_error = ""
             dialog.open_error = .None
         }
@@ -243,12 +646,16 @@ pub fn recording_picker_update(
             dialog.tab = RecordingPickerTab.DefaultFolder
             dialog.listing = RecordingPickerListing.Pending
             dialog.selected = 0u64
+            dialog.scroll_top = 0u64
+            dialog.focus = RecordingPickerFocus.List
+            dialog.folder_chooser = RecordingPickerFolderChooser.Closed
             dialog.selection_error = ""
             dialog.open_error = .None
             action = RecordingPickerAction.RequestDefaultListing
         }
         RecordingPickerMsg.Previous => {
-            let count = recording_picker_entry_count(dialog, recent)
+            let count = recording_picker_entry_count(dialog, recent.clone())
+            dialog.focus = RecordingPickerFocus.List
             dialog.selection_error = ""
             if count > 0u64 {
                 if dialog.selected == 0u64 {
@@ -259,7 +666,8 @@ pub fn recording_picker_update(
             }
         }
         RecordingPickerMsg.Next => {
-            let count = recording_picker_entry_count(dialog, recent)
+            let count = recording_picker_entry_count(dialog, recent.clone())
+            dialog.focus = RecordingPickerFocus.List
             dialog.selection_error = ""
             if count > 0u64 {
                 if dialog.selected + 1u64 >= count {
@@ -269,37 +677,89 @@ pub fn recording_picker_update(
                 }
             }
         }
+        RecordingPickerMsg.PageUp => {
+            let count = recording_picker_entry_count(dialog, recent.clone())
+            let visible = recording_picker_visible_rows(dialog)
+            dialog.focus = RecordingPickerFocus.List
+            dialog.selection_error = ""
+            if count == 0u64 {
+                dialog.selected = 0u64
+            } else if dialog.selected > visible {
+                dialog.selected -= visible
+            } else {
+                dialog.selected = 0u64
+            }
+        }
+        RecordingPickerMsg.PageDown => {
+            let count = recording_picker_entry_count(dialog, recent.clone())
+            let visible = recording_picker_visible_rows(dialog)
+            dialog.focus = RecordingPickerFocus.List
+            dialog.selection_error = ""
+            if count == 0u64 {
+                dialog.selected = 0u64
+            } else {
+                let last = count - 1u64
+                let candidate = dialog.selected.saturating_add(visible)
+                dialog.selected = if candidate > last { last } else { candidate }
+            }
+        }
         RecordingPickerMsg.First => {
+            dialog.focus = RecordingPickerFocus.List
             dialog.selected = 0u64
             dialog.selection_error = ""
         }
         RecordingPickerMsg.Last => {
-            let count = recording_picker_entry_count(dialog, recent)
+            let count = recording_picker_entry_count(dialog, recent.clone())
+            dialog.focus = RecordingPickerFocus.List
             dialog.selected = if count > 0u64 { count - 1u64 } else { 0u64 }
             dialog.selection_error = ""
         }
         RecordingPickerMsg.ActivateSelected => {
-            let index = dialog.selected
-            match recording_picker_entry_at(dialog, recent, index) {
-                .Some(entry) => {
-                    dialog.open_error = .None
-                    dialog.selection_error = ""
-                    action = RecordingPickerAction.OpenPath { input: entry.path }
+            if dialog.focus is RecordingPickerFocus.DirectPath {
+                action = recording_picker_submit_direct_path(mut dialog)
+            } else if dialog.focus is RecordingPickerFocus.FolderChooser {
+                match dialog.folder_chooser.clone() {
+                    RecordingPickerFolderChooser.Closed => {
+                        dialog.selection_error = "Enter a folder path."
+                    }
+                    RecordingPickerFolderChooser.Choosing { draft, defect: _ } => {
+                        match recording_picker_choose_folder(dialog.clone(), draft.value.clone()) {
+                            RecordingPickerFolderSelectionResult.Selected { dialog: selected } => {
+                                dialog = selected
+                                action = RecordingPickerAction.RequestDefaultListing
+                            }
+                            RecordingPickerFolderSelectionResult.Rejected { dialog: rejected, defect: _ } => {
+                                dialog = rejected
+                            }
+                        }
+                    }
                 }
-                .None => {
-                    dialog.selection_error = "Select a recording file to open."
+            } else {
+                let index = dialog.selected
+                match recording_picker_entry_at(dialog, recent.clone(), index) {
+                    .Some(entry) => {
+                        dialog.open_error = .None
+                        dialog.selection_error = ""
+                        dialog.last_open_input = entry.path.clone()
+                        action = RecordingPickerAction.OpenPath { input: entry.path }
+                    }
+                    .None => {
+                        dialog.selection_error = "Select a recording file to open."
+                    }
                 }
             }
         }
         RecordingPickerMsg.OpenEntry { index } => {
-            let count = recording_picker_entry_count(dialog, recent)
+            let count = recording_picker_entry_count(dialog, recent.clone())
+            dialog.focus = RecordingPickerFocus.List
             if index < count {
                 dialog.selected = index
             }
-            match recording_picker_entry_at(dialog, recent, index) {
+            match recording_picker_entry_at(dialog, recent.clone(), index) {
                 .Some(entry) => {
                     dialog.open_error = .None
                     dialog.selection_error = ""
+                    dialog.last_open_input = entry.path.clone()
                     action = RecordingPickerAction.OpenPath { input: entry.path }
                 }
                 .None => {
@@ -309,21 +769,102 @@ pub fn recording_picker_update(
         }
         RecordingPickerMsg.DirectPathChanged { change } => {
             let _ = dialog.direct_path.apply_change(change)
+            dialog.focus = RecordingPickerFocus.DirectPath
             dialog.open_error = .None
             dialog.selection_error = ""
         }
         RecordingPickerMsg.SubmitDirectPath => {
-            let trimmed = std.text.trim(dialog.direct_path.value).clone()
-            if trimmed.len() == 0u64 {
-                dialog.open_error = .None
-                dialog.selection_error = "Enter a recording path."
-            } else {
+            dialog.focus = RecordingPickerFocus.DirectPath
+            action = recording_picker_submit_direct_path(mut dialog)
+        }
+        RecordingPickerMsg.FocusList => {
+            dialog.focus = RecordingPickerFocus.List
+            dialog.selection_error = ""
+        }
+        RecordingPickerMsg.FocusDirectPath => {
+            dialog.focus = RecordingPickerFocus.DirectPath
+            dialog.selection_error = ""
+        }
+        RecordingPickerMsg.RetryOpen => {
+            if dialog.last_open_input.len() > 0u64 {
                 dialog.open_error = .None
                 dialog.selection_error = ""
-                action = RecordingPickerAction.OpenPath { input: trimmed }
+                action = RecordingPickerAction.OpenPath { input: dialog.last_open_input.clone() }
+            } else {
+                dialog.focus = RecordingPickerFocus.DirectPath
+                dialog.selection_error = "Enter a recording path and try again."
             }
         }
+        RecordingPickerMsg.BeginFolderChoice => {
+            recording_picker_begin_folder_choice(mut dialog)
+        }
+        RecordingPickerMsg.FolderChoiceChanged { change } => {
+            match dialog.folder_chooser.clone() {
+                RecordingPickerFolderChooser.Closed => {
+                    recording_picker_begin_folder_choice(mut dialog)
+                }
+                RecordingPickerFolderChooser.Choosing { .. } => {}
+            }
+            match dialog.folder_chooser.clone() {
+                RecordingPickerFolderChooser.Closed => {}
+                RecordingPickerFolderChooser.Choosing { draft, defect: _ } => {
+                    let _ = draft.apply_change(change)
+                    dialog.folder_chooser = RecordingPickerFolderChooser.Choosing { draft, defect: .None }
+                }
+            }
+            dialog.focus = RecordingPickerFocus.FolderChooser
+            dialog.selection_error = ""
+            dialog.open_error = .None
+        }
+        RecordingPickerMsg.SubmitFolderChoice => {
+            match dialog.folder_chooser.clone() {
+                RecordingPickerFolderChooser.Closed => {
+                    dialog.focus = RecordingPickerFocus.FolderChooser
+                    dialog.selection_error = "Enter a folder path."
+                }
+                RecordingPickerFolderChooser.Choosing { draft, defect: _ } => {
+                    match recording_picker_choose_folder(dialog.clone(), draft.value.clone()) {
+                        RecordingPickerFolderSelectionResult.Selected { dialog: selected } => {
+                            dialog = selected
+                            action = RecordingPickerAction.RequestDefaultListing
+                        }
+                        RecordingPickerFolderSelectionResult.Rejected { dialog: rejected, defect: _ } => {
+                            dialog = rejected
+                        }
+                    }
+                }
+            }
+        }
+        RecordingPickerMsg.CancelFolderChoice => {
+            dialog.folder_chooser = RecordingPickerFolderChooser.Closed
+            dialog.focus = RecordingPickerFocus.List
+            dialog.selection_error = ""
+        }
+        RecordingPickerMsg.ChooseFolder { directory } => {
+            match recording_picker_choose_folder(dialog.clone(), directory) {
+                RecordingPickerFolderSelectionResult.Selected { dialog: selected } => {
+                    dialog = selected
+                    action = RecordingPickerAction.RequestDefaultListing
+                }
+                RecordingPickerFolderSelectionResult.Rejected { dialog: rejected, defect: _ } => {
+                    dialog = rejected
+                }
+            }
+        }
+        RecordingPickerMsg.ChooseDefaultFolder => {
+            dialog.folder = RecordingPickerFolder.Default
+            dialog.folder_chooser = RecordingPickerFolderChooser.Closed
+            dialog.tab = RecordingPickerTab.DefaultFolder
+            dialog.listing = RecordingPickerListing.Pending
+            dialog.selected = 0u64
+            dialog.scroll_top = 0u64
+            dialog.focus = RecordingPickerFocus.List
+            dialog.selection_error = ""
+            dialog.open_error = .None
+            action = RecordingPickerAction.RequestDefaultListing
+        }
     }
+    let _ = recording_picker_ensure_selected(mut dialog, recent)
     RecordingPickerUpdate { action }
 }
 
@@ -341,6 +882,419 @@ pub fn recording_path_display_name(path: str) -> str {
         path.clone()
     } else {
         name
+    }
+}
+
+priv fn recording_rename_has_separator(text: str) -> bool {
+    for code in text.chars() {
+        let scalar: u32 = code
+        if scalar == 47u32 || scalar == 92u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn recording_rename_has_control(text: str) -> bool {
+    for code in text.chars() {
+        let scalar: u32 = code
+        if scalar < 32u32 || scalar == 127u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn recording_path_parent(path: str) -> str {
+    let raw_parent = ""
+    let segment = ""
+    let seen_separator = false
+    for code in path.chars() {
+        let scalar: u32 = code
+        if scalar == 47u32 {
+            raw_parent.push(segment.clone())
+            raw_parent.push_scalar(47u32)
+            segment = ""
+            seen_separator = true
+        } else {
+            segment.push_scalar(scalar)
+        }
+    }
+    if !seen_separator {
+        return ""
+    }
+    let parent = ""
+    let count = std.text.char_count(raw_parent)
+    let index = 0u64
+    for code in raw_parent.chars() {
+        let scalar: u32 = code
+        let is_last = index + 1u64 == count
+        if !(scalar == 47u32 && is_last && count > 1u64) {
+            parent.push_scalar(scalar)
+        }
+        index += 1u64
+    }
+    parent
+}
+
+pub fn recording_rename_validate(input: str, source_path: str) -> RecordingRenameValidation {
+    if recording_rename_has_separator(input.clone()) {
+        return RecordingRenameValidation.Invalid { defect: RecordingRenameDefect.PathSeparator }
+    }
+    if recording_rename_has_control(input.clone()) {
+        return RecordingRenameValidation.Invalid { defect: RecordingRenameDefect.ControlCharacter }
+    }
+    let trimmed = std.text.trim(input).clone()
+    if trimmed.len() == 0u64 {
+        return RecordingRenameValidation.Invalid { defect: RecordingRenameDefect.Empty }
+    }
+    if trimmed == "." || trimmed == ".." {
+        return RecordingRenameValidation.Invalid { defect: RecordingRenameDefect.ReservedName }
+    }
+    let source_filename = recording_path_display_name(source_path.clone())
+    let source_extension: Option<str> = try {
+        .Some(std.path.extension(source_filename.clone())?)
+    } catch {
+        _ => .None
+    }
+    let target_filename = match source_extension {
+        .Some(extension) => {
+            let source_extension_lower = std.text.lower(extension.clone())
+            let input_extension: Option<str> = try {
+                .Some(std.path.extension(trimmed.clone())?)
+            } catch {
+                _ => .None
+            }
+            let matches_source_extension = match input_extension {
+                .Some(value) => std.text.lower(value) == source_extension_lower,
+                .None => false,
+            }
+            if matches_source_extension {
+                if trimmed.len() <= extension.len() + 1u64 {
+                    return RecordingRenameValidation.Invalid { defect: RecordingRenameDefect.Empty }
+                }
+                trimmed.clone()
+            } else {
+                "${trimmed}.${extension}"
+            }
+        }
+        .None => trimmed.clone(),
+    }
+    if target_filename == "." || target_filename == ".." || target_filename == ".mcap" || target_filename == ".evt3" {
+        return RecordingRenameValidation.Invalid { defect: RecordingRenameDefect.ReservedName }
+    }
+    if target_filename.len() > RECORDING_PICKER_FILENAME_MAX_BYTES {
+        return RecordingRenameValidation.Invalid { defect: RecordingRenameDefect.TooLong }
+    }
+    let parent = recording_path_parent(source_path.clone())
+    let target_path = if parent.len() == 0u64 {
+        target_filename.clone()
+    } else {
+        std.path.join(parent, target_filename.clone())
+    }
+    RecordingRenameValidation.Valid {
+        plan: RecordingRenamePlan {
+            source_path: source_path.clone()
+            source_filename
+            target_filename
+            target_path
+        }
+    }
+}
+
+pub fn recording_rename_loaded(source_path: str) -> RecordingRenameState {
+    let filename = recording_path_display_name(source_path.clone())
+    RecordingRenameState.Viewing { source_path: source_path.clone(), filename }
+}
+
+pub fn recording_rename_update(state: RecordingRenameState, move msg: RecordingRenameMsg) -> RecordingRenameUpdate {
+    match state {
+        RecordingRenameState.Unloaded => RecordingRenameUpdate {
+            state: RecordingRenameState.Unloaded
+            action: RecordingRenameAction.None
+        },
+        RecordingRenameState.Viewing { source_path, filename } => match msg {
+            RecordingRenameMsg.Begin => {
+                let draft = ui.TextField {}
+                draft.set(filename.clone())
+                RecordingRenameUpdate {
+                    state: RecordingRenameState.Editing {
+                        source_path: source_path.clone()
+                        original_filename: filename.clone()
+                        draft
+                        defect: .None
+                    }
+                    action: RecordingRenameAction.None
+                }
+            }
+            RecordingRenameMsg.Cancel => RecordingRenameUpdate {
+                state: RecordingRenameState.Viewing {
+                    source_path: source_path.clone()
+                    filename: filename.clone()
+                }
+                action: RecordingRenameAction.Cancelled
+            }
+            _ => RecordingRenameUpdate {
+                state: RecordingRenameState.Viewing {
+                    source_path: source_path.clone()
+                    filename: filename.clone()
+                }
+                action: RecordingRenameAction.None
+            },
+        },
+        RecordingRenameState.Editing { source_path, original_filename, draft, defect } => match msg {
+            RecordingRenameMsg.Begin => RecordingRenameUpdate {
+                state: RecordingRenameState.Editing {
+                    source_path: source_path.clone()
+                    original_filename: original_filename.clone()
+                    draft: draft.clone()
+                    defect: defect.clone()
+                }
+                action: RecordingRenameAction.None
+            },
+            RecordingRenameMsg.DraftChanged { change } => {
+                let next_draft = draft.clone()
+                let _ = next_draft.apply_change(change)
+                RecordingRenameUpdate {
+                    state: RecordingRenameState.Editing {
+                        source_path: source_path.clone()
+                        original_filename: original_filename.clone()
+                        draft: next_draft
+                        defect: .None
+                    }
+                    action: RecordingRenameAction.None
+                }
+            }
+            RecordingRenameMsg.Submit => match recording_rename_validate(draft.value.clone(), source_path.clone()) {
+                RecordingRenameValidation.Valid { plan } => RecordingRenameUpdate {
+                    state: RecordingRenameState.PendingConfirm {
+                        source_path: plan.source_path.clone()
+                        original_filename: original_filename.clone()
+                        target_filename: plan.target_filename.clone()
+                        target_path: plan.target_path.clone()
+                    }
+                    action: RecordingRenameAction.Confirm {
+                        source_path: plan.source_path
+                        old_filename: plan.source_filename
+                        target_filename: plan.target_filename
+                        target_path: plan.target_path
+                    }
+                },
+                RecordingRenameValidation.Invalid { defect: next } => RecordingRenameUpdate {
+                    state: RecordingRenameState.Editing {
+                        source_path: source_path.clone()
+                        original_filename: original_filename.clone()
+                        draft: draft.clone()
+                        defect: .Some(next)
+                    }
+                    action: RecordingRenameAction.None
+                },
+            },
+            RecordingRenameMsg.Cancel => RecordingRenameUpdate {
+                state: RecordingRenameState.Viewing {
+                    source_path: source_path.clone()
+                    filename: original_filename.clone()
+                }
+                action: RecordingRenameAction.Cancelled
+            },
+        },
+        RecordingRenameState.PendingConfirm { source_path, original_filename, target_filename, target_path } => match msg {
+            RecordingRenameMsg.Cancel => RecordingRenameUpdate {
+                state: RecordingRenameState.Viewing {
+                    source_path: source_path.clone()
+                    filename: original_filename.clone()
+                }
+                action: RecordingRenameAction.Cancelled
+            }
+            _ => RecordingRenameUpdate {
+                state: RecordingRenameState.PendingConfirm {
+                    source_path: source_path.clone()
+                    original_filename: original_filename.clone()
+                    target_filename: target_filename.clone()
+                    target_path: target_path.clone()
+                }
+                action: RecordingRenameAction.None
+            },
+        },
+    }
+}
+
+pub fn recording_rename_confirmed(state: RecordingRenameState) -> RecordingRenameState {
+    match state {
+        RecordingRenameState.PendingConfirm { target_path, target_filename, .. } => {
+            RecordingRenameState.Viewing {
+                source_path: target_path.clone()
+                filename: target_filename.clone()
+            }
+        }
+        RecordingRenameState.Unloaded => RecordingRenameState.Unloaded,
+        RecordingRenameState.Viewing { source_path, filename } => RecordingRenameState.Viewing {
+            source_path: source_path.clone()
+            filename: filename.clone()
+        },
+        RecordingRenameState.Editing { source_path, original_filename, draft, defect } => {
+            RecordingRenameState.Editing {
+                source_path: source_path.clone()
+                original_filename: original_filename.clone()
+                draft: draft.clone()
+                defect: defect.clone()
+            }
+        }
+    }
+}
+
+pub fn ReplayOpenPhase.current_path(phase: ReplayOpenPhase) -> Option<str> {
+    match phase {
+        ReplayOpenPhase.Loaded { path, .. } => .Some(path.clone()),
+        ReplayOpenPhase.Loading { preserved_path, .. } => match preserved_path {
+            .Some(path) => .Some(path.clone()),
+            .None => .None,
+        },
+        ReplayOpenPhase.ReopenFailed { preserved_path, .. } => .Some(preserved_path.clone()),
+        ReplayOpenPhase.Unloaded | ReplayOpenPhase.OpenFailed { .. } => .None,
+    }
+}
+
+pub fn ReplayOpenPhase.generation(phase: ReplayOpenPhase) -> u64 {
+    match phase {
+        ReplayOpenPhase.Unloaded => 0u64,
+        ReplayOpenPhase.Loaded { generation, .. }
+        | ReplayOpenPhase.Loading { generation, .. }
+        | ReplayOpenPhase.ReopenFailed { generation, .. }
+        | ReplayOpenPhase.OpenFailed { generation, .. } => generation,
+    }
+}
+
+pub fn ReplayOpenPhase.is_loading(phase: ReplayOpenPhase) -> bool {
+    phase is ReplayOpenPhase.Loading { .. }
+}
+
+pub fn ReplayOpenPhase.message(phase: ReplayOpenPhase) -> str {
+    match phase {
+        ReplayOpenPhase.Unloaded => "No recording is loaded."
+        ReplayOpenPhase.Loaded { path, .. } => "Loaded ${path}"
+        ReplayOpenPhase.Loading { request_input, preserved_path, .. } => match preserved_path {
+            .Some(path) => "Opening ${request_input}… Current replay stays loaded until it opens: ${path}"
+            .None => "Opening ${request_input}…"
+        },
+        ReplayOpenPhase.ReopenFailed { preserved_path, error, .. } => {
+            "Couldn't open the replacement recording: ${error.message()} Keeping ${preserved_path} loaded."
+        }
+        ReplayOpenPhase.OpenFailed { error, .. } => "Couldn't open recording: ${error.message()}"
+    }
+}
+
+pub fn replay_open_begin(phase: ReplayOpenPhase, request_input: str, generation: u64) -> ReplayOpenPhase {
+    let preserved_path = replay_open_current_path(phase)
+    ReplayOpenPhase.Loading {
+        generation
+        request_input: request_input.clone()
+        preserved_path
+    }
+}
+
+pub fn replay_open_current_path(phase: ReplayOpenPhase) -> Option<str> {
+    phase.current_path()
+}
+
+pub fn replay_open_reopen(phase: ReplayOpenPhase, request_input: str) -> ReplayOpenPhase {
+    let current_generation = phase.generation()
+    let next_generation = if current_generation == std.u64.MAX {
+        1u64
+    } else {
+        current_generation + 1u64
+    }
+    replay_open_begin(phase, request_input, next_generation)
+}
+
+pub fn replay_open_succeeded(phase: ReplayOpenPhase, generation: u64, resolved_path: str) -> ReplayOpenPhase {
+    match phase {
+        ReplayOpenPhase.Loading { generation: expected, request_input, preserved_path } => {
+            if generation == expected {
+                ReplayOpenPhase.Loaded {
+                    generation: expected
+                    path: resolved_path.clone()
+                }
+            } else {
+                ReplayOpenPhase.Loading {
+                    generation: expected
+                    request_input: request_input.clone()
+                    preserved_path: preserved_path.clone()
+                }
+            }
+        }
+        ReplayOpenPhase.Unloaded => ReplayOpenPhase.Unloaded,
+        ReplayOpenPhase.Loaded { generation: expected, path } => {
+            ReplayOpenPhase.Loaded {
+                generation: expected
+                path: path.clone()
+            }
+        }
+        ReplayOpenPhase.ReopenFailed { generation: expected, request_input, preserved_path, error } => {
+            ReplayOpenPhase.ReopenFailed {
+                generation: expected
+                request_input: request_input.clone()
+                preserved_path: preserved_path.clone()
+                error: error.clone()
+            }
+        }
+        ReplayOpenPhase.OpenFailed { generation: expected, request_input, error } => {
+            ReplayOpenPhase.OpenFailed {
+                generation: expected
+                request_input: request_input.clone()
+                error: error.clone()
+            }
+        }
+    }
+}
+
+pub fn replay_open_failed(phase: ReplayOpenPhase, generation: u64, move error: ReplayOpenError) -> ReplayOpenPhase {
+    match phase {
+        ReplayOpenPhase.Loading { generation: expected, request_input, preserved_path } => {
+            if generation != expected {
+                ReplayOpenPhase.Loading {
+                    generation: expected
+                    request_input: request_input.clone()
+                    preserved_path: preserved_path.clone()
+                }
+            } else {
+                match preserved_path {
+                    .Some(path) => ReplayOpenPhase.ReopenFailed {
+                        generation: expected
+                        request_input: request_input.clone()
+                        preserved_path: path.clone()
+                        error: error.clone()
+                    },
+                    .None => ReplayOpenPhase.OpenFailed {
+                        generation: expected
+                        request_input: request_input.clone()
+                        error: error.clone()
+                    },
+                }
+            }
+        }
+        ReplayOpenPhase.Unloaded => ReplayOpenPhase.Unloaded,
+        ReplayOpenPhase.Loaded { generation: expected, path } => {
+            ReplayOpenPhase.Loaded {
+                generation: expected
+                path: path.clone()
+            }
+        }
+        ReplayOpenPhase.ReopenFailed { generation: expected, request_input, preserved_path, error: existing_error } => {
+            ReplayOpenPhase.ReopenFailed {
+                generation: expected
+                request_input: request_input.clone()
+                preserved_path: preserved_path.clone()
+                error: existing_error.clone()
+            }
+        }
+        ReplayOpenPhase.OpenFailed { generation: expected, request_input, error: existing_error } => {
+            ReplayOpenPhase.OpenFailed {
+                generation: expected
+                request_input: request_input.clone()
+                error: existing_error.clone()
+            }
+        }
     }
 }
 
@@ -392,15 +1346,53 @@ pub fn recording_picker_cancel_id() -> ui.Id {
     recording_picker_panel_id().child("recording-picker-header").child("recording-picker-cancel")
 }
 
-pub fn recording_picker_initial_focus(s: AppState) -> ui.Id {
-    match s.recording_picker {
-        RecordingPickerState.Open(dialog) => {
-            if recording_picker_entry_count(dialog, s.recording_recent) > 0u64 {
-                recording_picker_row_id(dialog.selected)
+pub fn recording_picker_folder_id() -> ui.Id {
+    recording_picker_panel_id().child("recording-picker-folder")
+}
+
+pub fn recording_picker_folder_choose_id() -> ui.Id {
+    recording_picker_folder_id().child("recording-picker-folder-choose")
+}
+
+pub fn recording_picker_folder_default_id() -> ui.Id {
+    recording_picker_folder_id().child("recording-picker-folder-default")
+}
+
+pub fn recording_picker_folder_input_id() -> ui.Id {
+    recording_picker_panel_id().child("recording-picker-folder-input")
+}
+
+pub fn recording_picker_folder_submit_id() -> ui.Id {
+    recording_picker_panel_id().child("recording-picker-folder-actions").child("recording-picker-folder-submit")
+}
+
+pub fn recording_picker_folder_cancel_id() -> ui.Id {
+    recording_picker_panel_id().child("recording-picker-folder-actions").child("recording-picker-folder-cancel")
+}
+
+pub fn recording_picker_retry_open_id() -> ui.Id {
+    recording_picker_direct_id().child("recording-picker-open-error-row").child("recording-picker-retry-open")
+}
+
+pub fn recording_picker_focus_id(dialog: RecordingPickerDialog, recent: Vec<RecordingFileEntry>) -> ui.Id {
+    match dialog.focus {
+        RecordingPickerFocus.FolderChooser => recording_picker_folder_input_id(),
+        RecordingPickerFocus.DirectPath => recording_picker_path_input_id(),
+        RecordingPickerFocus.List => {
+            let count = recording_picker_entry_count(dialog, recent)
+            if count > 0u64 {
+                let selected = if dialog.selected >= count { count - 1u64 } else { dialog.selected }
+                recording_picker_row_id(selected)
             } else {
                 recording_picker_path_input_id()
             }
         }
+    }
+}
+
+pub fn recording_picker_initial_focus(s: AppState) -> ui.Id {
+    match s.recording_picker {
+        RecordingPickerState.Open(dialog) => recording_picker_focus_id(dialog, s.recording_recent.clone()),
         RecordingPickerState.Closed => disarm_shaker_id(s.focus_view)
     }
 }
@@ -501,6 +1493,50 @@ pub fn draw_recording_picker(
                 v.space()
                 interactive_button(mut v, "recording-picker-refresh", "Refresh", theme, rem, Msg.RecordingPicker(RecordingPickerMsg.Refresh))
             })
+            v.row("recording-picker-folder", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+                v.text_box("recording-picker-folder-path", "Folder: ${recording_picker_dialog_directory_display(dialog)}", .Fill, .Hug, value)
+                interactive_button(mut v, "recording-picker-folder-choose", "Choose folder…", theme, rem, Msg.RecordingPicker(RecordingPickerMsg.BeginFolderChoice))
+                interactive_button(mut v, "recording-picker-folder-default", "Default folder", theme, rem, Msg.RecordingPicker(RecordingPickerMsg.ChooseDefaultFolder))
+            })
+            match dialog.folder_chooser.clone() {
+                RecordingPickerFolderChooser.Closed => {}
+                RecordingPickerFolderChooser.Choosing { draft, defect } => {
+                    let folder_input_owner = v.scope_id().child("recording-picker-folder-input")
+                    let folder_field_style = v.style(ui.Style {
+                        bg: .Some(background_color(theme))
+                        border_w: rem * BORDER_WIDTH_REM
+                        border: .Some(boundary_color(theme))
+                        pressed_border: .Some(brand_accent(theme))
+                        radius: rem * CONTROL_RADIUS_REM
+                        pad: ui.Insets.xy(rem * CONTROL_PAD_X_REM, rem * CONTROL_PAD_Y_REM)
+                        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_REGULAR)
+                        color: .Some(text_color(theme))
+                        focus_for: folder_input_owner
+                    })
+                    v.text_field(
+                        "recording-picker-folder-input",
+                        "Folder path",
+                        draft,
+                        ui.FieldSpec {
+                            w: .Fill
+                            h: .Fixed { pt: rem * RECORDING_PICKER_FIELD_HEIGHT_REM }
+                            style: folder_field_style
+                        },
+                        |move change| Msg.RecordingPicker(RecordingPickerMsg.FolderChoiceChanged { change: move change }),
+                    )
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.SubmitFolderChoice))
+                    match defect {
+                        .Some(folder_defect) => {
+                            v.text_box("recording-picker-folder-error", folder_defect.message(), .Fill, .Hug, error_style)
+                        }
+                        .None => ()
+                    }
+                    v.row("recording-picker-folder-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+                        interactive_primary_button(mut v, "recording-picker-folder-submit", "List Folder", theme, rem, Msg.RecordingPicker(RecordingPickerMsg.SubmitFolderChoice))
+                        interactive_button(mut v, "recording-picker-folder-cancel", "Cancel", theme, rem, Msg.RecordingPicker(RecordingPickerMsg.CancelFolderChoice))
+                    })
+                }
+            }
             match dialog.listing {
                 RecordingPickerListing.Pending => {
                     v.text("recording-picker-listing-status", "Loading recordings…", body)
@@ -606,17 +1642,29 @@ pub fn draw_recording_picker(
                 })
                 match dialog.open_error {
                     .Some(error) => {
-                        let message = error.message()
-                        v.text_box("recording-picker-open-error", message, .Fill, .Fixed { pt: rem * RECORDING_PICKER_PATH_ERROR_REM }, error_style)
+                        let copy = recording_picker_open_error_copy(error)
+                        v.text_box("recording-picker-open-error", "${copy.message} ${copy.guidance}", .Fill, .Fixed { pt: rem * RECORDING_PICKER_PATH_ERROR_REM }, error_style)
+                        if dialog.last_open_input.len() > 0u64 {
+                            v.row("recording-picker-open-error-row", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+                                interactive_button(mut v, "recording-picker-retry-open", copy.retry_label, theme, rem, Msg.RecordingPicker(RecordingPickerMsg.RetryOpen))
+                                v.text_box("recording-picker-retry-open-hint", "Retries the last submitted path. Edit the path to choose a different file.", .Fill, .Hug, body)
+                            })
+                        }
                     }
                     .None => ()
                 }
             })
-            v.key(ui.KeyIn.Up, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.Previous))
-            v.key(ui.KeyIn.Down, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.Next))
-            v.key(ui.KeyIn.Home, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.First))
-            v.key(ui.KeyIn.End, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.Last))
-            v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.ActivateSelected))
+            if dialog.focus is RecordingPickerFocus.List {
+                v.key(ui.KeyIn.Up, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.Previous))
+                v.key(ui.KeyIn.Down, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.Next))
+                v.key(ui.KeyIn.Home, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.First))
+                v.key(ui.KeyIn.End, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.Last))
+                v.key(ui.KeyIn.PageUp, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.PageUp))
+                v.key(ui.KeyIn.PageDown, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.PageDown))
+                v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.ActivateSelected))
+            } else if dialog.focus is RecordingPickerFocus.DirectPath {
+                v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.SubmitDirectPath))
+            }
         })
     })
 }

@@ -1,0 +1,694 @@
+namespace prophesee_capture
+
+priv fn provenance_ui_test_sha() -> str {
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+}
+
+priv fn provenance_ui_test_context() -> WireRecordingContext {
+    let context = WireRecordingContext.new()
+    context.intent = WireRecordingIntent.ResearchDeclared
+    context.loading_mode = LoadingMode.Shear
+    context.skin_sample = ContextText.Known("silicone fixture")
+    context.drift_rate = QuantityValue.Known(ContextQuantity {
+        value: 0.25
+        unit: ContextUnit.MicrometersPerSecond
+    })
+    context.contact_force = QuantityValue.Known(ContextQuantity {
+        value: 12.5
+        unit: ContextUnit.RawCounts
+    })
+    context.contact_timing = QuantityValue.Known(ContextQuantity {
+        value: 150.5
+        unit: ContextUnit.Milliseconds
+    })
+    context.calibration_status = CalibrationStatus.OperatorDeclaredCalibrated
+    context.calibration_reference = ContextText.Known("cal-17")
+    context.reference_channel = ContextText.Known("external-trigger:1")
+    context.rig_identity = ContextText.Unknown
+    context.profile_identity = ContextText.NotApplicable
+    context.profile_sha256 = ContextText.Unknown
+    context.notes = ContextText.Known("operator note")
+    context
+}
+
+priv fn provenance_ui_test_summary() -> ProvenanceSummary {
+    let config_entries: Vec<ProvenanceNotice> = [
+        ProvenanceNotice.configuration_notice("Apply status", "Verified by device readback"),
+        ProvenanceNotice.configuration_notice("Readback token", "token=secret-value"),
+    ]
+    let legacy_entries: Vec<ProvenanceNotice> = [
+        ProvenanceNotice.legacy_notice("Loading mode", "Pressure"),
+    ]
+    let inspection_entries: Vec<ProvenanceNotice> = [
+        ProvenanceNotice.inspection_notice("Configuration packet unavailable"),
+    ]
+    ProvenanceSummary {
+        path: ProvenanceTextValue.known("/records/run.mcap")
+        format: ProvenanceTextValue.known("MCAP")
+        context: ProvenanceContextEvidence.Recorded(provenance_ui_test_context())
+        requested_configuration: ProvenanceStageEvidence.known(
+            ProvenanceConfigurationStage.Requested,
+            "Requested configuration recorded.",
+        )
+        shadow_configuration: ProvenanceStageEvidence.known(
+            ProvenanceConfigurationStage.Shadow,
+            "Application shadow recorded.",
+        )
+        returned_configuration: ProvenanceStageEvidence.missing(ProvenanceConfigurationStage.Returned)
+        readback_configuration: ProvenanceStageEvidence.unknown(ProvenanceConfigurationStage.Readback)
+        completion: ProvenanceCompletion.Verified
+        event_count: ProvenanceCountValue.known(128u64)
+        trigger_count: ProvenanceCountValue.known(16u64)
+        source_sha256: ProvenanceTextValue.known(provenance_ui_test_sha())
+        configuration_provenance: ProvenanceNoticeGroup.known(
+            ProvenanceNoticeCategory.Configuration,
+            config_entries,
+        )
+        legacy_declarations: ProvenanceNoticeGroup.known(
+            ProvenanceNoticeCategory.LegacyDeclaration,
+            legacy_entries,
+        )
+        inspection_notes: ProvenanceNoticeGroup.known(
+            ProvenanceNoticeCategory.Inspection,
+            inspection_entries,
+        )
+    }
+}
+
+priv fn provenance_ui_test_interactive_summary() -> InteractiveProvenanceSummary {
+    InteractiveProvenanceSummary {
+        path: "/records/run.mcap".clone()
+        format: "MCAP".clone()
+        source_bytes: InteractiveDeclaredCount.Declared { count: 4096u64 }
+        summary_available: InteractiveSummaryState.Present
+        message_count: InteractiveDeclaredCount.Declared { count: 7u64 }
+        declared_events: InteractiveDeclaredCount.Declared { count: 128u64 }
+        declared_triggers: InteractiveDeclaredCount.Declared { count: 16u64 }
+        chunk_count: InteractiveDeclaredCount.Declared { count: 1u64 }
+        schema_count: InteractiveDeclaredCount.Declared { count: 2u64 }
+        channel_count: InteractiveDeclaredCount.Declared { count: 2u64 }
+        geometry: InteractiveGeometry.Known { width: 1280u32, height: 720u32 }
+        context: RecordingContext {
+            intent: RecordingIntent.ResearchDeclared
+            loading: RecordingLoadingMode.Shear
+            calibration: RecordingCalibrationStatus.OperatorDeclaredCalibrated
+            notes: RecordingContextText.Known("operator note".clone())
+        }
+        configuration_metadata: InteractiveTruth.Known { text: "configuration recorded".clone() }
+        legacy_declarations: InteractiveTruth.Known { text: "one legacy declaration".clone() }
+        inspection_notes: InteractiveTruth.Known { text: "configuration packet unavailable".clone() }
+    }
+}
+
+priv fn provenance_ui_test_inspection() -> ProvenanceInspection {
+    ProvenanceInspection {
+        path: "/records/run.mcap".clone()
+        summary: provenance_ui_test_summary()
+        interactive_summary: provenance_ui_test_interactive_summary()
+    }
+}
+
+priv fn provenance_ui_test_scan() -> McapScan {
+    let chunks: Vec<McapChunk> = Vec.with_capacity<McapChunk>(1u64)
+    chunks.push(McapChunk {
+        ordinal: 0u64
+        record_offset: 8u64
+        compressed_offset: 0u64
+        compressed_size: 128u64
+        uncompressed_size: 256u64
+        message_start_time: 1_000u64
+        message_end_time: 2_000u64
+        compression: McapCompression.None
+    })
+    let channel_ids: Vec<u16> = Vec.with_capacity<u16>(2u64)
+    channel_ids.push(1u16)
+    channel_ids.push(2u16)
+    McapScan {
+        source_bytes: 4096u64
+        summary_start: 1024u64
+        summary_stats: SummaryStats {
+            present: true
+            message_count: 7u64
+            schema_count: 2u64
+            channel_count: 2u64
+            chunk_count: 1u64
+        }
+        chunks: chunks
+        channel_ids: channel_ids
+        geometry: McapSensorGeometry { width: 1280u32, height: 720u32 }
+        event_channel_id: 1u16
+        trigger_channel_id: 2u16
+        declared_event_count: .Some(42u64)
+        declared_trigger_count: .Some(3u64)
+        schema_count: 2u64
+        channel_count: 2u64
+    }
+}
+
+priv fn provenance_ui_test_find_control(
+    outline: ContextUiOutline,
+    action_key: str,
+) -> Option<ContextUiControl> {
+    let sections = outline.sections.clone()
+    for section in sections {
+        let rows = section.rows.clone()
+        for row in rows {
+            match row.control.clone() {
+                .Some(control) => {
+                    if control.action.key() == action_key {
+                        return .Some(control.clone())
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    let notices = outline.notices.clone()
+    for notice in notices {
+        let actions = notice.actions.clone()
+        for action in actions {
+            if action.action.key() == action_key {
+                return .Some(action.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn provenance_ui_test_row_value(outline: ContextUiOutline, row_key: str) -> Option<str> {
+    let sections = outline.sections.clone()
+    for section in sections {
+        let rows = section.rows.clone()
+        for row in rows {
+            if row.key == row_key {
+                return .Some(row.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn provenance_ui_test_has_section(outline: ContextUiOutline, key: str) -> bool {
+    let sections = outline.sections.clone()
+    for section in sections {
+        if section.key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn provenance_ui_test_notice_present(outline: ContextUiOutline, key: str) -> bool {
+    let notices = outline.notices.clone()
+    for notice in notices {
+        if notice.key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn provenance_ui_test_bias_error(evidence: ProvenanceBiasEvidence) -> Option<ProvenanceBiasError> {
+    try {
+        evidence.validate()?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn provenance_ui_test_check_controls(outline: ContextUiOutline) -> u64 {
+    let count = 0u64
+    let sections = outline.sections.clone()
+    for section in sections {
+        let rows = section.rows.clone()
+        for row in rows {
+            match row.control {
+                .Some(control) => {
+                    count += 1u64
+                    assert control.key.len() > 0u64
+                    assert control.label.len() > 0u64
+                    assert control.focus_key == control.action.key()
+                    assert control.min_target_height_pts >= 24.0
+                }
+                .None => ()
+            }
+        }
+    }
+    let notices = outline.notices.clone()
+    for notice in notices {
+        let actions = notice.actions.clone()
+        for action in actions {
+            count += 1u64
+            assert action.focus_key == action.action.key()
+            assert action.min_target_height_pts >= 24.0
+        }
+    }
+    count
+}
+
+test "provenance ui populates from inspection scan and summary with truthful facts" {
+    let inspection = provenance_ui_test_inspection()
+    let model = match provenance_ui_model_from_inspection(inspection.clone()) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    assert model.inspector.state.is_loaded()
+    assert model.loaded_summary().is_some()
+    assert model.file.source_bytes.status is ProvenanceValueStatus.Known
+    assert model.file.source_bytes.value == 4096u64
+    assert model.file.summary_presence.label() == "Present"
+    assert model.file.message_count.label() == "7"
+    assert model.file.declared_events.label() == "128"
+    assert model.file.declared_triggers.label() == "16"
+    assert model.file.chunk_count.label() == "1"
+    assert model.file.schema_count.label() == "2"
+    assert model.file.channel_count.label() == "2"
+    assert model.file.geometry.label() == "1280×720 px"
+    assert model.file.configuration_metadata.label() == "configuration recorded"
+    assert model.file.legacy_declarations.label() == "one legacy declaration"
+    assert model.file.inspection_notes.label() == "configuration packet unavailable"
+    assert model.bias.status is ProvenanceValueStatus.Unknown
+    assert model.frozen_summary.is_none()
+    assert model.redaction is ProvenanceRedactionMode.Redacted
+
+    let scan_model = match provenance_ui_model_from_scan(
+        "scan.mcap",
+        provenance_ui_test_scan(),
+        ProvenanceContextEvidence.Missing,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    assert scan_model.file.source_bytes.status is ProvenanceValueStatus.Known
+    assert scan_model.file.source_bytes.value == 4096u64
+    assert scan_model.file.declared_events.label() == "42"
+    assert scan_model.file.declared_triggers.label() == "3"
+    assert scan_model.file.geometry.label() == "1280×720 px"
+    assert scan_model.loaded_summary().is_some()
+    let scan_outline = provenance_ui_outline(scan_model, 14.0)
+    assert provenance_ui_test_row_value(scan_outline.clone(), "provenance.path") == .Some("scan.mcap")
+    assert provenance_ui_test_row_value(scan_outline.clone(), "provenance.context") == .Some("Not recorded")
+    assert provenance_ui_test_row_value(scan_outline.clone(), "provenance.event-count") == .Some("42")
+    assert provenance_ui_test_row_value(scan_outline, "provenance.source-bytes") == .Some("4096 bytes")
+
+    let invalid_interactive = provenance_ui_test_interactive_summary()
+    invalid_interactive.source_bytes = InteractiveDeclaredCount.Unknown
+    invalid_interactive.geometry = InteractiveGeometry.Unknown
+    invalid_interactive.message_count = InteractiveDeclaredCount.Unknown
+    invalid_interactive.configuration_metadata = InteractiveTruth.Unavailable
+    invalid_interactive.legacy_declarations = InteractiveTruth.Unknown
+    let facts = provenance_file_facts_from_interactive(invalid_interactive)
+    assert facts.source_bytes.label() == "Not recorded"
+    assert facts.source_bytes.status is ProvenanceValueStatus.Missing
+    assert facts.message_count.label() == "Not recorded"
+    assert facts.geometry.label() == "Not recorded"
+    assert facts.configuration_metadata.status is ProvenanceValueStatus.Unavailable
+    assert facts.configuration_metadata.label() == "Unavailable"
+    assert facts.legacy_declarations.label() == "Unknown"
+
+    let bad_summary = provenance_ui_test_summary()
+    bad_summary.source_sha256 = ProvenanceTextValue.known("bad-sha")
+    match provenance_ui_model_from_summary(bad_summary) {
+        .Err(error) => assert error is ProvenanceSummaryError.InvalidSourceSha256,
+        .Ok(_) => assert false,
+    }
+    let unknown_model = match provenance_ui_model_from_summary(ProvenanceSummary.unknown()) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    assert unknown_model.bias.status is ProvenanceValueStatus.Unknown
+    assert unknown_model.file.source_bytes.label() == "Unknown"
+    assert provenance_ui_full_provenance_text(unknown_model).is_ok()
+}
+
+test "provenance ui bias evidence metadata legacy notes and outline stay explicit" {
+    let model = match provenance_ui_model_from_inspection(provenance_ui_test_inspection()) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    let bias_rows: Vec<ProvenanceBiasRow> = [
+        ProvenanceBiasRow.known("threshold", "Threshold", "512", "DN", "Sensor threshold bias"),
+        ProvenanceBiasRow {
+            key: "offset".clone()
+            label: "Offset".clone()
+            value: ProvenanceTextValue.missing()
+            unit: "DN".clone()
+            note: "Not reported by the camera".clone()
+        },
+    ]
+    let bias = ProvenanceBiasEvidence.known("EVK4 sensor", bias_rows)
+    match model.set_bias(bias.clone()) {
+        .Ok(_) => ()
+        .Err(_) => assert false,
+    }
+    let metadata: Vec<ProvenanceMetadataEntry> = [
+        ProvenanceMetadataEntry {
+            key: "firmware".clone()
+            label: "Firmware".clone()
+            value: ProvenanceTextValue.known("3.1.0".clone())
+            detail: "Reported by the camera".clone()
+        },
+        ProvenanceMetadataEntry {
+            key: "calibration".clone()
+            label: "Calibration".clone()
+            value: ProvenanceTextValue.missing()
+            detail: "No calibration metadata recorded".clone()
+        },
+    ]
+    model.set_metadata(metadata)
+    let frozen = try {
+        frozen_context_summary(provenance_ui_test_context())?
+    } catch {
+        _ => { assert false; return }
+    }
+    model.set_frozen_summary(Option.Some(frozen.clone()))
+    let outline = provenance_ui_outline(model.clone(), 14.0)
+    for key in [
+        "provenance-status",
+        "provenance-file",
+        "provenance-declaration",
+        "provenance-configuration",
+        "provenance-bias-evidence",
+        "provenance-validation",
+        "provenance-configuration-metadata",
+        "provenance-legacy-declarations",
+        "provenance-inspection-notes",
+        "provenance-frozen",
+        "provenance-actions",
+    ] {
+        assert provenance_ui_test_has_section(outline.clone(), key)
+    }
+    assert provenance_ui_test_row_value(outline.clone(), "provenance.bias.status") == .Some("Recorded")
+    assert provenance_ui_test_row_value(outline.clone(), "provenance.bias.sensor") == .Some("EVK4 sensor")
+    assert provenance_ui_test_row_value(outline.clone(), "provenance.bias.threshold") == .Some("512 DN")
+    assert provenance_ui_test_row_value(outline.clone(), "provenance.bias.offset") == .Some("Not recorded")
+    assert provenance_ui_test_row_value(outline.clone(), "provenance.metadata.firmware") == .Some("3.1.0")
+    assert provenance_ui_test_row_value(outline.clone(), "provenance.metadata.calibration") == .Some("Not recorded")
+    assert provenance_ui_test_row_value(outline.clone(), "provenance.context.notes") == .Some("operator note")
+    assert provenance_ui_test_row_value(outline.clone(), "provenance.legacy-declarations-file") == .Some("one legacy declaration")
+    assert provenance_ui_test_row_value(outline.clone(), "provenance.frozen.complete") == .Some("No")
+    assert provenance_ui_test_row_value(outline.clone(), "provenance.frozen.intent") == .Some("Research")
+    assert provenance_ui_test_notice_present(outline.clone(), "provenance-bias-unconfirmed") == false
+    assert provenance_ui_test_find_control(outline.clone(), "provenance.copy-frozen").is_some()
+    match provenance_ui_test_find_control(outline.clone(), "provenance.copy-frozen") {
+        .Some(control) => assert !control.state.is_disabled(),
+        .None => assert false,
+    }
+    assert provenance_ui_test_check_controls(outline.clone()) == 7u64
+    let rendered = render_context_ui_outline(outline.clone())
+    assert rendered.contains("section=provenance-bias-evidence")
+    assert rendered.contains("row=provenance.bias.threshold;label=Threshold;value=512 DN")
+    assert rendered.contains("section=provenance-configuration-metadata")
+    assert rendered.contains("section=provenance-legacy-declarations")
+    assert rendered.contains("section=provenance-frozen")
+
+    let unknown_model = match provenance_ui_model_from_inspection(provenance_ui_test_inspection()) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    let unknown_outline = provenance_ui_outline(unknown_model.clone(), 14.0)
+    assert provenance_ui_test_row_value(unknown_outline.clone(), "provenance.bias.status") == .Some("Unknown")
+    assert provenance_ui_test_notice_present(unknown_outline.clone(), "provenance-bias-unconfirmed")
+    match provenance_ui_test_find_control(unknown_outline.clone(), "provenance.copy-frozen") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.NoFrozenSummary),
+        .None => assert false,
+    }
+
+    let legacy_model = match provenance_ui_model_from_inspection(provenance_ui_test_inspection()) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    match legacy_model.set_bias(ProvenanceBiasEvidence.legacy_unknown()) {
+        .Ok(_) => ()
+        .Err(_) => assert false,
+    }
+    let legacy_outline = provenance_ui_outline(legacy_model, 14.0)
+    assert provenance_ui_test_row_value(legacy_outline.clone(), "provenance.bias.status") == .Some("Legacy")
+    assert provenance_ui_test_notice_present(legacy_outline, "provenance-bias-unconfirmed")
+
+    let empty_rows: Vec<ProvenanceBiasRow> = []
+    assert provenance_ui_test_bias_error(ProvenanceBiasEvidence.known("sensor", empty_rows)) == .Some(ProvenanceBiasError.EmptyRowsForKnown)
+    assert provenance_ui_test_bias_error(ProvenanceBiasEvidence.known("", bias.clone().rows)) == .Some(ProvenanceBiasError.EmptySensor)
+    let missing_with_rows = ProvenanceBiasEvidence {
+        sensor: ""
+        status: ProvenanceValueStatus.Missing
+        detail: ""
+        rows: bias.clone().rows
+    }
+    assert provenance_ui_test_bias_error(missing_with_rows) == .Some(ProvenanceBiasError.UnexpectedRows)
+    let duplicate_rows: Vec<ProvenanceBiasRow> = [
+        ProvenanceBiasRow.known("a", "A", "1", "", ""),
+        ProvenanceBiasRow.known("a", "B", "2", "", ""),
+    ]
+    assert provenance_ui_test_bias_error(ProvenanceBiasEvidence.known("sensor", duplicate_rows)) == .Some(ProvenanceBiasError.DuplicateRowKey)
+    let empty_value_rows: Vec<ProvenanceBiasRow> = [
+        ProvenanceBiasRow.known("a", "A", "   ", "", ""),
+    ]
+    assert provenance_ui_test_bias_error(ProvenanceBiasEvidence.known("sensor", empty_value_rows)) == .Some(ProvenanceBiasError.InvalidKnownValue)
+    let empty_key_rows: Vec<ProvenanceBiasRow> = [
+        ProvenanceBiasRow.known(" ", "A", "1", "", ""),
+    ]
+    assert provenance_ui_test_bias_error(ProvenanceBiasEvidence.known("sensor", empty_key_rows)) == .Some(ProvenanceBiasError.EmptyRowKey)
+    let empty_label_rows: Vec<ProvenanceBiasRow> = [
+        ProvenanceBiasRow.known("a", " ", "1", "", ""),
+    ]
+    assert provenance_ui_test_bias_error(ProvenanceBiasEvidence.known("sensor", empty_label_rows)) == .Some(ProvenanceBiasError.EmptyRowLabel)
+    assert provenance_ui_test_bias_error(ProvenanceBiasEvidence.unknown()) == .None
+    assert provenance_ui_test_bias_error(ProvenanceBiasEvidence.missing()) == .None
+    assert provenance_ui_test_bias_error(ProvenanceBiasEvidence.not_applicable()) == .None
+    assert provenance_ui_test_bias_error(ProvenanceBiasEvidence.unavailable()) == .None
+    assert provenance_ui_test_bias_error(ProvenanceBiasEvidence.legacy_unknown()) == .None
+}
+
+test "provenance ui copying redacts paths and reports unavailable copies truthfully" {
+    let model = match provenance_ui_model_from_inspection(provenance_ui_test_inspection()) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    let frozen = try {
+        frozen_context_summary(provenance_ui_test_context())?
+    } catch {
+        _ => { assert false; return }
+    }
+    model.set_frozen_summary(Option.Some(frozen.clone()))
+    let bias_rows: Vec<ProvenanceBiasRow> = [
+        ProvenanceBiasRow.known("threshold", "Threshold", "512", "DN", "recorded"),
+    ]
+    match model.set_bias(ProvenanceBiasEvidence.known("EVK4", bias_rows)) {
+        .Ok(_) => ()
+        .Err(_) => assert false,
+    }
+    let session_metadata: Vec<ProvenanceMetadataEntry> = [
+        ProvenanceMetadataEntry {
+            key: "readback".clone()
+            label: "Readback".clone()
+            value: ProvenanceTextValue.known("token=secret-token".clone())
+            detail: "secret=hidden-note".clone()
+        },
+    ]
+    model.set_metadata(session_metadata)
+    assert model.redaction is ProvenanceRedactionMode.Redacted
+    let redacted_full = model.copy_full_provenance()
+    match redacted_full {
+        ProvenanceUiCopyOutcome.Copied { request } => {
+            assert request.kind is ProvenanceUiCopyKind.FullProvenance
+            assert request.redacted
+            assert request.text.contains("record=")
+            assert request.text.contains("bias.status=known")
+            assert request.text.contains("bias.row=threshold")
+            assert request.text.contains("frozen_context=")
+            assert request.text.contains("[redacted]")
+            assert !request.text.contains("secret-token")
+            assert !request.text.contains("hidden-note")
+        }
+        _ => assert false,
+    }
+    assert model.inspector.focus is ProvenanceFocusTarget.CopyFull
+    match model.copy_notice.clone() {
+        .Some(notice) => {
+            assert notice.copied
+            assert notice.kind is ProvenanceUiCopyKind.FullProvenance
+        }
+        .None => assert false,
+    }
+
+    model.toggle_redaction()
+    assert model.redaction is ProvenanceRedactionMode.Full
+    assert model.inspector.focus is ProvenanceFocusTarget.ToggleRedaction
+    let full = model.copy_full_provenance()
+    match full {
+        ProvenanceUiCopyOutcome.Copied { request } => {
+            assert !request.redacted
+            assert request.text.contains("token=secret-token")
+            assert request.text.contains("secret=hidden-note")
+        }
+        _ => assert false,
+    }
+
+    model.set_redaction(ProvenanceRedactionMode.Redacted)
+    let redacted_path = model.copy_path()
+    match redacted_path {
+        ProvenanceUiCopyOutcome.Copied { request } => {
+            assert request.kind is ProvenanceUiCopyKind.Path
+            assert request.redacted
+            assert request.text == "…/run.mcap"
+        }
+        _ => assert false,
+    }
+    model.set_redaction(ProvenanceRedactionMode.Full)
+    let full_path = model.copy_path()
+    match full_path {
+        ProvenanceUiCopyOutcome.Copied { request } => {
+            assert !request.redacted
+            assert request.text == "/records/run.mcap"
+        }
+        _ => assert false,
+    }
+    model.set_redaction(ProvenanceRedactionMode.Redacted)
+    let frozen_copy = model.copy_frozen_summary()
+    match frozen_copy {
+        ProvenanceUiCopyOutcome.Copied { request } => {
+            assert request.kind is ProvenanceUiCopyKind.FrozenSummary
+            assert request.text.contains("qualification=operator_declaration_not_validation")
+            assert request.text.contains("intent=Research")
+        }
+        _ => assert false,
+    }
+    assert model.inspector.focus is ProvenanceFocusTarget.CopyFrozen
+
+    let no_frozen = match provenance_ui_model_from_inspection(provenance_ui_test_inspection()) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    let no_frozen_outline = provenance_ui_outline(no_frozen.clone(), 14.0)
+    match provenance_ui_test_find_control(no_frozen_outline, "provenance.copy-frozen") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.NoFrozenSummary),
+        .None => assert false,
+    }
+    match no_frozen.copy_frozen_summary() {
+        ProvenanceUiCopyOutcome.Unavailable { reason } => assert reason is ProvenanceUiCopyBlocked.NoFrozenSummary,
+        _ => assert false,
+    }
+    assert provenance_ui_test_notice_present(provenance_ui_outline(no_frozen.clone(), 14.0), "provenance-copy-unavailable")
+
+    let empty = ProvenanceUiModel.new()
+    let empty_outline = provenance_ui_outline(empty.clone(), 14.0)
+    match provenance_ui_test_find_control(empty_outline.clone(), "provenance.copy-path") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.NoSummaryLoaded),
+        .None => assert false,
+    }
+    match provenance_ui_test_find_control(empty_outline.clone(), "provenance.copy-full") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.NoSummaryLoaded),
+        .None => assert false,
+    }
+    match provenance_ui_test_find_control(empty_outline.clone(), "provenance.copy-frozen") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.NoFrozenSummary),
+        .None => assert false,
+    }
+    match provenance_ui_test_find_control(empty_outline.clone(), "provenance.toggle-redaction") {
+        .Some(control) => assert control.state == ContextUiControlState.On,
+        .None => assert false,
+    }
+    match empty.copy_path() {
+        ProvenanceUiCopyOutcome.Unavailable { reason } => assert reason is ProvenanceUiCopyBlocked.NoSummaryLoaded,
+        _ => assert false,
+    }
+    match empty.copy_full_provenance() {
+        ProvenanceUiCopyOutcome.Unavailable { reason } => assert reason is ProvenanceUiCopyBlocked.NoSummaryLoaded,
+        _ => assert false,
+    }
+    match provenance_ui_full_provenance_text(empty) {
+        .Err(error) => assert error is ProvenanceUiError.NoSummary,
+        .Ok(_) => assert false,
+    }
+    assert provenance_ui_redact("path=a; token=abc", ProvenanceRedactionMode.Redacted) == "path=a; [redacted]"
+    assert provenance_ui_redact("path=a; token=abc", ProvenanceRedactionMode.Full) == "path=a; token=abc"
+    assert provenance_ui_redact_path("/a/b/c.mcap", ProvenanceRedactionMode.Full) == "/a/b/c.mcap"
+    assert provenance_ui_redact_path("/a/b/c.mcap", ProvenanceRedactionMode.Redacted) == "…/c.mcap"
+    assert provenance_ui_redact_path("///", ProvenanceRedactionMode.Redacted) == "[redacted path]"
+}
+
+test "provenance ui scan progress cancel retry and generation fencing stay deterministic" {
+    let model = ProvenanceUiModel.new()
+    let idle_outline = provenance_ui_outline(model.clone(), 14.0)
+    match provenance_ui_test_find_control(idle_outline.clone(), "provenance.inspect") {
+        .Some(control) => assert !control.state.is_disabled(),
+        .None => assert false,
+    }
+    match provenance_ui_test_find_control(idle_outline.clone(), "provenance.cancel") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.NoActiveScan),
+        .None => assert false,
+    }
+    match provenance_ui_test_find_control(idle_outline.clone(), "provenance.copy-path") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.NoSummaryLoaded),
+        .None => assert false,
+    }
+    match provenance_ui_test_find_control(idle_outline.clone(), "provenance.copy-full") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.NoSummaryLoaded),
+        .None => assert false,
+    }
+    assert provenance_ui_test_check_controls(idle_outline) == 7u64
+
+    let ticket = model.begin_scan("/records/scan.mcap")
+    assert ticket.generation == 1u64
+    assert model.progress_scan(ticket.generation, ProvenanceScanStage.Chunks, 1024u64, ProvenanceByteTotal.Known(4096u64)) is ProvenanceProgressOutcome.Updated
+    assert model.progress_scan(ticket.generation, ProvenanceScanStage.Summary, 512u64, ProvenanceByteTotal.Known(4096u64)) is ProvenanceProgressOutcome.RegressedBytes
+    assert model.progress_scan(99u64, ProvenanceScanStage.Summary, 2048u64, ProvenanceByteTotal.Known(4096u64)) is ProvenanceProgressOutcome.StaleGeneration
+    let scanning_outline = provenance_ui_outline(model.clone(), 14.0)
+    assert provenance_ui_test_row_value(scanning_outline.clone(), "provenance.scan-stage") == .Some("chunks")
+    assert provenance_ui_test_row_value(scanning_outline.clone(), "provenance.scan-progress") == .Some("1024 bytes of 4096 bytes")
+    match provenance_ui_test_find_control(scanning_outline.clone(), "provenance.inspect") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.ScanInProgress),
+        .None => assert false,
+    }
+    match provenance_ui_test_find_control(scanning_outline.clone(), "provenance.cancel") {
+        .Some(control) => assert !control.state.is_disabled(),
+        .None => assert false,
+    }
+    let rendered = render_context_ui_outline(scanning_outline)
+    assert rendered.contains("provenance.scan-progress")
+
+    match model.cancel_scan() {
+        ProvenanceCancelOutcome.Cancelled { generation } => assert generation == 1u64,
+        _ => assert false,
+    }
+    assert model.inspector.generation == 2u64
+    assert model.finish_scan(ticket.generation, .Ok(provenance_ui_test_summary())) is ProvenanceScanOutcome.Cancelled
+    assert model.progress_scan(ticket.generation, ProvenanceScanStage.Summary, 20u64, ProvenanceByteTotal.Unknown) is ProvenanceProgressOutcome.Cancelled
+    let cancelled_outline = provenance_ui_outline(model.clone(), 14.0)
+    assert provenance_ui_test_notice_present(cancelled_outline.clone(), "provenance-scan-cancelled")
+    match provenance_ui_test_find_control(cancelled_outline.clone(), "provenance.inspect") {
+        .Some(control) => assert !control.state.is_disabled(),
+        .None => assert false,
+    }
+
+    let second = model.begin_scan("/records/broken.mcap")
+    assert second.generation == 3u64
+    assert model.finish_scan(second.generation, .Err(ProvenanceInspectError.InvalidMcap)) is ProvenanceScanOutcome.Failed
+    assert model.finish_scan(second.generation, .Ok(provenance_ui_test_summary())) is ProvenanceScanOutcome.StaleGeneration
+    let failed_outline = provenance_ui_outline(model.clone(), 14.0)
+    assert provenance_ui_test_notice_present(failed_outline.clone(), "provenance-scan-failed")
+    assert provenance_ui_test_notice_present(failed_outline.clone(), "provenance-copy-unavailable") == false
+    assert provenance_ui_test_row_value(failed_outline, "provenance.failure") == .Some("The file is not a valid MCAP recording.")
+
+    let third = model.begin_scan("/records/run.mcap")
+    assert third.generation == 4u64
+    assert model.finish_scan(third.generation, .Ok(provenance_ui_test_summary())) is ProvenanceScanOutcome.Loaded
+    assert model.loaded_summary().is_some()
+    assert model.inspector.focus is ProvenanceFocusTarget.CopyPath
+    assert model.progress_scan(third.generation, ProvenanceScanStage.Summary, 30u64, ProvenanceByteTotal.Unknown) is ProvenanceProgressOutcome.NotScanning
+    let loaded_outline = provenance_ui_outline(model.clone(), 14.0)
+    match provenance_ui_test_find_control(loaded_outline.clone(), "provenance.copy-path") {
+        .Some(control) => assert !control.state.is_disabled(),
+        .None => assert false,
+    }
+    match provenance_ui_test_find_control(loaded_outline.clone(), "provenance.copy-full") {
+        .Some(control) => assert !control.state.is_disabled(),
+        .None => assert false,
+    }
+    assert provenance_ui_test_row_value(loaded_outline.clone(), "provenance.path") == .Some("/records/run.mcap")
+    assert provenance_ui_test_row_value(loaded_outline, "provenance.geometry") == .Some("Unknown")
+    model.set_frozen_summary(.None)
+    assert model.frozen_summary.is_none()
+}

@@ -1,0 +1,396 @@
+namespace prophesee_capture
+
+pub enum RecordingDropEntry {
+    File { path: str, kind: RecordingPathKind }
+    Folder { path: str }
+    Missing { path: str, source: std.sys.IoError }
+    PermissionDenied { path: str, source: std.sys.IoError }
+    Unreadable { path: str, source: std.sys.IoError }
+    NotRegular { path: str, kind: std.sys.FileKind }
+    UnsupportedFormat { path: str }
+    InvalidPath { input: str, source: AppServicesError }
+}
+
+pub enum RecordingDropRejection {
+    Empty
+    Folders { count: u64, first_path: str }
+    MultipleFiles { count: u64 }
+    UnsupportedFormat { path: str }
+    Missing { path: str, source: std.sys.IoError }
+    PermissionDenied { path: str, source: std.sys.IoError }
+    Unreadable { path: str, source: std.sys.IoError }
+    NotRegular { path: str, kind: std.sys.FileKind }
+    InvalidPath { input: str, source: AppServicesError }
+}
+
+pub fn RecordingDropRejection.message(reason: RecordingDropRejection) -> str {
+    match reason {
+        RecordingDropRejection.Empty => "Drop one .mcap recording or raw .evt3 file."
+        RecordingDropRejection.Folders { count, first_path } => if count == 1u64 {
+            "Drop a recording file, not a folder: ${first_path}"
+        } else {
+            "Drop a recording file, not ${count} folders: ${first_path}"
+        }
+        RecordingDropRejection.MultipleFiles { count } => "Drop one recording at a time (${count} items received)."
+        RecordingDropRejection.UnsupportedFormat { path } => {
+            "Only .mcap recordings and raw .evt3 files can be opened: ${path}"
+        }
+        RecordingDropRejection.Missing { path, source } => {
+            "The dropped file no longer exists at ${path}: ${source.kind.message()}"
+        }
+        RecordingDropRejection.PermissionDenied { path, source } => {
+            "The dropped file can't be read because permission was denied at ${path}: ${source.kind.message()}"
+        }
+        RecordingDropRejection.Unreadable { path, source } => {
+            "The dropped file couldn't be read at ${path}: ${source.kind.message()}"
+        }
+        RecordingDropRejection.NotRegular { path, kind: _ } => {
+            "Drop a regular recording file, not this item: ${path}"
+        }
+        RecordingDropRejection.InvalidPath { input, source } => {
+            "Invalid dropped recording path ${input}: ${app_services_error_message(source)}"
+        }
+    }
+}
+
+pub struct RecordingDropTarget {
+    pub path: str
+    pub kind: RecordingPathKind
+}
+
+pub enum RecordingDropOutcome {
+    Accepted { target: RecordingDropTarget }
+    Rejected { reason: RecordingDropRejection }
+}
+
+pub enum RecordingDropOpenAction {
+    OpenMcap { input: str }
+    RefuseRawEvt3 { refusal: RawEvt3ReplayRefusal }
+}
+
+pub fn recording_drop_open_action(target: RecordingDropTarget) -> RecordingDropOpenAction {
+    match target.kind {
+        RecordingPathKind.Mcap => RecordingDropOpenAction.OpenMcap { input: target.path.clone() }
+        RecordingPathKind.RawEvt3 => RecordingDropOpenAction.RefuseRawEvt3 {
+            refusal: raw_evt3_replay_refusal(target.path.clone())
+        }
+    }
+}
+
+pub fn RecordingDropOutcome.open_action(outcome: RecordingDropOutcome) -> Option<RecordingDropOpenAction> {
+    match outcome {
+        RecordingDropOutcome.Accepted { target } => .Some(recording_drop_open_action(target.clone()))
+        RecordingDropOutcome.Rejected { reason: _ } => .None,
+    }
+}
+
+pub fn recording_drop_validate_entries(entries: Vec<RecordingDropEntry>) -> RecordingDropOutcome {
+    let total = entries.len()
+    if total == 0u64 {
+        return RecordingDropOutcome.Rejected { reason: RecordingDropRejection.Empty }
+    }
+    let folder_count = 0u64
+    let folder_path = ""
+    let file_count = 0u64
+    let file_path = ""
+    let file_kind: Option<RecordingPathKind> = .None
+    let first_rejection: Option<RecordingDropRejection> = .None
+    for entry in entries {
+        match entry {
+            RecordingDropEntry.File { path, kind } => {
+                file_count += 1u64
+                if file_count == 1u64 {
+                    file_path = path.clone()
+                    file_kind = .Some(kind)
+                }
+            }
+            RecordingDropEntry.Folder { path } => {
+                folder_count += 1u64
+                if folder_count == 1u64 {
+                    folder_path = path.clone()
+                }
+            }
+            RecordingDropEntry.Missing { path, source } => {
+                if first_rejection is .None {
+                    first_rejection = .Some(RecordingDropRejection.Missing {
+                        path: path.clone()
+                        source: source.clone()
+                    })
+                }
+            }
+            RecordingDropEntry.PermissionDenied { path, source } => {
+                if first_rejection is .None {
+                    first_rejection = .Some(RecordingDropRejection.PermissionDenied {
+                        path: path.clone()
+                        source: source.clone()
+                    })
+                }
+            }
+            RecordingDropEntry.Unreadable { path, source } => {
+                if first_rejection is .None {
+                    first_rejection = .Some(RecordingDropRejection.Unreadable {
+                        path: path.clone()
+                        source: source.clone()
+                    })
+                }
+            }
+            RecordingDropEntry.NotRegular { path, kind } => {
+                if first_rejection is .None {
+                    first_rejection = .Some(RecordingDropRejection.NotRegular {
+                        path: path.clone()
+                        kind
+                    })
+                }
+            }
+            RecordingDropEntry.UnsupportedFormat { path } => {
+                if first_rejection is .None {
+                    first_rejection = .Some(RecordingDropRejection.UnsupportedFormat { path: path.clone() })
+                }
+            }
+            RecordingDropEntry.InvalidPath { input, source } => {
+                if first_rejection is .None {
+                    first_rejection = .Some(RecordingDropRejection.InvalidPath {
+                        input: input.clone()
+                        source: source.clone()
+                    })
+                }
+            }
+        }
+    }
+    if folder_count > 0u64 {
+        return RecordingDropOutcome.Rejected {
+            reason: RecordingDropRejection.Folders { count: folder_count, first_path: folder_path }
+        }
+    }
+    if total > 1u64 {
+        return RecordingDropOutcome.Rejected {
+            reason: RecordingDropRejection.MultipleFiles { count: total }
+        }
+    }
+    match first_rejection {
+        .Some(reason) => RecordingDropOutcome.Rejected { reason }
+        .None => match file_kind {
+            .Some(kind) => RecordingDropOutcome.Accepted {
+                target: RecordingDropTarget { path: file_path, kind }
+            }
+            .None => RecordingDropOutcome.Rejected { reason: RecordingDropRejection.Empty }
+        }
+    }
+}
+
+priv fn recording_drop_io_entry(path: str, error: std.sys.IoError) -> RecordingDropEntry {
+    match error {
+        std.sys.IoError { kind, path: error_path } => {
+            let actual_path = if error_path.len() > 0u64 { error_path.clone() } else { path.clone() }
+            let source = std.sys.IoError { kind, path: error_path.clone() }
+            if kind is std.sys.IoKind.NotFound {
+                RecordingDropEntry.Missing { path: actual_path, source }
+            } else if kind is std.sys.IoKind.Denied {
+                RecordingDropEntry.PermissionDenied { path: actual_path, source }
+            } else {
+                RecordingDropEntry.Unreadable { path: actual_path, source }
+            }
+        }
+    }
+}
+
+pub fn recording_drop_resolve_entry(input: str) -> RecordingDropEntry needs { std.sys.Env, std.sys.Fs } {
+    let expanded = try {
+        resolve_user_path(input.clone())?
+    } catch {
+        error => return RecordingDropEntry.InvalidPath { input: input.clone(), source: error }
+    }
+    let resolved = try {
+        std.sys.Fs.resolve(expanded.clone())?
+    } catch {
+        error => return recording_drop_io_entry(expanded, error)
+    }
+    let metadata = try {
+        std.sys.Fs.stat(resolved.clone())?
+    } catch {
+        error => return recording_drop_io_entry(resolved, error)
+    }
+    if metadata.kind is std.sys.FileKind.Dir {
+        return RecordingDropEntry.Folder { path: resolved }
+    }
+    if !(metadata.kind is std.sys.FileKind.File) {
+        return RecordingDropEntry.NotRegular { path: resolved, kind: metadata.kind }
+    }
+    let opened = try {
+        std.sys.Fs.open(resolved.clone(), std.sys.OpenHow.Read)?
+    } catch {
+        error => return recording_drop_io_entry(resolved, error)
+    }
+    std.sys.Fs.close_quiet(move opened)
+    match recording_path_extension_kind(resolved.clone()) {
+        .Some(kind) => RecordingDropEntry.File { path: resolved, kind }
+        .None => RecordingDropEntry.UnsupportedFormat { path: resolved }
+    }
+}
+
+pub fn recording_drop_validate_payload(paths: Vec<str>) -> RecordingDropOutcome needs { std.sys.Env, std.sys.Fs } {
+    if paths.len() == 0u64 {
+        return RecordingDropOutcome.Rejected { reason: RecordingDropRejection.Empty }
+    }
+    let entries: Vec<RecordingDropEntry> = []
+    for path in paths {
+        entries.push(recording_drop_resolve_entry(path))
+    }
+    recording_drop_validate_entries(entries)
+}
+
+pub fn recording_drop_validate_paths(paths: Vec<str>) -> RecordingDropOutcome needs { std.sys.Env, std.sys.Fs } {
+    recording_drop_validate_payload(paths)
+}
+
+pub enum RecordingDropOverlayState {
+    Hidden
+    Dragging
+    Rejected { reason: RecordingDropRejection }
+    RawEvt3Refused { refusal: RawEvt3ReplayRefusal }
+}
+
+pub enum RecordingDropOverlayAction {
+    None
+    Dismissed
+    OpenRecordingPicker
+    OpenMcap { input: str }
+    RefuseRawEvt3 { refusal: RawEvt3ReplayRefusal }
+}
+
+pub struct RecordingDropOverlayUpdate {
+    pub state: RecordingDropOverlayState
+    pub action: RecordingDropOverlayAction
+}
+
+pub struct RecordingDropOverlayDescriptor {
+    pub title: str
+    pub detail: str
+    pub action_label: str
+    pub key_hint: str
+}
+
+pub fn RecordingDropOverlayState.visible(state: RecordingDropOverlayState) -> bool {
+    match state {
+        RecordingDropOverlayState.Hidden => false,
+        RecordingDropOverlayState.Dragging
+        | RecordingDropOverlayState.Rejected { .. }
+        | RecordingDropOverlayState.RawEvt3Refused { .. } => true,
+    }
+}
+
+pub fn recording_drop_overlay_on_drag_entered(_state: RecordingDropOverlayState) -> RecordingDropOverlayUpdate {
+    RecordingDropOverlayUpdate {
+        state: RecordingDropOverlayState.Dragging
+        action: RecordingDropOverlayAction.None
+    }
+}
+
+pub fn recording_drop_overlay_on_drag_exited(state: RecordingDropOverlayState) -> RecordingDropOverlayUpdate {
+    match state {
+        RecordingDropOverlayState.Hidden => RecordingDropOverlayUpdate {
+            state: RecordingDropOverlayState.Hidden
+            action: RecordingDropOverlayAction.None
+        },
+        RecordingDropOverlayState.Dragging => RecordingDropOverlayUpdate {
+            state: RecordingDropOverlayState.Hidden
+            action: RecordingDropOverlayAction.Dismissed
+        },
+        RecordingDropOverlayState.Rejected { reason } => RecordingDropOverlayUpdate {
+            state: RecordingDropOverlayState.Rejected { reason: reason.clone() }
+            action: RecordingDropOverlayAction.None
+        },
+        RecordingDropOverlayState.RawEvt3Refused { refusal } => RecordingDropOverlayUpdate {
+            state: RecordingDropOverlayState.RawEvt3Refused { refusal: refusal.clone() }
+            action: RecordingDropOverlayAction.None
+        },
+    }
+}
+
+pub fn recording_drop_overlay_on_drop(
+    _state: RecordingDropOverlayState,
+    outcome: RecordingDropOutcome,
+) -> RecordingDropOverlayUpdate {
+    match outcome {
+        RecordingDropOutcome.Rejected { reason } => RecordingDropOverlayUpdate {
+            state: RecordingDropOverlayState.Rejected { reason: reason.clone() }
+            action: RecordingDropOverlayAction.None
+        },
+        RecordingDropOutcome.Accepted { target } => match target.kind {
+            RecordingPathKind.Mcap => RecordingDropOverlayUpdate {
+                state: RecordingDropOverlayState.Hidden
+                action: RecordingDropOverlayAction.OpenMcap { input: target.path.clone() }
+            },
+            RecordingPathKind.RawEvt3 => {
+                let refusal = raw_evt3_replay_refusal(target.path.clone())
+                RecordingDropOverlayUpdate {
+                    state: RecordingDropOverlayState.RawEvt3Refused { refusal: refusal.clone() }
+                    action: RecordingDropOverlayAction.RefuseRawEvt3 { refusal }
+                }
+            }
+        },
+    }
+}
+
+pub fn recording_drop_overlay_on_key(state: RecordingDropOverlayState, key: ui.KeyIn) -> RecordingDropOverlayUpdate {
+    match key {
+        ui.KeyIn.Escape => match state.clone() {
+            RecordingDropOverlayState.Hidden => RecordingDropOverlayUpdate {
+                state: RecordingDropOverlayState.Hidden
+                action: RecordingDropOverlayAction.None
+            },
+            RecordingDropOverlayState.Dragging => RecordingDropOverlayUpdate {
+                state: RecordingDropOverlayState.Hidden
+                action: RecordingDropOverlayAction.Dismissed
+            },
+            RecordingDropOverlayState.Rejected { .. } | RecordingDropOverlayState.RawEvt3Refused { .. } => RecordingDropOverlayUpdate {
+                state: RecordingDropOverlayState.Hidden
+                action: RecordingDropOverlayAction.Dismissed
+            },
+        },
+        ui.KeyIn.Enter | ui.KeyIn.Space => match state.clone() {
+            RecordingDropOverlayState.Hidden => RecordingDropOverlayUpdate {
+                state: RecordingDropOverlayState.Hidden
+                action: RecordingDropOverlayAction.None
+            },
+            RecordingDropOverlayState.Dragging
+            | RecordingDropOverlayState.Rejected { .. }
+            | RecordingDropOverlayState.RawEvt3Refused { .. } => RecordingDropOverlayUpdate {
+                state: RecordingDropOverlayState.Hidden
+                action: RecordingDropOverlayAction.OpenRecordingPicker
+            },
+        },
+        _ => RecordingDropOverlayUpdate {
+            state: state.clone()
+            action: RecordingDropOverlayAction.None
+        },
+    }
+}
+
+pub fn recording_drop_overlay_descriptor(state: RecordingDropOverlayState) -> Option<RecordingDropOverlayDescriptor> {
+    match state {
+        RecordingDropOverlayState.Hidden => .None,
+        RecordingDropOverlayState.Dragging => .Some(RecordingDropOverlayDescriptor {
+            title: "Drop recording to open"
+            detail: "Drop exactly one .mcap recording or raw .evt3 file."
+            action_label: "Choose recording…"
+            key_hint: "Enter to choose · Esc to cancel"
+        }),
+        RecordingDropOverlayState.Rejected { reason } => .Some(RecordingDropOverlayDescriptor {
+            title: "Can't open dropped item"
+            detail: RecordingDropRejection.message(reason.clone())
+            action_label: "Choose recording…"
+            key_hint: "Enter to choose · Esc to dismiss"
+        }),
+        RecordingDropOverlayState.RawEvt3Refused { refusal } => .Some(RecordingDropOverlayDescriptor {
+            title: "Raw EVT3 can't be replayed"
+            detail: RawEvt3ReplayRefusal.message(refusal.clone())
+            action_label: "Choose recording…"
+            key_hint: "Enter to choose · Esc to dismiss"
+        }),
+    }
+}
+
+pub fn recording_drop_overlay_id() -> ui.Id {
+    ui.key("capture-root").child("recording-drop-overlay")
+}

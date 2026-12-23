@@ -1643,3 +1643,260 @@ test "alert keys preserve topic code and normalized message" {
     }
     assert registry.len() == 2u64
 }
+
+priv fn supervisor_tests_ready_disarm_runtime(output_on: bool) -> Runtime {
+    let runtime = Runtime.new()
+    let readback = prophesee_capture.safety.WavegenHardwareReadback {}
+    readback.link_available = true
+    let switch = if output_on {
+        prophesee_capture.safety.SwitchTruth.On
+    } else {
+        prophesee_capture.safety.SwitchTruth.Off
+    }
+    readback.output = switch
+    readback.sync = switch
+    runtime.observe_wavegen_readback(readback)
+    runtime
+}
+
+test "quit disarm watchdog preserves failure timeout late completion and stale generation" {
+    let failed = supervisor_tests_ready_disarm_runtime(true)
+    let failed_watchdog = failed.begin_disarm_watchdog(
+        prophesee_capture.safety.DisarmTrigger.QuitOrCloseWindow,
+        1_000u64,
+    )
+    assert failed_watchdog.plan.generation == 1u64
+    assert failed_watchdog.deadline_ms == 1_000u64 + DISARM_WATCHDOG_TIMEOUT_MS
+    assert failed.safety.output.is_disarm_pending()
+    assert failed
+        .fail_disarm_checked(1u64, prophesee_capture.safety.DisarmFault.OutputStillOn)
+        .is_ok()
+    assert failed.safety.output.is_faulted()
+    assert !failed.exit_allowed()
+    match failed.exit_block_reason() {
+        Option.Some(error) => match error {
+            RuntimeError.ExitBlockedBySafety { state } => match state {
+                prophesee_capture.safety.WavegenOutputState.Faulted { cause } => {
+                    assert cause is prophesee_capture.safety.DisarmFault.OutputStillOn
+                }
+                _ => assert false
+            }
+            _ => assert false
+        }
+        Option.None => assert false
+    }
+    let failure_message = match failed.quit_blocked_message() {
+        Option.Some(text) => text,
+        Option.None => {
+            assert false
+            "".clone()
+        }
+    }
+    assert failure_message.contains("power amplifier")
+    assert failure_message.contains("waveform generator output")
+    assert failure_message.contains("verify")
+    assert failure_message.contains("physically")
+    let typed_failure = DisarmLifecycleError.TriggerFailed {
+        generation: 1u64
+        cause: prophesee_capture.safety.DisarmFault.OutputStillOn
+    }
+    assert typed_failure.message().contains("power amplifier")
+    assert typed_failure.message().contains("physically")
+    assert typed_failure.remedy().contains("physically")
+
+    let timed = supervisor_tests_ready_disarm_runtime(true)
+    let timed_watchdog = timed.begin_disarm_watchdog(
+        prophesee_capture.safety.DisarmTrigger.Shutdown,
+        500u64,
+    )
+    match timed.expire_disarm_watchdog(timed_watchdog, 500u64 + DISARM_WATCHDOG_TIMEOUT_MS - 1u64) {
+        .Ok(outcome) => match outcome {
+            DisarmDeadlineOutcome.Pending { deadline_ms } => {
+                assert deadline_ms == 500u64 + DISARM_WATCHDOG_TIMEOUT_MS
+            }
+            DisarmDeadlineOutcome.TimedOut { .. } => assert false
+        }
+        .Err(_) => assert false
+    }
+    assert timed.safety.output.is_disarm_pending()
+    match timed.expire_disarm_watchdog(timed_watchdog, 500u64 + DISARM_WATCHDOG_TIMEOUT_MS) {
+        .Ok(outcome) => match outcome {
+            DisarmDeadlineOutcome.TimedOut { generation, deadline_ms, now_ms } => {
+                assert generation == timed_watchdog.plan.generation
+                assert deadline_ms == 500u64 + DISARM_WATCHDOG_TIMEOUT_MS
+                assert now_ms == 500u64 + DISARM_WATCHDOG_TIMEOUT_MS
+            }
+            DisarmDeadlineOutcome.Pending { .. } => assert false
+        }
+        .Err(_) => assert false
+    }
+    assert timed.safety.output.is_faulted()
+    let timeout_message = disarm_deadline_message(DisarmDeadlineOutcome.TimedOut {
+        generation: timed_watchdog.plan.generation
+        deadline_ms: timed_watchdog.deadline_ms
+        now_ms: timed_watchdog.deadline_ms
+    })
+    assert timeout_message.contains("timed out")
+    assert timeout_message.contains("power amplifier")
+    assert timeout_message.contains("physically")
+    let timeout_error = DisarmLifecycleError.TimedOut {
+        generation: timed_watchdog.plan.generation
+        deadline_ms: timed_watchdog.deadline_ms
+        now_ms: timed_watchdog.deadline_ms
+    }
+    assert timeout_error.message().contains("timed out")
+    assert timeout_error.message().contains("physically")
+
+    let late = supervisor_tests_ready_disarm_runtime(true)
+    let late_watchdog = late.begin_disarm_watchdog(
+        prophesee_capture.safety.DisarmTrigger.QuitOrCloseWindow,
+        0u64,
+    )
+    match late.complete_disarm_watchdog(
+        late_watchdog,
+        prophesee_capture.safety.DisarmReadback.confirmed_off(),
+        DISARM_WATCHDOG_TIMEOUT_MS,
+    ) {
+        .Err(error) => match error {
+            DisarmLifecycleError.TimedOut { generation, deadline_ms, now_ms } => {
+                assert generation == late_watchdog.plan.generation
+                assert deadline_ms == DISARM_WATCHDOG_TIMEOUT_MS
+                assert now_ms == DISARM_WATCHDOG_TIMEOUT_MS
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert late.safety.output.is_faulted()
+    assert !late.exit_allowed()
+
+    let stale = supervisor_tests_ready_disarm_runtime(true)
+    let stale_watchdog = stale.begin_disarm_watchdog(
+        prophesee_capture.safety.DisarmTrigger.SessionEnd,
+        0u64,
+    )
+    match stale.complete_disarm_checked(
+        9u64,
+        prophesee_capture.safety.DisarmReadback.confirmed_off(),
+    ) {
+        .Err(error) => match error {
+            DisarmLifecycleError.StaleGeneration { expected, received } => {
+                assert expected == stale_watchdog.plan.generation
+                assert received == 9u64
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert stale.safety.output.is_disarm_pending()
+    assert !stale.exit_allowed()
+    assert stale
+        .complete_disarm_watchdog(
+            stale_watchdog,
+            prophesee_capture.safety.DisarmReadback.confirmed_off(),
+            10u64,
+        )
+        .is_ok()
+    assert stale.safety.output.is_confirmed_off()
+    assert stale.exit_allowed()
+    match stale.quit_blocked_message() {
+        Option.Some(_) => assert false,
+        Option.None => {}
+    }
+}
+
+test "unknown link and pending or faulted shaker block exit and source switch physically" {
+    let runtime = supervisor_tests_ready_disarm_runtime(true)
+    assert runtime.open_source(Source.Synthetic, 1u64).is_ok()
+    let plan = runtime.request_close()
+    assert plan.trigger is prophesee_capture.safety.DisarmTrigger.QuitOrCloseWindow
+    assert runtime.safety.output.is_disarm_pending()
+    match runtime.close_source() {
+        .Err(error) => match error {
+            RuntimeError.SourceSwitchBlockedByDisarmPending { generation } => {
+                assert generation == plan.generation
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert runtime.acquisition is .Synthetic { .. }
+    match runtime.complete_disarm_watchdog(
+        DisarmWatchdog { plan, deadline_ms: 10_000u64 },
+        prophesee_capture.safety.DisarmReadback.link_unavailable(),
+        1_000u64,
+    ) {
+        .Ok(outcome) => match outcome {
+            prophesee_capture.safety.DisarmOutcome.Faulted { cause } => {
+                assert cause is prophesee_capture.safety.DisarmFault.LinkUnavailable
+            }
+            prophesee_capture.safety.DisarmOutcome.ConfirmedOff => assert false
+        }
+        .Err(_) => assert false
+    }
+    assert runtime.safety.output.is_faulted()
+    assert runtime.safety.alert.is_urgent()
+    match runtime.close_source() {
+        .Err(error) => match error {
+            RuntimeError.SourceSwitchBlockedBySafetyFault { cause } => {
+                assert cause is prophesee_capture.safety.DisarmFault.LinkUnavailable
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert runtime.acquisition is .Synthetic { .. }
+    assert !runtime.exit_allowed()
+    let blocked = match runtime.quit_blocked_message() {
+        Option.Some(text) => text,
+        Option.None => {
+            assert false
+            "".clone()
+        }
+    }
+    assert blocked.contains("power amplifier")
+    assert blocked.contains("waveform generator output")
+    assert blocked.contains("physically")
+
+    let link_lost = supervisor_tests_ready_disarm_runtime(true)
+    link_lost.observe_wavegen_readback(prophesee_capture.safety.WavegenHardwareReadback.unknown())
+    assert link_lost.safety.output.is_faulted()
+    match link_lost.safety.output {
+        prophesee_capture.safety.WavegenOutputState.Faulted { cause } => {
+            assert cause is prophesee_capture.safety.DisarmFault.LinkUnavailable
+        }
+        _ => assert false
+    }
+    assert link_lost.safety.alert is prophesee_capture.safety.SafetyAlert.LinkLostWhileEnergized
+    assert link_lost.safety.alert.is_urgent()
+    assert !link_lost.exit_allowed()
+    let lost_message = match link_lost.disarm_failure_message() {
+        Option.Some(text) => text,
+        Option.None => {
+            assert false
+            "".clone()
+        }
+    }
+    assert lost_message.contains("physically")
+    assert lost_message.contains("power amplifier")
+    assert link_lost.complete_exit_checked(
+        1u64,
+        prophesee_capture.safety.DisarmReadback.confirmed_off(),
+    ).is_err()
+
+    let off = supervisor_tests_ready_disarm_runtime(false)
+    assert off.safety.output.is_confirmed_off()
+    assert off.exit_allowed()
+    match off.exit_block_reason() {
+        Option.None => {}
+        Option.Some(_) => assert false
+    }
+    match off.quit_blocked_message() {
+        Option.Some(_) => assert false,
+        Option.None => {}
+    }
+    assert disarm_outcome_message(prophesee_capture.safety.DisarmOutcome.ConfirmedOff).contains("OUTPut OFF")
+    assert disarm_outcome_message(prophesee_capture.safety.DisarmOutcome.Faulted {
+        cause: prophesee_capture.safety.DisarmFault.OutputStillOn
+    }).contains("physically")
+}

@@ -1,0 +1,879 @@
+namespace prophesee_capture
+
+@derive(Copy, Eq)
+pub enum ReplayRerunAction {
+    OpenInRerun
+    OpenSelection
+    LinkPlayback
+    UnlinkPlayback
+    ToggleDetails
+    CancelJob
+    ExportArrays
+}
+
+pub fn ReplayRerunAction.label(action: ReplayRerunAction) -> str {
+    match action {
+        .OpenInRerun => "Open in Rerun"
+        .OpenSelection => "Open Selection interval"
+        .LinkPlayback => "Link playback"
+        .UnlinkPlayback => "Unlink playback"
+        .ToggleDetails => "Details"
+        .CancelJob => "Cancel job"
+        .ExportArrays => "Export Arrays"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ReplayAnalysisScope {
+    WholeRecording
+    SelectedInterval { start_us: u64, end_us_exclusive: u64 }
+}
+
+pub fn ReplayAnalysisScope.label(scope: ReplayAnalysisScope) -> str {
+    match scope {
+        .WholeRecording => "Whole recording"
+        .SelectedInterval { start_us, end_us_exclusive } => {
+            let start_ms = std.text.fmt_f64_fixed(start_us.to_f64() / 1000.0, 3u64)
+            let end_ms = std.text.fmt_f64_fixed(end_us_exclusive.to_f64() / 1000.0, 3u64)
+            "Selection ${start_ms} - ${end_ms} ms"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ReplayRerunJobKind {
+    OpenInRerun
+    OpenSelection
+    ExportArrays
+}
+
+pub fn ReplayRerunJobKind.label(kind: ReplayRerunJobKind) -> str {
+    match kind {
+        .OpenInRerun => "Open in Rerun"
+        .OpenSelection => "Open Selection interval"
+        .ExportArrays => "Export Arrays"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ReplayRerunError {
+    NoRecording
+    RecordingEmpty
+    ReplaySessionFailed
+    RerunDisabled
+    RerunConnecting { generation: u64 }
+    RerunFailed { generation: u64, fault: DerivedFault }
+    RerunNotConnected
+    ReplayNotReady
+    SelectionUnavailable
+    InvalidSelection { start_us: u64, end_us_exclusive: u64 }
+    SelectionOutOfRecording { start_us: u64, end_us_exclusive: u64, first_us: u64, last_us: u64 }
+    JobAlreadyRunning { kind: ReplayRerunJobKind }
+    NoActiveJob
+    JobCancelling { kind: ReplayRerunJobKind }
+    JobNotActive { kind: ReplayRerunJobKind }
+    JobKindMismatch { expected: ReplayRerunJobKind, received: ReplayRerunJobKind }
+    PlaybackAlreadyLinked
+    PlaybackNotLinked
+    GenerationUnavailable
+}
+
+priv fn replay_rerun_fault_label(fault: DerivedFault) -> str {
+    match fault {
+        .OutputWrite => "derived output write failed"
+        .OutputFinalize => "derived output finalize failed"
+        .OutputOverflow => "derived output queue overflow"
+        .RerunDisconnected => "Rerun disconnected"
+        .Protocol => "derived protocol failed"
+    }
+}
+
+pub fn ReplayRerunError.message(error: ReplayRerunError) -> str {
+    match error {
+        .NoRecording => "Open a replay recording first."
+        .RecordingEmpty => "This recording has no sensor messages to analyze."
+        .ReplaySessionFailed => "The replay recording could not be loaded for analysis."
+        .RerunDisabled => "Rerun is not enabled yet. Open in Rerun first."
+        .RerunConnecting { generation } => "Rerun connection generation ${generation} is still connecting."
+        .RerunFailed { generation, fault } => "Rerun connection generation ${generation} failed: ${replay_rerun_fault_label(fault)}."
+        .RerunNotConnected => "Connect Rerun before using linked analysis actions."
+        .ReplayNotReady => "Replay playback is not ready for linked analysis."
+        .SelectionUnavailable => "Select a loop interval before opening a selection."
+        .InvalidSelection { start_us, end_us_exclusive } => "Selection ${start_us}..${end_us_exclusive} is empty or reversed."
+        .SelectionOutOfRecording { start_us, end_us_exclusive, first_us, last_us } => "Selection ${start_us}..${end_us_exclusive} is outside ${first_us}..=${last_us}."
+        .JobAlreadyRunning { kind } => "Wait for ${kind.label()} to finish before starting another analysis job."
+        .NoActiveJob => "There is no active analysis job to cancel."
+        .JobCancelling { kind } => "${kind.label()} is already cancelling."
+        .JobNotActive { kind } => "${kind.label()} is not running."
+        .JobKindMismatch { expected, received } => "Active job is ${expected.label()}, not ${received.label()}."
+        .PlaybackAlreadyLinked => "Playback is already linked to Rerun."
+        .PlaybackNotLinked => "Playback is not linked to Rerun."
+        .GenerationUnavailable => "No Rerun connection generation is available."
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ReplayRerunStreamCoverage {
+    Unknown
+    NotRecorded
+    Recorded
+}
+
+pub fn ReplayRerunStreamCoverage.label(coverage: ReplayRerunStreamCoverage) -> str {
+    match coverage {
+        .Unknown => "Unknown"
+        .NotRecorded => "Not recorded"
+        .Recorded => "Recorded"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ReplayRerunCoverage {
+    pub session: ReplaySessionState
+    pub event_count: Option<u64>
+    pub trigger_count: Option<u64>
+    pub piezo: ReplayRerunStreamCoverage
+    pub lvdt: ReplayRerunStreamCoverage
+    pub scope: Option<ReplayAnalysisScope>
+    pub playback_linked: bool
+}
+
+pub fn ReplayRerunCoverage.label(coverage: ReplayRerunCoverage) -> str {
+    match coverage.session {
+        .Loaded => {
+            let events = match coverage.event_count {
+                .Some(value) => "${value}"
+                .None => "Unknown"
+            }
+            let triggers = match coverage.trigger_count {
+                .Some(value) => "${value}"
+                .None => "Unknown"
+            }
+            let scope = match coverage.scope {
+                .Some(value) => value.label()
+                .None => "No job selected"
+            }
+            "Replay source · events ${events} · triggers ${triggers} · piezo ${coverage.piezo.label()} · LVDT ${coverage.lvdt.label()} · ${scope}"
+        }
+        .Empty => "Replay source is empty."
+        .Failed => "Replay source is unavailable."
+        .Unloaded => "No replay source loaded."
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ReplayRerunJobState {
+    Running {
+        kind: ReplayRerunJobKind
+        scope: ReplayAnalysisScope
+        completed_units: u64
+        total_units: Option<u64>
+    }
+    Cancelling {
+        kind: ReplayRerunJobKind
+        scope: ReplayAnalysisScope
+        completed_units: u64
+        total_units: Option<u64>
+    }
+    Completed {
+        kind: ReplayRerunJobKind
+        scope: ReplayAnalysisScope
+    }
+    Cancelled {
+        kind: ReplayRerunJobKind
+        scope: ReplayAnalysisScope
+    }
+    Failed {
+        kind: ReplayRerunJobKind
+        scope: ReplayAnalysisScope
+        error: ReplayRerunError
+    }
+}
+
+pub fn ReplayRerunJobState.kind(job: ReplayRerunJobState) -> ReplayRerunJobKind {
+    match job {
+        .Running { kind, .. }
+        | .Cancelling { kind, .. }
+        | .Completed { kind, .. }
+        | .Cancelled { kind, .. }
+        | .Failed { kind, .. } => kind
+    }
+}
+
+pub fn ReplayRerunJobState.scope(job: ReplayRerunJobState) -> ReplayAnalysisScope {
+    match job {
+        .Running { scope, .. }
+        | .Cancelling { scope, .. }
+        | .Completed { scope, .. }
+        | .Cancelled { scope, .. }
+        | .Failed { scope, .. } => scope
+    }
+}
+
+pub fn ReplayRerunJobState.is_active(job: ReplayRerunJobState) -> bool {
+    match job {
+        .Running { .. } | .Cancelling { .. } => true
+        .Completed { .. } | .Cancelled { .. } | .Failed { .. } => false
+    }
+}
+
+priv fn replay_rerun_percent_value(completed_units: u64, total: u64) -> u64 {
+    if total == 0u64 {
+        return 0u64
+    }
+    let raw = std.u64.saturating_mul(completed_units, 100u64) / total
+    if raw > 100u64 { 100u64 } else { raw }
+}
+
+pub fn ReplayRerunJobState.progress_percent(job: ReplayRerunJobState) -> Option<u64> {
+    match job {
+        .Running { completed_units, total_units, .. }
+        | .Cancelling { completed_units, total_units, .. } => match total_units {
+            .Some(total) => if total == 0u64 {
+                .None
+            } else {
+                .Some(replay_rerun_percent_value(completed_units, total))
+            }
+            .None => .None
+        }
+        .Completed { .. } => .Some(100u64)
+        .Cancelled { .. } | .Failed { .. } => .None
+    }
+}
+
+pub fn ReplayRerunJobState.label(job: ReplayRerunJobState) -> str {
+    match job {
+        .Running { kind, completed_units, total_units, .. } => match total_units {
+            .Some(total) => if total == 0u64 {
+                "${kind.label()} running"
+            } else {
+                "${kind.label()} ${replay_rerun_percent_value(completed_units, total)}%"
+            }
+            .None => "${kind.label()} running"
+        }
+        .Cancelling { kind, .. } => "${kind.label()} cancelling"
+        .Completed { kind, .. } => "${kind.label()} complete"
+        .Cancelled { kind, .. } => "${kind.label()} cancelled"
+        .Failed { kind, error, .. } => "${kind.label()} failed: ${error.message()}"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ReplayRerunContext {
+    pub session: ReplaySessionState = ReplaySessionState.Unloaded
+    pub replay: ReplayTransportLifecycle = ReplayTransportLifecycle.Unloaded
+    pub rerun: RerunChannelLifecycle = RerunChannelLifecycle.Disabled
+    pub replay_selection: ReplaySelection = ReplaySelection.Empty
+    pub replay_generation: Option<u64> = Option<u64>.None
+    pub first_timestamp_us: Option<u64> = Option<u64>.None
+    pub last_timestamp_us: Option<u64> = Option<u64>.None
+    pub event_count: Option<u64> = Option<u64>.None
+    pub trigger_count: Option<u64> = Option<u64>.None
+    pub has_piezo_channel: bool = false
+    pub has_lvdt_channel: bool = false
+    pub rerun_generation: u64 = 0u64
+}
+
+pub fn ReplayRerunContext.from_runtime(runtime: Runtime) -> ReplayRerunContext {
+    ReplayRerunContext {
+        session: ReplaySessionState.Unloaded
+        replay: runtime.replay
+        rerun: runtime.rerun
+        replay_selection: runtime.replay_selection
+        replay_generation: runtime.replay.generation()
+    }
+}
+
+pub fn ReplayRerunContext.with_recording(
+    context: ReplayRerunContext,
+    session: ReplaySessionState,
+    first_timestamp_us: Option<u64>,
+    last_timestamp_us: Option<u64>,
+    event_count: u64,
+    trigger_count: u64,
+    has_piezo_channel: bool,
+    has_lvdt_channel: bool,
+) -> ReplayRerunContext {
+    let updated: ReplayRerunContext = context.clone()
+    updated.session = session
+    updated.first_timestamp_us = first_timestamp_us
+    updated.last_timestamp_us = last_timestamp_us
+    updated.event_count = if session is .Loaded { .Some(event_count) } else { .None }
+    updated.trigger_count = if session is .Loaded { .Some(trigger_count) } else { .None }
+    updated.has_piezo_channel = has_piezo_channel
+    updated.has_lvdt_channel = has_lvdt_channel
+    updated
+}
+
+@derive(Copy, Eq)
+pub struct ReplayRerunState {
+    pub details_open: bool = false
+    pub playback_linked: bool = false
+    pub job: Option<ReplayRerunJobState> = Option<ReplayRerunJobState>.None
+    pub last_error: Option<ReplayRerunError> = Option<ReplayRerunError>.None
+}
+
+pub fn ReplayRerunState.is_busy(state: ReplayRerunState) -> bool {
+    match state.job {
+        .Some(job) => job.is_active()
+        .None => false
+    }
+}
+
+pub fn ReplayRerunState.active_job_kind(state: ReplayRerunState) -> Option<ReplayRerunJobKind> {
+    match state.job {
+        .Some(job) => if job.is_active() { .Some(job.kind()) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn ReplayRerunState.details_label(state: ReplayRerunState) -> str {
+    if state.details_open { "Hide details" } else { "Show details" }
+}
+
+pub fn ReplayRerunState.playback_label(state: ReplayRerunState) -> str {
+    if state.playback_linked { "Unlink playback" } else { "Link playback" }
+}
+
+@derive(Copy, Eq)
+pub enum ReplayRerunConnectionState {
+    NoRecording
+    EmptyRecording
+    FailedSession
+    Disabled
+    Connecting { generation: u64 }
+    Connected { generation: u64 }
+    Failed { generation: u64, fault: DerivedFault }
+}
+
+pub fn replay_rerun_connection(context: ReplayRerunContext) -> ReplayRerunConnectionState {
+    match context.session {
+        .Unloaded => ReplayRerunConnectionState.NoRecording
+        .Empty => ReplayRerunConnectionState.EmptyRecording
+        .Failed => ReplayRerunConnectionState.FailedSession
+        .Loaded => match context.rerun {
+            RerunChannelLifecycle.Disabled => ReplayRerunConnectionState.Disabled
+            RerunChannelLifecycle.Connecting { generation } => ReplayRerunConnectionState.Connecting { generation: generation }
+            RerunChannelLifecycle.Connected { generation } => ReplayRerunConnectionState.Connected { generation: generation }
+            RerunChannelLifecycle.Failed { generation, fault } => ReplayRerunConnectionState.Failed { generation: generation, fault: fault }
+        }
+    }
+}
+
+pub fn ReplayRerunConnectionState.label(connection: ReplayRerunConnectionState) -> str {
+    replay_rerun_connection_label(connection)
+}
+
+pub fn replay_rerun_connection_label(connection: ReplayRerunConnectionState) -> str {
+    match connection {
+        .NoRecording => "No replay recording loaded."
+        .EmptyRecording => "Replay recording contains no sensor messages."
+        .FailedSession => "Replay recording failed to load."
+        .Disabled => "Rerun is closed for this replay."
+        .Connecting { generation } => "Connecting Rerun (generation ${generation})…"
+        .Connected { generation } => "Rerun connected to archived replay (generation ${generation})."
+        .Failed { generation, fault } => "Rerun connection failed (generation ${generation}): ${replay_rerun_fault_label(fault)}."
+    }
+}
+
+pub fn replay_rerun_provenance_label() -> str {
+    "Archived replay recording"
+}
+
+pub fn replay_rerun_coverage(state: ReplayRerunState, context: ReplayRerunContext) -> ReplayRerunCoverage {
+    let loaded = context.session is .Loaded
+    let piezo: ReplayRerunStreamCoverage = if !loaded {
+        ReplayRerunStreamCoverage.Unknown
+    } else if context.has_piezo_channel {
+        ReplayRerunStreamCoverage.Recorded
+    } else {
+        ReplayRerunStreamCoverage.NotRecorded
+    }
+    let lvdt: ReplayRerunStreamCoverage = if !loaded {
+        ReplayRerunStreamCoverage.Unknown
+    } else if context.has_lvdt_channel {
+        ReplayRerunStreamCoverage.Recorded
+    } else {
+        ReplayRerunStreamCoverage.NotRecorded
+    }
+    let scope: Option<ReplayAnalysisScope> = match state.job {
+        .Some(job) => .Some(job.scope())
+        .None => .None
+    }
+    ReplayRerunCoverage {
+        session: context.session
+        event_count: if loaded { context.event_count } else { .None }
+        trigger_count: if loaded { context.trigger_count } else { .None }
+        piezo: piezo
+        lvdt: lvdt
+        scope: scope
+        playback_linked: state.playback_linked
+    }
+}
+
+pub fn replay_rerun_status_line(state: ReplayRerunState, context: ReplayRerunContext) -> str {
+    let out: str = replay_rerun_connection_label(replay_rerun_connection(context))
+    out.push(" · ")
+    out.push(replay_rerun_coverage(state, context).label())
+    match state.job {
+        .Some(job) => {
+            out.push(" · ")
+            out.push(job.label())
+        }
+        .None => {}
+    }
+    match state.last_error {
+        .Some(error) => {
+            out.push(" · ")
+            out.push(error.message())
+        }
+        .None => {}
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum ReplayRerunEffect {
+    EnableRerun { generation: u64 }
+    RequestOpen { kind: ReplayRerunJobKind, scope: ReplayAnalysisScope, linked_playback: bool }
+    SetPlaybackLink { linked: bool }
+    CancelJob { kind: ReplayRerunJobKind }
+    ExportArrays { scope: ReplayAnalysisScope }
+}
+
+pub fn ReplayRerunEffect.label(effect: ReplayRerunEffect) -> str {
+    match effect {
+        .EnableRerun { generation } => "Enable Rerun generation ${generation}"
+        .RequestOpen { kind, scope, linked_playback } => if linked_playback {
+            "${kind.label()}: ${scope.label()} (linked playback)"
+        } else {
+            "${kind.label()}: ${scope.label()}"
+        }
+        .SetPlaybackLink { linked } => if linked { "Link playback" } else { "Unlink playback" }
+        .CancelJob { kind } => "Cancel ${kind.label()}"
+        .ExportArrays { scope } => "Export Arrays: ${scope.label()}"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ReplayRerunAvailability {
+    Enabled
+    Disabled { error: ReplayRerunError }
+}
+
+pub fn ReplayRerunAvailability.label(availability: ReplayRerunAvailability) -> str {
+    match availability {
+        .Enabled => "Enabled"
+        .Disabled { error } => "Disabled: ${error.message()}"
+    }
+}
+
+priv fn replay_rerun_require_recording(context: ReplayRerunContext) -> Result<(), ReplayRerunError> {
+    match context.session {
+        .Loaded => .Ok(())
+        .Empty => .Err(ReplayRerunError.RecordingEmpty)
+        .Failed => .Err(ReplayRerunError.ReplaySessionFailed)
+        .Unloaded => .Err(ReplayRerunError.NoRecording)
+    }
+}
+
+priv fn replay_rerun_require_connected(context: ReplayRerunContext) -> Result<(), ReplayRerunError> {
+    match context.rerun {
+        .Connected { .. } => .Ok(())
+        .Connecting { generation } => .Err(ReplayRerunError.RerunConnecting { generation: generation })
+        .Failed { generation, fault } => .Err(ReplayRerunError.RerunFailed { generation: generation, fault: fault })
+        .Disabled => .Err(ReplayRerunError.RerunDisabled)
+    }
+}
+
+priv fn replay_rerun_require_idle_job(state: ReplayRerunState) -> Result<(), ReplayRerunError> {
+    match state.job {
+        .Some(job) => if job.is_active() {
+            .Err(ReplayRerunError.JobAlreadyRunning { kind: job.kind() })
+        } else {
+            .Ok(())
+        }
+        .None => .Ok(())
+    }
+}
+
+priv fn replay_rerun_checked_selection(context: ReplayRerunContext) -> Result<Option<(u64, u64)>, ReplayRerunError> {
+    match context.replay_selection {
+        ReplaySelection.Loaded { range, .. } => match range {
+            ReplayRangeSelection.None => .Ok(.None)
+            ReplayRangeSelection.Selected { range } => {
+                let start_us = range.start_sensor_time_us
+                let end_us_exclusive = range.end_sensor_time_us_exclusive
+                if end_us_exclusive <= start_us {
+                    return .Err(ReplayRerunError.InvalidSelection {
+                        start_us: start_us
+                        end_us_exclusive: end_us_exclusive
+                    })
+                }
+                match (context.first_timestamp_us, context.last_timestamp_us) {
+                    (.Some(first_us), .Some(last_us)) => {
+                        let last_exclusive = if last_us < std.u64.MAX { last_us + 1u64 } else { std.u64.MAX }
+                        if start_us < first_us || end_us_exclusive > last_exclusive {
+                            return .Err(ReplayRerunError.SelectionOutOfRecording {
+                                start_us: start_us
+                                end_us_exclusive: end_us_exclusive
+                                first_us: first_us
+                                last_us: last_us
+                            })
+                        }
+                    }
+                    _ => {}
+                }
+                .Ok(.Some((start_us, end_us_exclusive)))
+            }
+        }
+        ReplaySelection.Empty => .Ok(.None)
+    }
+}
+
+priv fn replay_rerun_required_selection(context: ReplayRerunContext) -> Result<(u64, u64), ReplayRerunError> {
+    match replay_rerun_checked_selection(context) {
+        .Ok(.Some(pair)) => .Ok(pair)
+        .Ok(.None) => .Err(ReplayRerunError.SelectionUnavailable)
+        .Err(error) => .Err(error)
+    }
+}
+
+priv fn replay_rerun_export_scope(context: ReplayRerunContext) -> Result<ReplayAnalysisScope, ReplayRerunError> {
+    match replay_rerun_checked_selection(context) {
+        .Ok(.Some(pair)) => {
+            let (start_us, end_us_exclusive) = pair
+            .Ok(ReplayAnalysisScope.SelectedInterval {
+                start_us: start_us
+                end_us_exclusive: end_us_exclusive
+            })
+        }
+        .Ok(.None) => .Ok(ReplayAnalysisScope.WholeRecording)
+        .Err(error) => .Err(error)
+    }
+}
+
+pub fn replay_rerun_check_action(
+    state: ReplayRerunState,
+    context: ReplayRerunContext,
+    action: ReplayRerunAction,
+) -> Result<(), ReplayRerunError> {
+    match action {
+        .OpenInRerun => {
+            match replay_rerun_require_recording(context) {
+                .Ok(()) => {}
+                .Err(error) => return .Err(error)
+            }
+            match replay_rerun_require_idle_job(state) {
+                .Ok(()) => {}
+                .Err(error) => return .Err(error)
+            }
+            match context.rerun {
+                .Connecting { generation } => return .Err(ReplayRerunError.RerunConnecting { generation: generation }),
+                .Connected { .. } => {}
+                .Disabled | .Failed { .. } => if context.rerun_generation == 0u64 {
+                    return .Err(ReplayRerunError.GenerationUnavailable)
+                }
+            }
+            .Ok(())
+        }
+        .OpenSelection => {
+            match replay_rerun_require_recording(context) {
+                .Ok(()) => {}
+                .Err(error) => return .Err(error)
+            }
+            match replay_rerun_require_idle_job(state) {
+                .Ok(()) => {}
+                .Err(error) => return .Err(error)
+            }
+            match replay_rerun_require_connected(context) {
+                .Ok(()) => {}
+                .Err(error) => return .Err(error)
+            }
+            match replay_rerun_required_selection(context) {
+                .Ok(_pair) => .Ok(())
+                .Err(error) => .Err(error)
+            }
+        }
+        .LinkPlayback => {
+            match replay_rerun_require_recording(context) {
+                .Ok(()) => {}
+                .Err(error) => return .Err(error)
+            }
+            match replay_rerun_require_connected(context) {
+                .Ok(()) => {}
+                .Err(error) => return .Err(error)
+            }
+            if !context.replay.is_usable_for_source() {
+                return .Err(ReplayRerunError.ReplayNotReady)
+            }
+            if state.playback_linked {
+                return .Err(ReplayRerunError.PlaybackAlreadyLinked)
+            }
+            .Ok(())
+        }
+        .UnlinkPlayback => if state.playback_linked {
+            .Ok(())
+        } else {
+            .Err(ReplayRerunError.PlaybackNotLinked)
+        }
+        .ToggleDetails => .Ok(())
+        .CancelJob => match state.job {
+            .Some(job) => match job {
+                .Running { .. } => .Ok(())
+                .Cancelling { kind, .. } => .Err(ReplayRerunError.JobCancelling { kind: kind })
+                .Completed { kind, .. }
+                | .Cancelled { kind, .. }
+                | .Failed { kind, .. } => .Err(ReplayRerunError.JobNotActive { kind: kind })
+            }
+            .None => .Err(ReplayRerunError.NoActiveJob)
+        }
+        .ExportArrays => {
+            match replay_rerun_require_recording(context) {
+                .Ok(()) => {}
+                .Err(error) => return .Err(error)
+            }
+            match replay_rerun_require_idle_job(state) {
+                .Ok(()) => {}
+                .Err(error) => return .Err(error)
+            }
+            match replay_rerun_export_scope(context) {
+                .Ok(_scope) => .Ok(())
+                .Err(error) => .Err(error)
+            }
+        }
+    }
+}
+
+pub fn replay_rerun_action_availability(
+    state: ReplayRerunState,
+    context: ReplayRerunContext,
+    action: ReplayRerunAction,
+) -> ReplayRerunAvailability {
+    match replay_rerun_check_action(state, context, action) {
+        .Ok(()) => ReplayRerunAvailability.Enabled
+        .Err(error) => ReplayRerunAvailability.Disabled { error: error }
+    }
+}
+
+pub fn replay_rerun_action_enabled(
+    state: ReplayRerunState,
+    context: ReplayRerunContext,
+    action: ReplayRerunAction,
+) -> bool {
+    replay_rerun_check_action(state, context, action) is .Ok(_)
+}
+
+pub fn ReplayRerunState.apply_action(
+    mut state: ReplayRerunState,
+    action: ReplayRerunAction,
+    context: ReplayRerunContext,
+) -> Result<Vec<ReplayRerunEffect>, ReplayRerunError> {
+    match replay_rerun_check_action(state, context, action) {
+        .Ok(()) => state.last_error = .None
+        .Err(error) => {
+            state.last_error = .Some(error)
+            return .Err(error)
+        }
+    }
+    let effects: Vec<ReplayRerunEffect> = []
+    match action {
+        .OpenInRerun => {
+            let scope = ReplayAnalysisScope.WholeRecording
+            match context.rerun {
+                .Connected { .. } => {}
+                .Disabled | .Failed { .. } => {
+                    effects.push(ReplayRerunEffect.EnableRerun { generation: context.rerun_generation })
+                }
+                .Connecting { .. } => {}
+            }
+            effects.push(ReplayRerunEffect.RequestOpen {
+                kind: ReplayRerunJobKind.OpenInRerun
+                scope: scope
+                linked_playback: state.playback_linked
+            })
+            state.job = .Some(ReplayRerunJobState.Running {
+                kind: ReplayRerunJobKind.OpenInRerun
+                scope: scope
+                completed_units: 0u64
+                total_units: .None
+            })
+        }
+        .OpenSelection => {
+            let pair = match replay_rerun_required_selection(context) {
+                .Ok(value) => value
+                .Err(error) => {
+                    state.last_error = .Some(error)
+                    return .Err(error)
+                }
+            }
+            let (start_us, end_us_exclusive) = pair
+            let scope = ReplayAnalysisScope.SelectedInterval {
+                start_us: start_us
+                end_us_exclusive: end_us_exclusive
+            }
+            effects.push(ReplayRerunEffect.RequestOpen {
+                kind: ReplayRerunJobKind.OpenSelection
+                scope: scope
+                linked_playback: state.playback_linked
+            })
+            state.job = .Some(ReplayRerunJobState.Running {
+                kind: ReplayRerunJobKind.OpenSelection
+                scope: scope
+                completed_units: 0u64
+                total_units: .None
+            })
+        }
+        .LinkPlayback => {
+            state.playback_linked = true
+            effects.push(ReplayRerunEffect.SetPlaybackLink { linked: true })
+        }
+        .UnlinkPlayback => {
+            state.playback_linked = false
+            effects.push(ReplayRerunEffect.SetPlaybackLink { linked: false })
+        }
+        .ToggleDetails => {
+            state.details_open = !state.details_open
+        }
+        .CancelJob => match state.job {
+            .Some(job) => match job {
+                .Running { kind, scope, completed_units, total_units } => {
+                    state.job = .Some(ReplayRerunJobState.Cancelling {
+                        kind: kind
+                        scope: scope
+                        completed_units: completed_units
+                        total_units: total_units
+                    })
+                    effects.push(ReplayRerunEffect.CancelJob { kind: kind })
+                }
+                _ => {}
+            }
+            .None => {}
+        }
+        .ExportArrays => {
+            let scope = match replay_rerun_export_scope(context) {
+                .Ok(value) => value
+                .Err(error) => {
+                    state.last_error = .Some(error)
+                    return .Err(error)
+                }
+            }
+            effects.push(ReplayRerunEffect.ExportArrays { scope: scope })
+            state.job = .Some(ReplayRerunJobState.Running {
+                kind: ReplayRerunJobKind.ExportArrays
+                scope: scope
+                completed_units: 0u64
+                total_units: .None
+            })
+        }
+    }
+    .Ok(effects)
+}
+
+pub fn ReplayRerunState.job_progress(
+    mut state: ReplayRerunState,
+    kind: ReplayRerunJobKind,
+    completed_units: u64,
+    total_units: Option<u64>,
+) -> Result<(), ReplayRerunError> {
+    match state.job {
+        .Some(job) => {
+            if job.kind() != kind {
+                return .Err(ReplayRerunError.JobKindMismatch { expected: job.kind(), received: kind })
+            }
+            match job {
+                .Running { kind: current, scope, .. } => {
+                    state.job = .Some(ReplayRerunJobState.Running {
+                        kind: current
+                        scope: scope
+                        completed_units: completed_units
+                        total_units: total_units
+                    })
+                    state.last_error = .None
+                    .Ok(())
+                }
+                .Cancelling { kind: current, .. } => .Err(ReplayRerunError.JobCancelling { kind: current }),
+                .Completed { kind: current, .. }
+                | .Cancelled { kind: current, .. }
+                | .Failed { kind: current, .. } => .Err(ReplayRerunError.JobNotActive { kind: current })
+            }
+        }
+        .None => .Err(ReplayRerunError.NoActiveJob)
+    }
+}
+
+pub fn ReplayRerunState.job_completed(
+    mut state: ReplayRerunState,
+    kind: ReplayRerunJobKind,
+) -> Result<(), ReplayRerunError> {
+    match state.job {
+        .Some(job) => {
+            if job.kind() != kind {
+                return .Err(ReplayRerunError.JobKindMismatch { expected: job.kind(), received: kind })
+            }
+            match job {
+                .Running { kind: current, scope, .. } => {
+                    state.job = .Some(ReplayRerunJobState.Completed { kind: current, scope: scope })
+                    state.last_error = .None
+                    .Ok(())
+                }
+                .Cancelling { kind: current, .. } => .Err(ReplayRerunError.JobCancelling { kind: current }),
+                .Completed { kind: current, .. }
+                | .Cancelled { kind: current, .. }
+                | .Failed { kind: current, .. } => .Err(ReplayRerunError.JobNotActive { kind: current })
+            }
+        }
+        .None => .Err(ReplayRerunError.NoActiveJob)
+    }
+}
+
+pub fn ReplayRerunState.job_cancelled(
+    mut state: ReplayRerunState,
+    kind: ReplayRerunJobKind,
+) -> Result<(), ReplayRerunError> {
+    match state.job {
+        .Some(job) => {
+            if job.kind() != kind {
+                return .Err(ReplayRerunError.JobKindMismatch { expected: job.kind(), received: kind })
+            }
+            match job {
+                .Running { kind: current, scope, .. }
+                | .Cancelling { kind: current, scope, .. } => {
+                    state.job = .Some(ReplayRerunJobState.Cancelled { kind: current, scope: scope })
+                    state.last_error = .None
+                    .Ok(())
+                }
+                .Completed { kind: current, .. }
+                | .Cancelled { kind: current, .. }
+                | .Failed { kind: current, .. } => .Err(ReplayRerunError.JobNotActive { kind: current })
+            }
+        }
+        .None => .Err(ReplayRerunError.NoActiveJob)
+    }
+}
+
+pub fn ReplayRerunState.job_failed(
+    mut state: ReplayRerunState,
+    kind: ReplayRerunJobKind,
+    error: ReplayRerunError,
+) -> Result<(), ReplayRerunError> {
+    match state.job {
+        .Some(job) => {
+            if job.kind() != kind {
+                return .Err(ReplayRerunError.JobKindMismatch { expected: job.kind(), received: kind })
+            }
+            match job {
+                .Running { kind: current, scope, .. }
+                | .Cancelling { kind: current, scope, .. } => {
+                    state.job = .Some(ReplayRerunJobState.Failed { kind: current, scope: scope, error: error })
+                    state.last_error = .Some(error)
+                    .Ok(())
+                }
+                .Completed { kind: current, .. }
+                | .Cancelled { kind: current, .. }
+                | .Failed { kind: current, .. } => .Err(ReplayRerunError.JobNotActive { kind: current })
+            }
+        }
+        .None => .Err(ReplayRerunError.NoActiveJob)
+    }
+}

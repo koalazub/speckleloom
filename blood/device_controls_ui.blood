@@ -1,0 +1,2935 @@
+namespace prophesee_capture
+
+pub const CAMERA_MASK_WORD_LIMIT: u64 = 64u64
+pub const CAMERA_PRESET_NAME_MAX_BYTES: u64 = 128u64
+pub const CAMERA_THRESHOLD_MAX: u64 = 65_535u64
+pub const CAMERA_BIAS_MIN: i64 = -32_768i64
+pub const CAMERA_BIAS_MAX: i64 = 32_767i64
+pub const CAMERA_MASK_WORD_MAX: u64 = 4_294_967_295u64
+pub const CAMERA_HOT_PIXEL_CANDIDATE_LIMIT: u64 = 64u64
+pub const CAMERA_DIAGNOSTIC_LIMIT: u64 = 32u64
+
+@derive(Copy, Eq, Show)
+pub enum CameraThresholdDraft { NotSet, Value(u64) }
+
+pub fn CameraThresholdDraft.label(value: CameraThresholdDraft) -> str {
+    match value {
+        CameraThresholdDraft.NotSet => "Not set"
+        CameraThresholdDraft.Value(threshold) => "${threshold}"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraBiasDraft { NotSet, Value(i64) }
+
+pub fn CameraBiasDraft.label(value: CameraBiasDraft) -> str {
+    match value {
+        CameraBiasDraft.NotSet => "Not set"
+        CameraBiasDraft.Value(bias) => "${bias}"
+    }
+}
+
+@derive(Eq, Show)
+pub enum CameraMaskDraft { NotSet, Words(Vec<u32>) }
+
+pub fn CameraMaskDraft.label(value: CameraMaskDraft) -> str {
+    match value {
+        CameraMaskDraft.NotSet => "Not set"
+        CameraMaskDraft.Words(words) => {
+            let out = ""
+            let index = 0u64
+            for word in words {
+                if index > 0u64 {
+                    out.push(" ")
+                }
+                out.push("${word}")
+                index += 1u64
+            }
+            out
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum CameraPresetDraft { NotSet, Named { name: str } }
+
+pub fn CameraPresetDraft.label(value: CameraPresetDraft) -> str {
+    match value {
+        CameraPresetDraft.NotSet => "Not set"
+        CameraPresetDraft.Named { name } => name.clone()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CameraDisplayPolicy {
+    pub sampling_policy: VisualizationSamplingPolicy = VisualizationSamplingPolicy.ReplaceLatest
+    pub display_mode: DisplayMode = DisplayMode.Manual
+    pub display_preset: DisplayPreset = DisplayPreset.Balanced
+}
+
+pub fn CameraDisplayPolicy.default() -> CameraDisplayPolicy {
+    CameraDisplayPolicy {
+        sampling_policy: VisualizationSamplingPolicy.ReplaceLatest
+        display_mode: DisplayMode.Manual
+        display_preset: DisplayPreset.Balanced
+    }
+}
+
+pub fn CameraDisplayPolicy.label(policy: CameraDisplayPolicy) -> str {
+    "${policy.display_mode.as_str()} · ${policy.display_preset.as_str()} · ${policy.sampling_policy.as_str()}"
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraDisplayPolicyDraft { NotSet, Selected(CameraDisplayPolicy) }
+
+pub fn CameraDisplayPolicyDraft.label(value: CameraDisplayPolicyDraft) -> str {
+    match value {
+        CameraDisplayPolicyDraft.NotSet => "Not set",
+        CameraDisplayPolicyDraft.Selected(policy) => CameraDisplayPolicy.label(policy),
+    }
+}
+
+@derive(Eq, Show)
+pub struct CameraControlsDraft {
+    pub threshold: CameraThresholdDraft = CameraThresholdDraft.NotSet
+    pub bias: CameraBiasDraft = CameraBiasDraft.NotSet
+    pub mask_words: CameraMaskDraft = CameraMaskDraft.NotSet
+    pub preset: CameraPresetDraft = CameraPresetDraft.NotSet
+    pub display_policy: CameraDisplayPolicyDraft = CameraDisplayPolicyDraft.NotSet
+}
+
+pub fn CameraControlsDraft.empty() -> CameraControlsDraft {
+    CameraControlsDraft {}
+}
+
+pub fn camera_controls_draft_equal(a: CameraControlsDraft, b: CameraControlsDraft) -> bool {
+    if a.threshold != b.threshold {
+        return false
+    }
+    if a.bias != b.bias {
+        return false
+    }
+    match (a.mask_words.clone(), b.mask_words.clone()) {
+        (CameraMaskDraft.NotSet, CameraMaskDraft.NotSet) => ()
+        (CameraMaskDraft.Words(left), CameraMaskDraft.Words(right)) => {
+            if left.len() != right.len() {
+                return false
+            }
+            for index in 0..left.len() {
+                if left.get_cloned(index) != right.get_cloned(index) {
+                    return false
+                }
+            }
+        }
+        _ => return false,
+    }
+    match (a.preset.clone(), b.preset.clone()) {
+        (CameraPresetDraft.NotSet, CameraPresetDraft.NotSet) => ()
+        (CameraPresetDraft.Named { name: left }, CameraPresetDraft.Named { name: right }) => {
+            if left != right {
+                return false
+            }
+        }
+        _ => return false,
+    }
+    a.display_policy == b.display_policy
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraDraftField { Threshold, Bias, MaskWords, Preset, DisplayPolicy }
+
+pub fn CameraDraftField.key(field: CameraDraftField) -> str {
+    match field {
+        CameraDraftField.Threshold => "threshold"
+        CameraDraftField.Bias => "bias"
+        CameraDraftField.MaskWords => "mask_words"
+        CameraDraftField.Preset => "preset"
+        CameraDraftField.DisplayPolicy => "display_policy"
+    }
+}
+
+pub fn CameraDraftField.label(field: CameraDraftField) -> str {
+    match field {
+        CameraDraftField.Threshold => "Threshold"
+        CameraDraftField.Bias => "Bias"
+        CameraDraftField.MaskWords => "Mask words"
+        CameraDraftField.Preset => "Preset"
+        CameraDraftField.DisplayPolicy => "Display policy"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraDraftErrorKind {
+    NotSet
+    EmptyValue
+    InvalidInteger
+    OutOfRange
+    TooManyWords
+    DuplicateWord
+    NameEmpty
+    NameTooLong
+    NameControl
+}
+
+@derive(Copy, Eq, Show)
+pub struct CameraDraftError {
+    pub field: CameraDraftField
+    pub kind: CameraDraftErrorKind
+}
+
+pub fn CameraDraftError.detail(error: CameraDraftError) -> str {
+    match error.kind {
+        CameraDraftErrorKind.NotSet => "${error.field.label()} is required."
+        CameraDraftErrorKind.EmptyValue => "Enter a value for ${error.field.label()}."
+        CameraDraftErrorKind.InvalidInteger => "Enter a whole number for ${error.field.label()}."
+        CameraDraftErrorKind.OutOfRange => "${error.field.label()} is outside the supported range."
+        CameraDraftErrorKind.TooManyWords => "Enter at most ${CAMERA_MASK_WORD_LIMIT} mask words."
+        CameraDraftErrorKind.DuplicateWord => "Each mask word must appear once."
+        CameraDraftErrorKind.NameEmpty => "Enter a preset name."
+        CameraDraftErrorKind.NameTooLong => "Preset name is too long."
+        CameraDraftErrorKind.NameControl => "Preset name cannot contain control characters."
+    }
+}
+
+priv fn camera_text_has_control(text: str) -> bool {
+    for code in text.chars() {
+        if code < 32u32 || code == 127u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn camera_parse_hex_u64(text: str) -> Option<u64> {
+    if text.len() == 0u64 {
+        return .None
+    }
+    let value = 0u64
+    for code in text.chars() {
+        let nibble: u64 = if code >= '0' && code <= '9' {
+            (code - '0').to_u64()
+        } else if code >= 'a' && code <= 'f' {
+            (code - 'a' + 10u32).to_u64()
+        } else if code >= 'A' && code <= 'F' {
+            (code - 'A' + 10u32).to_u64()
+        } else {
+            return .None
+        }
+        if value > 0x0FFFFFFFFFFFFFFFu64 {
+            return .None
+        }
+        value = value * 16u64 + nibble
+    }
+    .Some(value)
+}
+
+pub fn parse_camera_threshold_text(text: str) -> Result<CameraThresholdDraft, CameraDraftError> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 {
+        return .Err(CameraDraftError { field: CameraDraftField.Threshold, kind: CameraDraftErrorKind.EmptyValue })
+    }
+    let parsed = try { std.num.parse_u64(trimmed)? } catch {
+        std.Malformed { .. } => return .Err(CameraDraftError { field: CameraDraftField.Threshold, kind: CameraDraftErrorKind.InvalidInteger }),
+        std.Overflow { .. } => return .Err(CameraDraftError { field: CameraDraftField.Threshold, kind: CameraDraftErrorKind.OutOfRange }),
+    }
+    if parsed > CAMERA_THRESHOLD_MAX {
+        return .Err(CameraDraftError { field: CameraDraftField.Threshold, kind: CameraDraftErrorKind.OutOfRange })
+    }
+    .Ok(CameraThresholdDraft.Value(parsed))
+}
+
+pub fn parse_camera_bias_text(text: str) -> Result<CameraBiasDraft, CameraDraftError> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 {
+        return .Err(CameraDraftError { field: CameraDraftField.Bias, kind: CameraDraftErrorKind.EmptyValue })
+    }
+    let parsed = try { std.num.parse_i64(trimmed)? } catch {
+        std.Malformed { .. } => return .Err(CameraDraftError { field: CameraDraftField.Bias, kind: CameraDraftErrorKind.InvalidInteger }),
+        std.Overflow { .. } => return .Err(CameraDraftError { field: CameraDraftField.Bias, kind: CameraDraftErrorKind.OutOfRange }),
+    }
+    if parsed < CAMERA_BIAS_MIN || parsed > CAMERA_BIAS_MAX {
+        return .Err(CameraDraftError { field: CameraDraftField.Bias, kind: CameraDraftErrorKind.OutOfRange })
+    }
+    .Ok(CameraBiasDraft.Value(parsed))
+}
+
+priv fn camera_mask_parse_word(token: str) -> Option<u32> {
+    if token.len() == 0u64 {
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(token)
+    let parsed: u64 = if lower.starts_with("0x") {
+        let digits = try { lower.strip_prefix("0x")? } catch {
+            std.NotFound { .. } => ""
+        }
+        match camera_parse_hex_u64(digits) {
+            .Some(value) => value
+            .None => return .None
+        }
+    } else {
+        let parsed_decimal = try { std.num.parse_u64(lower)? } catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        parsed_decimal
+    }
+    if parsed > CAMERA_MASK_WORD_MAX {
+        return .None
+    }
+    .Some(parsed.to_u32())
+}
+
+pub fn parse_camera_mask_text(text: str) -> Result<CameraMaskDraft, CameraDraftError> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 {
+        return .Err(CameraDraftError { field: CameraDraftField.MaskWords, kind: CameraDraftErrorKind.EmptyValue })
+    }
+    let words: Vec<u32> = []
+    let parts = trimmed.split(",")
+    for part in parts {
+        let token = part.trim()
+        if token.len() == 0u64 {
+            return .Err(CameraDraftError { field: CameraDraftField.MaskWords, kind: CameraDraftErrorKind.EmptyValue })
+        }
+        let parsed = match camera_mask_parse_word(token) {
+            .Some(value) => value
+            .None => return .Err(CameraDraftError { field: CameraDraftField.MaskWords, kind: CameraDraftErrorKind.InvalidInteger })
+        }
+        for existing in words.clone() {
+            if existing == parsed {
+                return .Err(CameraDraftError { field: CameraDraftField.MaskWords, kind: CameraDraftErrorKind.DuplicateWord })
+            }
+        }
+        words.push(parsed)
+        if words.len() > CAMERA_MASK_WORD_LIMIT {
+            return .Err(CameraDraftError { field: CameraDraftField.MaskWords, kind: CameraDraftErrorKind.TooManyWords })
+        }
+    }
+    .Ok(CameraMaskDraft.Words(words))
+}
+
+pub fn parse_camera_preset_text(text: str) -> Result<CameraPresetDraft, CameraDraftError> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 {
+        return .Err(CameraDraftError { field: CameraDraftField.Preset, kind: CameraDraftErrorKind.NameEmpty })
+    }
+    if trimmed.len() > CAMERA_PRESET_NAME_MAX_BYTES {
+        return .Err(CameraDraftError { field: CameraDraftField.Preset, kind: CameraDraftErrorKind.NameTooLong })
+    }
+    if camera_text_has_control(trimmed) {
+        return .Err(CameraDraftError { field: CameraDraftField.Preset, kind: CameraDraftErrorKind.NameControl })
+    }
+    .Ok(CameraPresetDraft.Named { name: trimmed.clone() })
+}
+
+priv fn camera_validate_preset_name(name: str) -> Option<CameraDraftError> {
+    let trimmed = name.trim()
+    if trimmed.len() == 0u64 {
+        return .Some(CameraDraftError { field: CameraDraftField.Preset, kind: CameraDraftErrorKind.NameEmpty })
+    }
+    if trimmed.len() > CAMERA_PRESET_NAME_MAX_BYTES {
+        return .Some(CameraDraftError { field: CameraDraftField.Preset, kind: CameraDraftErrorKind.NameTooLong })
+    }
+    if camera_text_has_control(trimmed) {
+        return .Some(CameraDraftError { field: CameraDraftField.Preset, kind: CameraDraftErrorKind.NameControl })
+    }
+    .None
+}
+
+pub fn camera_controls_validate_draft(draft: CameraControlsDraft) -> Option<CameraDraftError> {
+    match draft.threshold {
+        CameraThresholdDraft.NotSet => return .Some(CameraDraftError { field: CameraDraftField.Threshold, kind: CameraDraftErrorKind.NotSet })
+        CameraThresholdDraft.Value(value) => {
+            if value > CAMERA_THRESHOLD_MAX {
+                return .Some(CameraDraftError { field: CameraDraftField.Threshold, kind: CameraDraftErrorKind.OutOfRange })
+            }
+        }
+    }
+    match draft.bias {
+        CameraBiasDraft.NotSet => return .Some(CameraDraftError { field: CameraDraftField.Bias, kind: CameraDraftErrorKind.NotSet })
+        CameraBiasDraft.Value(value) => {
+            if value < CAMERA_BIAS_MIN || value > CAMERA_BIAS_MAX {
+                return .Some(CameraDraftError { field: CameraDraftField.Bias, kind: CameraDraftErrorKind.OutOfRange })
+            }
+        }
+    }
+    match draft.mask_words.clone() {
+        CameraMaskDraft.NotSet => return .Some(CameraDraftError { field: CameraDraftField.MaskWords, kind: CameraDraftErrorKind.NotSet })
+        CameraMaskDraft.Words(words) => {
+            if words.len() == 0u64 {
+                return .Some(CameraDraftError { field: CameraDraftField.MaskWords, kind: CameraDraftErrorKind.EmptyValue })
+            }
+            if words.len() > CAMERA_MASK_WORD_LIMIT {
+                return .Some(CameraDraftError { field: CameraDraftField.MaskWords, kind: CameraDraftErrorKind.TooManyWords })
+            }
+            for index in 0..words.len() {
+                let current = words.get_cloned(index)
+                for other in 0..words.len() {
+                    if index != other && current == words.get_cloned(other) {
+                        return .Some(CameraDraftError { field: CameraDraftField.MaskWords, kind: CameraDraftErrorKind.DuplicateWord })
+                    }
+                }
+            }
+        }
+    }
+    match draft.preset.clone() {
+        CameraPresetDraft.NotSet => ()
+        CameraPresetDraft.Named { name } => match camera_validate_preset_name(name) {
+            .Some(error) => return .Some(error)
+            .None => ()
+        }
+    }
+    match draft.display_policy {
+        CameraDisplayPolicyDraft.NotSet => return .Some(CameraDraftError { field: CameraDraftField.DisplayPolicy, kind: CameraDraftErrorKind.NotSet })
+        CameraDisplayPolicyDraft.Selected(_) => ()
+    }
+    .None
+}
+
+pub fn camera_controls_validate_preset(draft: CameraControlsDraft) -> Option<CameraDraftError> {
+    match draft.preset.clone() {
+        CameraPresetDraft.NotSet => .Some(CameraDraftError { field: CameraDraftField.Preset, kind: CameraDraftErrorKind.NotSet })
+        CameraPresetDraft.Named { name } => camera_validate_preset_name(name)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraThresholdReadback { Unknown, Unavailable, Known(u64) }
+
+pub fn CameraThresholdReadback.label(value: CameraThresholdReadback) -> str {
+    match value {
+        CameraThresholdReadback.Unknown => "Unknown"
+        CameraThresholdReadback.Unavailable => "Unavailable"
+        CameraThresholdReadback.Known(threshold) => "${threshold}"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraBiasReadback { Unknown, Unavailable, Known(i64) }
+
+pub fn CameraBiasReadback.label(value: CameraBiasReadback) -> str {
+    match value {
+        CameraBiasReadback.Unknown => "Unknown"
+        CameraBiasReadback.Unavailable => "Unavailable"
+        CameraBiasReadback.Known(bias) => "${bias}"
+    }
+}
+
+@derive(Eq, Show)
+pub enum CameraMaskReadback { Unknown, Unavailable, Known { words: Vec<u32> } }
+
+pub fn CameraMaskReadback.label(value: CameraMaskReadback) -> str {
+    match value {
+        CameraMaskReadback.Unknown => "Unknown"
+        CameraMaskReadback.Unavailable => "Unavailable"
+        CameraMaskReadback.Known { words } => CameraMaskDraft.label(CameraMaskDraft.Words(words.clone()))
+    }
+}
+
+@derive(Eq, Show)
+pub enum CameraPresetReadback { Unknown, Unavailable, Known { name: str } }
+
+pub fn CameraPresetReadback.label(value: CameraPresetReadback) -> str {
+    match value {
+        CameraPresetReadback.Unknown => "Unknown"
+        CameraPresetReadback.Unavailable => "Unavailable"
+        CameraPresetReadback.Known { name } => name.clone()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraDisplayPolicyReadback { Unknown, Unavailable, Known(CameraDisplayPolicy) }
+
+pub fn CameraDisplayPolicyReadback.label(value: CameraDisplayPolicyReadback) -> str {
+    match value {
+        CameraDisplayPolicyReadback.Unknown => "Unknown"
+        CameraDisplayPolicyReadback.Unavailable => "Unavailable"
+        CameraDisplayPolicyReadback.Known(policy) => CameraDisplayPolicy.label(policy)
+    }
+}
+
+@derive(Eq, Show)
+pub struct CameraReadbackSnapshot {
+    pub threshold: CameraThresholdReadback = CameraThresholdReadback.Unknown
+    pub bias: CameraBiasReadback = CameraBiasReadback.Unknown
+    pub mask_words: CameraMaskReadback = CameraMaskReadback.Unknown
+    pub preset: CameraPresetReadback = CameraPresetReadback.Unknown
+    pub display_policy: CameraDisplayPolicyReadback = CameraDisplayPolicyReadback.Unknown
+}
+
+pub fn CameraReadbackSnapshot.unknown() -> CameraReadbackSnapshot {
+    CameraReadbackSnapshot {}
+}
+
+pub fn camera_readback_confirms_draft(snapshot: CameraReadbackSnapshot, draft: CameraControlsDraft) -> bool {
+    match (snapshot.threshold, draft.threshold) {
+        (CameraThresholdReadback.Known(left), CameraThresholdDraft.Value(right)) => {
+            if left != right {
+                return false
+            }
+        }
+        _ => return false
+    }
+    match (snapshot.bias, draft.bias) {
+        (CameraBiasReadback.Known(left), CameraBiasDraft.Value(right)) => {
+            if left != right {
+                return false
+            }
+        }
+        _ => return false
+    }
+    match (snapshot.mask_words.clone(), draft.mask_words.clone()) {
+        (CameraMaskReadback.Known { words: left }, CameraMaskDraft.Words(right)) => {
+            if left.len() != right.len() {
+                return false
+            }
+            for index in 0..left.len() {
+                if left.get_cloned(index) != right.get_cloned(index) {
+                    return false
+                }
+            }
+        }
+        _ => return false
+    }
+    match (snapshot.display_policy, draft.display_policy) {
+        (CameraDisplayPolicyReadback.Known(left), CameraDisplayPolicyDraft.Selected(right)) => {
+            if left != right {
+                return false
+            }
+        }
+        _ => return false
+    }
+    match (snapshot.preset.clone(), draft.preset.clone()) {
+        (CameraPresetReadback.Unknown, CameraPresetDraft.NotSet) => ()
+        (CameraPresetReadback.Known { name: left }, CameraPresetDraft.Named { name: right }) => {
+            if left != right {
+                return false
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+@derive(Eq, Show)
+pub struct CameraReadback {
+    pub requested: CameraControlsDraft = CameraControlsDraft {}
+    pub applied_shadow: CameraReadbackSnapshot = CameraReadbackSnapshot {}
+    pub driver_returned: CameraReadbackSnapshot = CameraReadbackSnapshot {}
+    pub hardware_readback: CameraReadbackSnapshot = CameraReadbackSnapshot {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct CameraHotPixelCandidate {
+    pub x: u32
+    pub y: u32
+    pub observations: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct CameraRankedHotPixelCandidate {
+    pub rank: u64
+    pub x: u32
+    pub y: u32
+    pub observations: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraHotPixelError { Cancelled, CameraUnavailable, MeasurementFailed }
+
+pub fn CameraHotPixelError.label(error: CameraHotPixelError) -> str {
+    match error {
+        CameraHotPixelError.Cancelled => "Hot-pixel measurement cancelled."
+        CameraHotPixelError.CameraUnavailable => "Camera is not ready for hot-pixel measurement."
+        CameraHotPixelError.MeasurementFailed => "Hot-pixel measurement failed."
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraHotPixelBaselineStatus {
+    Unknown
+    Unavailable
+    Idle
+    Measuring { generation: u64 }
+    Ready { generation: u64 }
+    Failed { generation: u64, reason: CameraHotPixelError }
+    Cancelled { generation: u64 }
+}
+
+pub fn CameraHotPixelBaselineStatus.key(status: CameraHotPixelBaselineStatus) -> str {
+    match status {
+        CameraHotPixelBaselineStatus.Unknown => "unknown"
+        CameraHotPixelBaselineStatus.Unavailable => "unavailable"
+        CameraHotPixelBaselineStatus.Idle => "idle"
+        CameraHotPixelBaselineStatus.Measuring { .. } => "measuring"
+        CameraHotPixelBaselineStatus.Ready { .. } => "ready"
+        CameraHotPixelBaselineStatus.Failed { .. } => "failed"
+        CameraHotPixelBaselineStatus.Cancelled { .. } => "cancelled"
+    }
+}
+
+pub fn CameraHotPixelBaselineStatus.label(status: CameraHotPixelBaselineStatus) -> str {
+    match status {
+        CameraHotPixelBaselineStatus.Unknown => "Unknown"
+        CameraHotPixelBaselineStatus.Unavailable => "Unavailable"
+        CameraHotPixelBaselineStatus.Idle => "No baseline measured"
+        CameraHotPixelBaselineStatus.Measuring { generation } => "Measuring baseline (generation ${generation})"
+        CameraHotPixelBaselineStatus.Ready { generation } => "Baseline ready (generation ${generation})"
+        CameraHotPixelBaselineStatus.Failed { reason, .. } => reason.label()
+        CameraHotPixelBaselineStatus.Cancelled { .. } => "Baseline measurement cancelled"
+    }
+}
+
+@derive(Eq, Show)
+pub struct CameraHotPixelBaseline {
+    pub status: CameraHotPixelBaselineStatus = CameraHotPixelBaselineStatus.Unknown
+    pub ranked: Vec<CameraRankedHotPixelCandidate> = []
+    pub selected_ranks: Vec<u64> = []
+}
+
+pub fn CameraHotPixelBaseline.empty() -> CameraHotPixelBaseline {
+    CameraHotPixelBaseline {}
+}
+
+priv fn camera_rank_picked(picked: Vec<u64>, index: u64) -> bool {
+    for value in picked {
+        if value == index {
+            return true
+        }
+    }
+    false
+}
+
+priv fn camera_candidate_before(left: CameraHotPixelCandidate, right: CameraHotPixelCandidate) -> bool {
+    if left.observations != right.observations {
+        return left.observations > right.observations
+    }
+    if left.y != right.y {
+        return left.y < right.y
+    }
+    left.x < right.x
+}
+
+pub fn camera_rank_hot_pixel_candidates(
+    candidates: Vec<CameraHotPixelCandidate>,
+) -> Vec<CameraRankedHotPixelCandidate> {
+    let source = candidates.clone()
+    let picked: Vec<u64> = []
+    let out: Vec<CameraRankedHotPixelCandidate> = []
+    let count = source.len()
+    let limit = if count > CAMERA_HOT_PIXEL_CANDIDATE_LIMIT { CAMERA_HOT_PIXEL_CANDIDATE_LIMIT } else { count }
+    while out.len() < limit {
+        let best: Option<CameraHotPixelCandidate> = .None
+        let best_index = 0u64
+        for index in 0..count {
+            if camera_rank_picked(picked.clone(), index) {
+                continue
+            }
+            match source.get_cloned(index) {
+                .Some(candidate) => match best {
+                    .None => {
+                        best = .Some(candidate)
+                        best_index = index
+                    }
+                    .Some(current) => {
+                        if camera_candidate_before(candidate, current) {
+                            best = .Some(candidate)
+                            best_index = index
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        match best {
+            .Some(candidate) => {
+                picked.push(best_index)
+                out.push(CameraRankedHotPixelCandidate {
+                    rank: out.len() + 1u64
+                    x: candidate.x
+                    y: candidate.y
+                    observations: candidate.observations
+                })
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+pub fn camera_hot_pixel_selected(baseline: CameraHotPixelBaseline, rank: u64) -> bool {
+    for value in baseline.selected_ranks {
+        if value == rank {
+            return true
+        }
+    }
+    false
+}
+
+priv fn camera_sorted_ranks(values: Vec<u64>) -> Vec<u64> {
+    let source = values.clone()
+    let out: Vec<u64> = []
+    let used: Vec<u64> = []
+    while out.len() < source.len() {
+        let best: Option<u64> = .None
+        let best_index = 0u64
+        for index in 0..source.len() {
+            if camera_rank_picked(used.clone(), index) {
+                continue
+            }
+            match source.get_cloned(index) {
+                .Some(value) => match best {
+                    .None => {
+                        best = .Some(value)
+                        best_index = index
+                    }
+                    .Some(current) => {
+                        if value < current {
+                            best = .Some(value)
+                            best_index = index
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        match best {
+            .Some(value) => {
+                out.push(value)
+                used.push(best_index)
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+pub fn camera_hot_pixel_rank_exists(baseline: CameraHotPixelBaseline, rank: u64) -> bool {
+    for candidate in baseline.ranked {
+        if candidate.rank == rank {
+            return true
+        }
+    }
+    false
+}
+
+pub fn camera_hot_pixel_toggle_selection(
+    baseline: CameraHotPixelBaseline,
+    rank: u64,
+) -> Option<CameraHotPixelBaseline> {
+    if !camera_hot_pixel_rank_exists(baseline.clone(), rank) {
+        return .None
+    }
+    if !(baseline.status is CameraHotPixelBaselineStatus.Ready { .. }) {
+        return .None
+    }
+    let selected = baseline.selected_ranks.clone()
+    let kept: Vec<u64> = []
+    let removed = false
+    for value in selected {
+        if value == rank {
+            removed = true
+        } else {
+            kept.push(value)
+        }
+    }
+    if !removed {
+        kept.push(rank)
+    }
+    let next = baseline.clone()
+    next.selected_ranks = camera_sorted_ranks(kept)
+    .Some(next)
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraControlOperation {
+    ApplySettings
+    RevertSettings
+    ReconnectCamera
+    SavePreset
+    LoadPreset
+    StageDriverDefaults
+    CheckHotPixels
+    ApplyHotPixelMask
+    CopyDiagnostics
+}
+
+pub fn CameraControlOperation.key(operation: CameraControlOperation) -> str {
+    match operation {
+        CameraControlOperation.ApplySettings => "apply_settings"
+        CameraControlOperation.RevertSettings => "revert_settings"
+        CameraControlOperation.ReconnectCamera => "reconnect_camera"
+        CameraControlOperation.SavePreset => "save_preset"
+        CameraControlOperation.LoadPreset => "load_preset"
+        CameraControlOperation.StageDriverDefaults => "stage_driver_defaults"
+        CameraControlOperation.CheckHotPixels => "check_hot_pixels"
+        CameraControlOperation.ApplyHotPixelMask => "apply_hot_pixel_mask"
+        CameraControlOperation.CopyDiagnostics => "copy_diagnostics"
+    }
+}
+
+pub fn CameraControlOperation.label(operation: CameraControlOperation) -> str {
+    match operation {
+        CameraControlOperation.ApplySettings => "Apply camera settings"
+        CameraControlOperation.RevertSettings => "Revert camera settings"
+        CameraControlOperation.ReconnectCamera => "Reconnect camera"
+        CameraControlOperation.SavePreset => "Save camera preset"
+        CameraControlOperation.LoadPreset => "Load camera preset"
+        CameraControlOperation.StageDriverDefaults => "Stage driver defaults"
+        CameraControlOperation.CheckHotPixels => "Check hot pixels"
+        CameraControlOperation.ApplyHotPixelMask => "Apply hot-pixel mask"
+        CameraControlOperation.CopyDiagnostics => "Copy diagnostics"
+    }
+}
+
+pub fn camera_control_operation_hardware_request(
+    operation: CameraControlOperation,
+) -> InteractiveHardwareRequest {
+    match operation {
+        CameraControlOperation.ApplySettings => InteractiveHardwareRequest.ApplyCameraSettings
+        CameraControlOperation.RevertSettings => InteractiveHardwareRequest.RevertCameraSettings
+        CameraControlOperation.ReconnectCamera => InteractiveHardwareRequest.ReconnectCamera
+        CameraControlOperation.SavePreset => InteractiveHardwareRequest.SaveCameraPreset
+        CameraControlOperation.LoadPreset => InteractiveHardwareRequest.LoadCameraPreset
+        CameraControlOperation.StageDriverDefaults => InteractiveHardwareRequest.StageDriverDefaults
+        CameraControlOperation.CheckHotPixels => InteractiveHardwareRequest.CheckHotPixels
+        CameraControlOperation.ApplyHotPixelMask => InteractiveHardwareRequest.ApplyHotPixelMask
+        CameraControlOperation.CopyDiagnostics => InteractiveHardwareRequest.CopyDiagnostics
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraControlBlockReason {
+    SupervisorUnavailable
+    CameraUnknown
+    CameraUnavailable
+    WriteAccessUnknown
+    WriteLocked
+    ValidationFailed { error: CameraDraftError }
+    NoPendingChanges
+    TransactionPending
+    NoTransaction
+    NoPresetName
+    NoHotPixelBaseline
+    NoHotPixelCandidates
+    NoHotPixelSelection
+    SelectionOutOfRange
+    HotPixelMeasurementFailed { reason: CameraHotPixelError }
+    StaleGeneration
+    Cancelled
+    DiagnosticsUnavailable
+}
+
+pub fn CameraControlBlockReason.label(reason: CameraControlBlockReason) -> str {
+    match reason {
+        CameraControlBlockReason.SupervisorUnavailable => "Device not ready",
+        CameraControlBlockReason.CameraUnknown => "Camera not ready",
+        CameraControlBlockReason.CameraUnavailable => "Camera unavailable",
+        CameraControlBlockReason.WriteAccessUnknown => "Write access unknown",
+        CameraControlBlockReason.WriteLocked => "Sensor writes locked",
+        CameraControlBlockReason.ValidationFailed { error } => error.detail(),
+        CameraControlBlockReason.NoPendingChanges => "No changes to apply",
+        CameraControlBlockReason.TransactionPending => "A camera command is in progress",
+        CameraControlBlockReason.NoTransaction => "No camera command in progress",
+        CameraControlBlockReason.NoPresetName => "Enter a camera preset name",
+        CameraControlBlockReason.NoHotPixelBaseline => "Measure hot pixels first",
+        CameraControlBlockReason.NoHotPixelCandidates => "No hot-pixel candidates",
+        CameraControlBlockReason.NoHotPixelSelection => "Select hot-pixel candidates first",
+        CameraControlBlockReason.SelectionOutOfRange => "Hot-pixel selection is out of range",
+        CameraControlBlockReason.HotPixelMeasurementFailed { reason } => reason.label(),
+        CameraControlBlockReason.StaleGeneration => "Camera command is out of date",
+        CameraControlBlockReason.Cancelled => "Camera command cancelled",
+        CameraControlBlockReason.DiagnosticsUnavailable => "Diagnostics unavailable",
+    }
+}
+
+pub fn CameraControlBlockReason.message(reason: CameraControlBlockReason) -> str {
+    match reason {
+        CameraControlBlockReason.SupervisorUnavailable => "Device is not ready; no command was sent.",
+        CameraControlBlockReason.CameraUnknown => "Camera is not ready; reconnect and retry.",
+        CameraControlBlockReason.CameraUnavailable => "Camera is unavailable; reconnect and retry.",
+        CameraControlBlockReason.WriteAccessUnknown => "Sensor write access is unknown; no command was sent.",
+        CameraControlBlockReason.WriteLocked => "Sensor writes are locked until the camera is ready.",
+        CameraControlBlockReason.ValidationFailed { error } => error.detail(),
+        CameraControlBlockReason.NoPendingChanges => "The draft matches the confirmed settings.",
+        CameraControlBlockReason.TransactionPending => "Wait for the current camera command to finish or cancel it.",
+        CameraControlBlockReason.NoTransaction => "No camera command is in progress.",
+        CameraControlBlockReason.NoPresetName => "Enter a camera preset name first.",
+        CameraControlBlockReason.NoHotPixelBaseline => "Measure a hot-pixel baseline first.",
+        CameraControlBlockReason.NoHotPixelCandidates => "The baseline has no ranked hot-pixel candidates.",
+        CameraControlBlockReason.NoHotPixelSelection => "Select at least one ranked hot-pixel candidate.",
+        CameraControlBlockReason.SelectionOutOfRange => "The selected hot-pixel rank is not in the baseline.",
+        CameraControlBlockReason.HotPixelMeasurementFailed { reason } => reason.label(),
+        CameraControlBlockReason.StaleGeneration => "A newer camera command replaced this one.",
+        CameraControlBlockReason.Cancelled => "The camera command was cancelled.",
+        CameraControlBlockReason.DiagnosticsUnavailable => "Camera diagnostics are unavailable.",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraTransactionState {
+    Idle
+    Pending { generation: u64, operation: CameraControlOperation }
+    AwaitingReadback { generation: u64, operation: CameraControlOperation }
+    Confirmed { generation: u64, operation: CameraControlOperation }
+    Cancelled { generation: u64, operation: CameraControlOperation }
+    Failed { generation: u64, operation: CameraControlOperation, reason: CameraControlBlockReason }
+}
+
+pub fn CameraTransactionState.key(state: CameraTransactionState) -> str {
+    match state {
+        CameraTransactionState.Idle => "idle"
+        CameraTransactionState.Pending { .. } => "pending"
+        CameraTransactionState.AwaitingReadback { .. } => "awaiting_readback"
+        CameraTransactionState.Confirmed { .. } => "confirmed"
+        CameraTransactionState.Cancelled { .. } => "cancelled"
+        CameraTransactionState.Failed { .. } => "failed"
+    }
+}
+
+pub fn CameraTransactionState.is_pending(state: CameraTransactionState) -> bool {
+    match state {
+        CameraTransactionState.Pending { .. }
+        | CameraTransactionState.AwaitingReadback { .. } => true,
+        CameraTransactionState.Idle
+        | CameraTransactionState.Confirmed { .. }
+        | CameraTransactionState.Cancelled { .. }
+        | CameraTransactionState.Failed { .. } => false,
+    }
+}
+
+pub fn CameraTransactionState.generation(state: CameraTransactionState) -> Option<u64> {
+    match state {
+        CameraTransactionState.Idle => .None
+        CameraTransactionState.Pending { generation, .. }
+        | CameraTransactionState.AwaitingReadback { generation, .. }
+        | CameraTransactionState.Confirmed { generation, .. }
+        | CameraTransactionState.Cancelled { generation, .. }
+        | CameraTransactionState.Failed { generation, .. } => .Some(generation),
+    }
+}
+
+pub fn CameraTransactionState.operation(state: CameraTransactionState) -> Option<CameraControlOperation> {
+    match state {
+        CameraTransactionState.Idle => .None
+        CameraTransactionState.Pending { operation, .. }
+        | CameraTransactionState.AwaitingReadback { operation, .. }
+        | CameraTransactionState.Confirmed { operation, .. }
+        | CameraTransactionState.Cancelled { operation, .. }
+        | CameraTransactionState.Failed { operation, .. } => .Some(operation),
+    }
+}
+
+@derive(Eq, Show)
+pub enum CameraTransactionResult {
+    Confirmed { snapshot: CameraReadbackSnapshot }
+    DriverReturned { snapshot: CameraReadbackSnapshot }
+    Rejected { reason: CameraControlBlockReason }
+}
+
+@derive(Eq, Show)
+pub enum CameraControlCommand {
+    ApplySettings { generation: u64, draft: CameraControlsDraft }
+    RevertSettings { generation: u64 }
+    ReconnectCamera { generation: u64 }
+    SavePreset { generation: u64, name: str }
+    LoadPreset { generation: u64, name: str }
+    StageDriverDefaults { generation: u64 }
+    CheckHotPixels { generation: u64 }
+    ApplyHotPixelMask { generation: u64, baseline_generation: u64, selected_ranks: Vec<u64> }
+    CopyDiagnostics { generation: u64, text: str }
+}
+
+pub fn CameraControlCommand.operation(command: CameraControlCommand) -> CameraControlOperation {
+    match command {
+        CameraControlCommand.ApplySettings { .. } => CameraControlOperation.ApplySettings
+        CameraControlCommand.RevertSettings { .. } => CameraControlOperation.RevertSettings
+        CameraControlCommand.ReconnectCamera { .. } => CameraControlOperation.ReconnectCamera
+        CameraControlCommand.SavePreset { .. } => CameraControlOperation.SavePreset
+        CameraControlCommand.LoadPreset { .. } => CameraControlOperation.LoadPreset
+        CameraControlCommand.StageDriverDefaults { .. } => CameraControlOperation.StageDriverDefaults
+        CameraControlCommand.CheckHotPixels { .. } => CameraControlOperation.CheckHotPixels
+        CameraControlCommand.ApplyHotPixelMask { .. } => CameraControlOperation.ApplyHotPixelMask
+        CameraControlCommand.CopyDiagnostics { .. } => CameraControlOperation.CopyDiagnostics
+    }
+}
+
+pub fn camera_control_command_hardware_request(command: CameraControlCommand) -> InteractiveHardwareRequest {
+    camera_control_operation_hardware_request(command.operation())
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraControlsOutcomeKind {
+    Staged
+    Reverted
+    Requested
+    Cancelled
+    Confirmed
+    DriverReturned
+    Rejected
+    Failed
+    Blocked
+    ValidationRejected
+    SelectionChanged
+    SelectionCleared
+    NoChange
+    StaleGeneration
+}
+
+@derive(Eq, Show)
+pub struct CameraControlsOutcome {
+    pub kind: CameraControlsOutcomeKind
+    pub operation: Option<CameraControlOperation> = .None
+    pub blocked: Option<CameraControlBlockReason> = .None
+    pub validation: Option<CameraDraftError> = .None
+    pub command: Option<CameraControlCommand> = .None
+    pub generation: u64 = 0u64
+    pub detail: str = ""
+}
+
+pub fn camera_controls_outcome_ok(outcome: CameraControlsOutcome) -> bool {
+    match outcome.kind {
+        CameraControlsOutcomeKind.Rejected
+        | CameraControlsOutcomeKind.Failed
+        | CameraControlsOutcomeKind.Blocked
+        | CameraControlsOutcomeKind.ValidationRejected
+        | CameraControlsOutcomeKind.StaleGeneration => false,
+        CameraControlsOutcomeKind.Staged
+        | CameraControlsOutcomeKind.Reverted
+        | CameraControlsOutcomeKind.Requested
+        | CameraControlsOutcomeKind.Cancelled
+        | CameraControlsOutcomeKind.Confirmed
+        | CameraControlsOutcomeKind.DriverReturned
+        | CameraControlsOutcomeKind.SelectionChanged
+        | CameraControlsOutcomeKind.SelectionCleared
+        | CameraControlsOutcomeKind.NoChange => true,
+    }
+}
+
+pub struct CameraControlsState {
+    pub adapter: InteractiveAdapter = InteractiveAdapter.Unwired
+    pub camera_state: HardwareState = HardwareState.Unknown
+    pub write_access: HardwareState = HardwareState.Unavailable
+    pub generation: u64 = 0u64
+    pub draft: CameraControlsDraft = CameraControlsDraft {}
+    pub committed: CameraControlsDraft = CameraControlsDraft {}
+    pub readback: CameraReadback = CameraReadback {}
+    pub hot_pixel: CameraHotPixelBaseline = CameraHotPixelBaseline {}
+    pub transaction: CameraTransactionState = CameraTransactionState.Idle
+    pub last_issue: Option<CameraDraftError> = .None
+    pub diagnostics: Vec<SessionDiagnostic> = []
+}
+
+pub fn CameraControlsState.new() -> CameraControlsState {
+    CameraControlsState {}
+}
+
+pub fn camera_controls_next_generation(value: u64) -> u64 {
+    let next = value.wrapping_add(1u64)
+    if next == 0u64 { 1u64 } else { next }
+}
+
+priv fn camera_controls_blocked_outcome(
+    operation: Option<CameraControlOperation>,
+    reason: CameraControlBlockReason,
+    generation: u64,
+) -> CameraControlsOutcome {
+    CameraControlsOutcome {
+        kind: CameraControlsOutcomeKind.Blocked
+        operation: operation.clone()
+        blocked: .Some(reason)
+        validation: .None
+        command: .None
+        generation: generation
+        detail: reason.message()
+    }
+}
+
+priv fn camera_controls_validation_outcome(
+    error: CameraDraftError,
+    operation: Option<CameraControlOperation>,
+    generation: u64,
+) -> CameraControlsOutcome {
+    CameraControlsOutcome {
+        kind: CameraControlsOutcomeKind.ValidationRejected
+        operation: operation.clone()
+        blocked: .None
+        validation: .Some(error)
+        command: .None
+        generation: generation
+        detail: error.detail()
+    }
+}
+
+pub fn CameraControlsState.stage_threshold_text(
+    mut s: CameraControlsState,
+    text: str,
+) -> CameraControlsOutcome {
+    if s.transaction.is_pending() {
+        return camera_controls_blocked_outcome(
+            .None,
+            CameraControlBlockReason.TransactionPending,
+            s.generation,
+        )
+    }
+    match parse_camera_threshold_text(text) {
+        .Err(error) => {
+            s.last_issue = .Some(error)
+            camera_controls_validation_outcome(error, .None, s.generation)
+        }
+        .Ok(value) => {
+            s.draft.threshold = value
+            s.last_issue = .None
+            CameraControlsOutcome {
+                kind: CameraControlsOutcomeKind.Staged
+                operation: .None
+                blocked: .None
+                validation: .None
+                command: .None
+                generation: s.generation
+                detail: "Threshold draft updated.".clone()
+            }
+        }
+    }
+}
+
+pub fn CameraControlsState.stage_bias_text(
+    mut s: CameraControlsState,
+    text: str,
+) -> CameraControlsOutcome {
+    if s.transaction.is_pending() {
+        return camera_controls_blocked_outcome(
+            .None,
+            CameraControlBlockReason.TransactionPending,
+            s.generation,
+        )
+    }
+    match parse_camera_bias_text(text) {
+        .Err(error) => {
+            s.last_issue = .Some(error)
+            camera_controls_validation_outcome(error, .None, s.generation)
+        }
+        .Ok(value) => {
+            s.draft.bias = value
+            s.last_issue = .None
+            CameraControlsOutcome {
+                kind: CameraControlsOutcomeKind.Staged
+                operation: .None
+                blocked: .None
+                validation: .None
+                command: .None
+                generation: s.generation
+                detail: "Bias draft updated.".clone()
+            }
+        }
+    }
+}
+
+pub fn CameraControlsState.stage_mask_text(
+    mut s: CameraControlsState,
+    text: str,
+) -> CameraControlsOutcome {
+    if s.transaction.is_pending() {
+        return camera_controls_blocked_outcome(
+            .None,
+            CameraControlBlockReason.TransactionPending,
+            s.generation,
+        )
+    }
+    match parse_camera_mask_text(text) {
+        .Err(error) => {
+            s.last_issue = .Some(error)
+            camera_controls_validation_outcome(error, .None, s.generation)
+        }
+        .Ok(value) => {
+            s.draft.mask_words = value
+            s.last_issue = .None
+            CameraControlsOutcome {
+                kind: CameraControlsOutcomeKind.Staged
+                operation: .None
+                blocked: .None
+                validation: .None
+                command: .None
+                generation: s.generation
+                detail: "Mask words draft updated.".clone()
+            }
+        }
+    }
+}
+
+pub fn CameraControlsState.stage_preset_text(
+    mut s: CameraControlsState,
+    text: str,
+) -> CameraControlsOutcome {
+    if s.transaction.is_pending() {
+        return camera_controls_blocked_outcome(
+            .None,
+            CameraControlBlockReason.TransactionPending,
+            s.generation,
+        )
+    }
+    match parse_camera_preset_text(text) {
+        .Err(error) => {
+            s.last_issue = .Some(error)
+            camera_controls_validation_outcome(error, .None, s.generation)
+        }
+        .Ok(value) => {
+            s.draft.preset = value
+            s.last_issue = .None
+            CameraControlsOutcome {
+                kind: CameraControlsOutcomeKind.Staged
+                operation: .None
+                blocked: .None
+                validation: .None
+                command: .None
+                generation: s.generation
+                detail: "Preset name draft updated.".clone()
+            }
+        }
+    }
+}
+
+pub fn CameraControlsState.stage_display_policy(
+    mut s: CameraControlsState,
+    policy: CameraDisplayPolicy,
+) -> CameraControlsOutcome {
+    if s.transaction.is_pending() {
+        return camera_controls_blocked_outcome(
+            .None,
+            CameraControlBlockReason.TransactionPending,
+            s.generation,
+        )
+    }
+    s.draft.display_policy = CameraDisplayPolicyDraft.Selected(policy)
+    s.last_issue = .None
+    CameraControlsOutcome {
+        kind: CameraControlsOutcomeKind.Staged
+        operation: .None
+        blocked: .None
+        validation: .None
+        command: .None
+        generation: s.generation
+        detail: "Display policy draft updated.".clone()
+    }
+}
+
+priv fn camera_controls_current_policy(draft: CameraControlsDraft) -> CameraDisplayPolicy {
+    match draft.display_policy {
+        CameraDisplayPolicyDraft.Selected(policy) => policy
+        CameraDisplayPolicyDraft.NotSet => CameraDisplayPolicy.default()
+    }
+}
+
+pub fn CameraControlsState.stage_display_mode(
+    mut s: CameraControlsState,
+    mode: DisplayMode,
+) -> CameraControlsOutcome {
+    let policy = camera_controls_current_policy(s.draft.clone())
+    policy.display_mode = mode
+    s.stage_display_policy(policy)
+}
+
+pub fn CameraControlsState.stage_display_preset(
+    mut s: CameraControlsState,
+    preset: DisplayPreset,
+) -> CameraControlsOutcome {
+    let policy = camera_controls_current_policy(s.draft.clone())
+    policy.display_preset = preset
+    s.stage_display_policy(policy)
+}
+
+pub fn CameraControlsState.stage_sampling_policy(
+    mut s: CameraControlsState,
+    sampling: VisualizationSamplingPolicy,
+) -> CameraControlsOutcome {
+    let policy = camera_controls_current_policy(s.draft.clone())
+    policy.sampling_policy = sampling
+    s.stage_display_policy(policy)
+}
+
+pub fn CameraControlsState.discard_draft(mut s: CameraControlsState) -> CameraControlsOutcome {
+    if s.transaction.is_pending() {
+        return camera_controls_blocked_outcome(
+            .None,
+            CameraControlBlockReason.TransactionPending,
+            s.generation,
+        )
+    }
+    s.draft = s.committed.clone()
+    s.last_issue = .None
+    CameraControlsOutcome {
+        kind: CameraControlsOutcomeKind.Reverted
+        operation: .None
+        blocked: .None
+        validation: .None
+        command: .None
+        generation: s.generation
+        detail: "Draft reverted to confirmed camera settings.".clone()
+    }
+}
+
+pub fn camera_controls_sync_hardware(
+    mut s: CameraControlsState,
+    adapter: InteractiveAdapter,
+    camera_state: HardwareState,
+    write_access: HardwareState,
+) {
+    s.adapter = adapter
+    s.camera_state = camera_state
+    s.write_access = write_access
+}
+
+priv fn camera_operation_requires_camera(operation: CameraControlOperation) -> bool {
+    match operation {
+        CameraControlOperation.ApplySettings
+        | CameraControlOperation.RevertSettings
+        | CameraControlOperation.SavePreset
+        | CameraControlOperation.LoadPreset
+        | CameraControlOperation.StageDriverDefaults
+        | CameraControlOperation.CheckHotPixels
+        | CameraControlOperation.ApplyHotPixelMask => true,
+        CameraControlOperation.ReconnectCamera
+        | CameraControlOperation.CopyDiagnostics => false,
+    }
+}
+
+priv fn camera_operation_requires_write(operation: CameraControlOperation) -> bool {
+    match operation {
+        CameraControlOperation.ApplySettings
+        | CameraControlOperation.RevertSettings
+        | CameraControlOperation.CheckHotPixels
+        | CameraControlOperation.ApplyHotPixelMask => true,
+        CameraControlOperation.ReconnectCamera
+        | CameraControlOperation.SavePreset
+        | CameraControlOperation.LoadPreset
+        | CameraControlOperation.StageDriverDefaults
+        | CameraControlOperation.CopyDiagnostics => false,
+    }
+}
+
+pub fn camera_controls_operation_block(
+    s: CameraControlsState,
+    operation: CameraControlOperation,
+) -> Option<CameraControlBlockReason> {
+    if !(s.adapter is InteractiveAdapter.Ready) {
+        return .Some(CameraControlBlockReason.SupervisorUnavailable)
+    }
+    if camera_operation_requires_camera(operation) {
+        match s.camera_state {
+            HardwareState.Ready => ()
+            HardwareState.Unknown => return .Some(CameraControlBlockReason.CameraUnknown),
+            HardwareState.Unavailable => return .Some(CameraControlBlockReason.CameraUnavailable),
+        }
+    }
+    if camera_operation_requires_write(operation) {
+        match s.write_access {
+            HardwareState.Ready => ()
+            HardwareState.Unknown => return .Some(CameraControlBlockReason.WriteAccessUnknown),
+            HardwareState.Unavailable => return .Some(CameraControlBlockReason.WriteLocked),
+        }
+    }
+    .None
+}
+
+priv fn camera_controls_pending_block(s: CameraControlsState) -> Option<CameraControlBlockReason> {
+    if s.transaction.is_pending() {
+        .Some(CameraControlBlockReason.TransactionPending)
+    } else {
+        .None
+    }
+}
+
+priv fn camera_controls_validate_for_operation(
+    s: CameraControlsState,
+    operation: CameraControlOperation,
+) -> Option<CameraControlBlockReason> {
+    if operation is CameraControlOperation.ApplySettings {
+        match camera_controls_validate_draft(s.draft.clone()) {
+            .Some(error) => return .Some(CameraControlBlockReason.ValidationFailed { error: error })
+            .None => ()
+        }
+    }
+    if operation is CameraControlOperation.SavePreset || operation is CameraControlOperation.LoadPreset {
+        match camera_controls_validate_preset(s.draft.clone()) {
+            .Some(error) => return .Some(CameraControlBlockReason.ValidationFailed { error: error })
+            .None => ()
+        }
+    }
+    if operation is CameraControlOperation.ApplySettings {
+        if camera_controls_draft_equal(s.draft.clone(), s.committed.clone()) {
+            return .Some(CameraControlBlockReason.NoPendingChanges)
+        }
+    }
+    if operation is CameraControlOperation.ApplyHotPixelMask {
+        match s.hot_pixel.status {
+            CameraHotPixelBaselineStatus.Ready { .. } => ()
+            _ => return .Some(CameraControlBlockReason.NoHotPixelBaseline),
+        }
+        if s.hot_pixel.ranked.len() == 0u64 {
+            return .Some(CameraControlBlockReason.NoHotPixelCandidates)
+        }
+        if s.hot_pixel.selected_ranks.len() == 0u64 {
+            return .Some(CameraControlBlockReason.NoHotPixelSelection)
+        }
+        for rank in s.hot_pixel.selected_ranks.clone() {
+            if !camera_hot_pixel_rank_exists(s.hot_pixel.clone(), rank) {
+                return .Some(CameraControlBlockReason.SelectionOutOfRange)
+            }
+        }
+    }
+    .None
+}
+
+pub fn camera_controls_request_precheck(
+    s: CameraControlsState,
+    operation: CameraControlOperation,
+) -> Option<CameraControlBlockReason> {
+    match camera_controls_pending_block(s) {
+        .Some(reason) => return .Some(reason)
+        .None => ()
+    }
+    match camera_controls_validate_for_operation(s, operation) {
+        .Some(reason) => return .Some(reason)
+        .None => ()
+    }
+    camera_controls_operation_block(s, operation)
+}
+
+priv fn camera_controls_start_transaction(
+    mut s: CameraControlsState,
+    operation: CameraControlOperation,
+    command: CameraControlCommand,
+) -> CameraControlsOutcome {
+    let generation = camera_controls_next_generation(s.generation)
+    s.generation = generation
+    s.transaction = CameraTransactionState.Pending { generation: generation, operation: operation }
+    s.last_issue = .None
+    if operation is CameraControlOperation.CheckHotPixels {
+        s.hot_pixel.status = CameraHotPixelBaselineStatus.Measuring { generation: generation }
+        s.hot_pixel.ranked = []
+        s.hot_pixel.selected_ranks = []
+    }
+    if operation is CameraControlOperation.ApplySettings {
+        s.readback.requested = s.draft.clone()
+    }
+    CameraControlsOutcome {
+        kind: CameraControlsOutcomeKind.Requested
+        operation: .Some(operation)
+        blocked: .None
+        validation: .None
+        command: .Some(command.clone())
+        generation: generation
+        detail: "Requested ${operation.label()}.".clone()
+    }
+}
+
+pub fn CameraControlsState.apply_settings(mut s: CameraControlsState) -> CameraControlsOutcome {
+    match camera_controls_request_precheck(s, CameraControlOperation.ApplySettings) {
+        .Some(CameraControlBlockReason.ValidationFailed { error }) => {
+            s.last_issue = .Some(error)
+            camera_controls_validation_outcome(error, .Some(CameraControlOperation.ApplySettings), s.generation)
+        }
+        .Some(reason) => camera_controls_blocked_outcome(
+            .Some(CameraControlOperation.ApplySettings),
+            reason,
+            s.generation,
+        ),
+        .None => {
+            let next = camera_controls_next_generation(s.generation)
+            let draft = s.draft.clone()
+            let command = CameraControlCommand.ApplySettings { generation: next, draft: draft }
+            s.generation = next
+            s.transaction = CameraTransactionState.Pending {
+                generation: next
+                operation: CameraControlOperation.ApplySettings
+            }
+            s.readback.requested = s.draft.clone()
+            s.last_issue = .None
+            CameraControlsOutcome {
+                kind: CameraControlsOutcomeKind.Requested
+                operation: .Some(CameraControlOperation.ApplySettings)
+                blocked: .None
+                validation: .None
+                command: .Some(command)
+                generation: next
+                detail: "Requested Apply camera settings.".clone()
+            }
+        }
+    }
+}
+
+pub fn CameraControlsState.request(mut s: CameraControlsState, operation: CameraControlOperation) -> CameraControlsOutcome {
+    if operation is CameraControlOperation.ApplySettings {
+        return s.apply_settings()
+    }
+    if operation is CameraControlOperation.ApplyHotPixelMask {
+        return s.apply_hot_pixel_mask()
+    }
+    if operation is CameraControlOperation.CopyDiagnostics {
+        return s.copy_diagnostics()
+    }
+    match camera_controls_request_precheck(s, operation) {
+        .Some(CameraControlBlockReason.ValidationFailed { error }) => {
+            s.last_issue = .Some(error)
+            camera_controls_validation_outcome(error, .Some(operation), s.generation)
+        }
+        .Some(reason) => camera_controls_blocked_outcome(.Some(operation), reason, s.generation),
+        .None => {
+            let next = camera_controls_next_generation(s.generation)
+            let command = match operation {
+                CameraControlOperation.RevertSettings => CameraControlCommand.RevertSettings { generation: next },
+                CameraControlOperation.ReconnectCamera => CameraControlCommand.ReconnectCamera { generation: next },
+                CameraControlOperation.SavePreset => {
+                    match s.draft.preset.clone() {
+                        CameraPresetDraft.Named { name } => CameraControlCommand.SavePreset { generation: next, name: name },
+                        CameraPresetDraft.NotSet => {
+                            return camera_controls_blocked_outcome(
+                                .Some(operation),
+                                CameraControlBlockReason.NoPresetName,
+                                s.generation,
+                            )
+                        }
+                    }
+                }
+                CameraControlOperation.LoadPreset => {
+                    match s.draft.preset.clone() {
+                        CameraPresetDraft.Named { name } => CameraControlCommand.LoadPreset { generation: next, name: name },
+                        CameraPresetDraft.NotSet => {
+                            return camera_controls_blocked_outcome(
+                                .Some(operation),
+                                CameraControlBlockReason.NoPresetName,
+                                s.generation,
+                            )
+                        }
+                    }
+                }
+                CameraControlOperation.StageDriverDefaults => CameraControlCommand.StageDriverDefaults { generation: next },
+                CameraControlOperation.CheckHotPixels => CameraControlCommand.CheckHotPixels { generation: next },
+                CameraControlOperation.ApplySettings
+                | CameraControlOperation.ApplyHotPixelMask
+                | CameraControlOperation.CopyDiagnostics => {
+                    return camera_controls_blocked_outcome(
+                        .Some(operation),
+                        CameraControlBlockReason.NoTransaction,
+                        s.generation,
+                    )
+                }
+            }
+            s.generation = next
+            s.transaction = CameraTransactionState.Pending { generation: next, operation: operation }
+            s.last_issue = .None
+            if operation is CameraControlOperation.RevertSettings {
+                s.readback.requested = s.committed.clone()
+            }
+            if operation is CameraControlOperation.CheckHotPixels {
+                s.hot_pixel.status = CameraHotPixelBaselineStatus.Measuring { generation: next }
+                s.hot_pixel.ranked = []
+                s.hot_pixel.selected_ranks = []
+            }
+            CameraControlsOutcome {
+                kind: CameraControlsOutcomeKind.Requested
+                operation: .Some(operation)
+                blocked: .None
+                validation: .None
+                command: .Some(command)
+                generation: next
+                detail: "Requested ${operation.label()}.".clone()
+            }
+        }
+    }
+}
+
+pub fn CameraControlsState.revert_settings(mut s: CameraControlsState) -> CameraControlsOutcome {
+    s.request(CameraControlOperation.RevertSettings)
+}
+
+pub fn CameraControlsState.apply_hot_pixel_mask(mut s: CameraControlsState) -> CameraControlsOutcome {
+    match camera_controls_request_precheck(s, CameraControlOperation.ApplyHotPixelMask) {
+        .Some(CameraControlBlockReason.ValidationFailed { error }) => {
+            s.last_issue = .Some(error)
+            camera_controls_validation_outcome(error, .Some(CameraControlOperation.ApplyHotPixelMask), s.generation)
+        }
+        .Some(reason) => camera_controls_blocked_outcome(
+            .Some(CameraControlOperation.ApplyHotPixelMask),
+            reason,
+            s.generation,
+        ),
+        .None => {
+            let baseline_generation = match s.hot_pixel.status {
+                CameraHotPixelBaselineStatus.Ready { generation } => generation
+                _ => s.generation
+            }
+            let next = camera_controls_next_generation(s.generation)
+            let ranks = camera_sorted_ranks(s.hot_pixel.selected_ranks.clone())
+            let command = CameraControlCommand.ApplyHotPixelMask {
+                generation: next
+                baseline_generation: baseline_generation
+                selected_ranks: ranks.clone()
+            }
+            s.generation = next
+            s.transaction = CameraTransactionState.Pending {
+                generation: next
+                operation: CameraControlOperation.ApplyHotPixelMask
+            }
+            s.last_issue = .None
+            CameraControlsOutcome {
+                kind: CameraControlsOutcomeKind.Requested
+                operation: .Some(CameraControlOperation.ApplyHotPixelMask)
+                blocked: .None
+                validation: .None
+                command: .Some(command)
+                generation: next
+                detail: "Requested Apply hot-pixel mask.".clone()
+            }
+        }
+    }
+}
+
+pub fn CameraControlsState.copy_diagnostics(mut s: CameraControlsState) -> CameraControlsOutcome {
+    match camera_controls_operation_block(s, CameraControlOperation.CopyDiagnostics) {
+        .Some(CameraControlBlockReason.SupervisorUnavailable) => camera_controls_blocked_outcome(
+            .Some(CameraControlOperation.CopyDiagnostics),
+            CameraControlBlockReason.SupervisorUnavailable,
+            s.generation,
+        ),
+        .Some(reason) => camera_controls_blocked_outcome(
+            .Some(CameraControlOperation.CopyDiagnostics),
+            reason,
+            s.generation,
+        ),
+        .None => {
+            let text = camera_controls_diagnostics_text(s.clone())
+            let command = CameraControlCommand.CopyDiagnostics { generation: s.generation, text: text }
+            if command_text_empty(command.clone()) {
+                return camera_controls_blocked_outcome(
+                    .Some(CameraControlOperation.CopyDiagnostics),
+                    CameraControlBlockReason.DiagnosticsUnavailable,
+                    s.generation,
+                )
+            }
+            CameraControlsOutcome {
+                kind: CameraControlsOutcomeKind.Requested
+                operation: .Some(CameraControlOperation.CopyDiagnostics)
+                blocked: .None
+                validation: .None
+                command: .Some(command)
+                generation: s.generation
+                detail: "Camera diagnostics copied.".clone()
+            }
+        }
+    }
+}
+
+priv fn command_text_empty(command: CameraControlCommand) -> bool {
+    match command {
+        CameraControlCommand.CopyDiagnostics { text, .. } => text.trim().len() == 0u64,
+        _ => false,
+    }
+}
+
+pub fn CameraControlsState.cancel_transaction(mut s: CameraControlsState) -> CameraControlsOutcome {
+    match s.transaction.clone() {
+        CameraTransactionState.Pending { generation, operation }
+        | CameraTransactionState.AwaitingReadback { generation, operation } => {
+            s.transaction = CameraTransactionState.Cancelled { generation: generation, operation: operation }
+            s.generation = camera_controls_next_generation(s.generation)
+            if operation is CameraControlOperation.CheckHotPixels {
+                s.hot_pixel.status = CameraHotPixelBaselineStatus.Cancelled { generation: generation }
+                s.hot_pixel.ranked = []
+                s.hot_pixel.selected_ranks = []
+            }
+            CameraControlsOutcome {
+                kind: CameraControlsOutcomeKind.Cancelled
+                operation: .Some(operation)
+                blocked: .None
+                validation: .None
+                command: .None
+                generation: generation
+                detail: "Cancelled ${operation.label()}.".clone()
+            }
+        }
+        CameraTransactionState.Idle
+        | CameraTransactionState.Confirmed { .. }
+        | CameraTransactionState.Cancelled { .. }
+        | CameraTransactionState.Failed { .. } => CameraControlsOutcome {
+            kind: CameraControlsOutcomeKind.NoChange
+            operation: .None
+            blocked: .Some(CameraControlBlockReason.NoTransaction)
+            validation: .None
+            command: .None
+            generation: s.generation
+            detail: "No camera transaction is in progress.".clone()
+        },
+    }
+}
+
+priv fn camera_controls_apply_snapshot_to_committed(
+    mut s: CameraControlsState,
+    snapshot: CameraReadbackSnapshot,
+) {
+    match snapshot.threshold {
+        CameraThresholdReadback.Known(value) => s.committed.threshold = CameraThresholdDraft.Value(value)
+        CameraThresholdReadback.Unknown | CameraThresholdReadback.Unavailable => ()
+    }
+    match snapshot.bias {
+        CameraBiasReadback.Known(value) => s.committed.bias = CameraBiasDraft.Value(value)
+        CameraBiasReadback.Unknown | CameraBiasReadback.Unavailable => ()
+    }
+    match snapshot.mask_words.clone() {
+        CameraMaskReadback.Known { words } => s.committed.mask_words = CameraMaskDraft.Words(words),
+        CameraMaskReadback.Unknown | CameraMaskReadback.Unavailable => ()
+    }
+    match snapshot.preset.clone() {
+        CameraPresetReadback.Known { name } => s.committed.preset = CameraPresetDraft.Named { name: name },
+        CameraPresetReadback.Unknown | CameraPresetReadback.Unavailable => ()
+    }
+    match snapshot.display_policy {
+        CameraDisplayPolicyReadback.Known(policy) => {
+            s.committed.display_policy = CameraDisplayPolicyDraft.Selected(policy)
+        }
+        CameraDisplayPolicyReadback.Unknown | CameraDisplayPolicyReadback.Unavailable => ()
+    }
+}
+
+pub fn CameraControlsState.complete_transaction(
+    mut s: CameraControlsState,
+    generation: u64,
+    result: CameraTransactionResult,
+) -> CameraControlsOutcome {
+    let active = match s.transaction.clone() {
+        CameraTransactionState.Pending { generation: current, operation } => {
+            if current != generation {
+                return CameraControlsOutcome {
+                    kind: CameraControlsOutcomeKind.StaleGeneration
+                    operation: .Some(operation)
+                    blocked: .Some(CameraControlBlockReason.StaleGeneration)
+                    validation: .None
+                    command: .None
+                    generation: s.generation
+                    detail: "Ignored stale camera completion.".clone()
+                }
+            }
+            operation
+        }
+        CameraTransactionState.AwaitingReadback { generation: current, operation } => {
+            if current != generation {
+                return CameraControlsOutcome {
+                    kind: CameraControlsOutcomeKind.StaleGeneration
+                    operation: .Some(operation)
+                    blocked: .Some(CameraControlBlockReason.StaleGeneration)
+                    validation: .None
+                    command: .None
+                    generation: s.generation
+                    detail: "Ignored stale camera readback.".clone()
+                }
+            }
+            operation
+        }
+        CameraTransactionState.Idle
+        | CameraTransactionState.Confirmed { .. }
+        | CameraTransactionState.Cancelled { .. }
+        | CameraTransactionState.Failed { .. } => {
+            return CameraControlsOutcome {
+                kind: CameraControlsOutcomeKind.StaleGeneration
+                operation: .None
+                blocked: .Some(CameraControlBlockReason.NoTransaction)
+                validation: .None
+                command: .None
+                generation: s.generation
+                detail: "No camera transaction is awaiting completion.".clone()
+            }
+        }
+    }
+    match result.clone() {
+        CameraTransactionResult.DriverReturned { snapshot } => {
+            s.readback.driver_returned = snapshot
+            s.transaction = CameraTransactionState.AwaitingReadback {
+                generation: generation
+                operation: active
+            }
+            CameraControlsOutcome {
+                kind: CameraControlsOutcomeKind.DriverReturned
+                operation: .Some(active)
+                blocked: .None
+                validation: .None
+                command: .None
+                generation: generation
+                detail: "Driver returned values; hardware readback is still pending.".clone()
+            }
+        }
+        CameraTransactionResult.Rejected { reason } => {
+            s.transaction = CameraTransactionState.Failed {
+                generation: generation
+                operation: active
+                reason: reason
+            }
+            if active is CameraControlOperation.CheckHotPixels {
+                s.hot_pixel.status = CameraHotPixelBaselineStatus.Failed {
+                    generation: generation
+                    reason: CameraHotPixelError.MeasurementFailed
+                }
+            }
+            CameraControlsOutcome {
+                kind: CameraControlsOutcomeKind.Rejected
+                operation: .Some(active)
+                blocked: .Some(reason)
+                validation: .None
+                command: .None
+                generation: generation
+                detail: reason.message()
+            }
+        }
+        CameraTransactionResult.Confirmed { snapshot } => {
+            s.readback.hardware_readback = snapshot.clone()
+            s.readback.applied_shadow = snapshot.clone()
+            if active is CameraControlOperation.ApplySettings
+                || active is CameraControlOperation.RevertSettings
+                || active is CameraControlOperation.LoadPreset
+                || active is CameraControlOperation.StageDriverDefaults
+                || active is CameraControlOperation.ApplyHotPixelMask
+            {
+                camera_controls_apply_snapshot_to_committed(mut s, snapshot.clone())
+            }
+            s.transaction = CameraTransactionState.Confirmed {
+                generation: generation
+                operation: active
+            }
+            if active is CameraControlOperation.ApplySettings && camera_readback_confirms_draft(snapshot, s.draft.clone()) {
+                s.draft = s.committed.clone()
+            }
+            CameraControlsOutcome {
+                kind: CameraControlsOutcomeKind.Confirmed
+                operation: .Some(active)
+                blocked: .None
+                validation: .None
+                command: .None
+                generation: generation
+                detail: "Confirmed ${active.label()} from hardware readback.".clone()
+            }
+        }
+    }
+}
+
+pub fn CameraControlsState.complete_hot_pixel_baseline(
+    mut s: CameraControlsState,
+    generation: u64,
+    result: Result<Vec<CameraHotPixelCandidate>, CameraHotPixelError>,
+) -> CameraControlsOutcome {
+    match s.transaction.clone() {
+        CameraTransactionState.Pending { generation: current, operation } => {
+            if operation is CameraControlOperation.CheckHotPixels && current == generation {
+                match result {
+                    .Ok(candidates) => {
+                        let ranked = camera_rank_hot_pixel_candidates(candidates)
+                        s.hot_pixel.status = CameraHotPixelBaselineStatus.Ready { generation: generation }
+                        s.hot_pixel.ranked = ranked
+                        s.hot_pixel.selected_ranks = []
+                        s.transaction = CameraTransactionState.Confirmed {
+                            generation: generation
+                            operation: operation
+                        }
+                        CameraControlsOutcome {
+                            kind: CameraControlsOutcomeKind.Confirmed
+                            operation: .Some(operation)
+                            blocked: .None
+                            validation: .None
+                            command: .None
+                            generation: generation
+                            detail: "Hot-pixel baseline ready.".clone()
+                        }
+                    }
+                    .Err(error) => {
+                        s.hot_pixel.status = CameraHotPixelBaselineStatus.Failed {
+                            generation: generation
+                            reason: error
+                        }
+                        s.hot_pixel.ranked = []
+                        s.hot_pixel.selected_ranks = []
+                        let reason = CameraControlBlockReason.HotPixelMeasurementFailed { reason: error }
+                        s.transaction = CameraTransactionState.Failed {
+                            generation: generation
+                            operation: operation
+                            reason: reason
+                        }
+                        CameraControlsOutcome {
+                            kind: CameraControlsOutcomeKind.Failed
+                            operation: .Some(operation)
+                            blocked: .Some(reason)
+                            validation: .None
+                            command: .None
+                            generation: generation
+                            detail: error.label()
+                        }
+                    }
+                }
+            } else {
+                CameraControlsOutcome {
+                    kind: CameraControlsOutcomeKind.StaleGeneration
+                    operation: .Some(operation)
+                    blocked: .Some(CameraControlBlockReason.StaleGeneration)
+                    validation: .None
+                    command: .None
+                    generation: s.generation
+                    detail: "Ignored stale hot-pixel baseline result.".clone()
+                }
+            }
+        }
+        CameraTransactionState.Idle
+        | CameraTransactionState.AwaitingReadback { .. }
+        | CameraTransactionState.Confirmed { .. }
+        | CameraTransactionState.Cancelled { .. }
+        | CameraTransactionState.Failed { .. } => CameraControlsOutcome {
+            kind: CameraControlsOutcomeKind.StaleGeneration
+            operation: .None
+            blocked: .Some(CameraControlBlockReason.NoTransaction)
+            validation: .None
+            command: .None
+            generation: s.generation
+            detail: "No hot-pixel baseline is pending.".clone()
+        },
+    }
+}
+
+pub fn CameraControlsState.install_hot_pixel_baseline(
+    mut s: CameraControlsState,
+    generation: u64,
+    candidates: Vec<CameraHotPixelCandidate>,
+) -> bool {
+    if generation == 0u64 || s.transaction.is_pending() {
+        return false
+    }
+    let ranked = camera_rank_hot_pixel_candidates(candidates)
+    s.hot_pixel.status = CameraHotPixelBaselineStatus.Ready { generation: generation }
+    s.hot_pixel.ranked = ranked
+    s.hot_pixel.selected_ranks = []
+    s.last_issue = .None
+    true
+}
+
+pub fn CameraControlsState.toggle_hot_pixel_rank(
+    mut s: CameraControlsState,
+    rank: u64,
+) -> CameraControlsOutcome {
+    if s.transaction.is_pending() {
+        return camera_controls_blocked_outcome(
+            .None,
+            CameraControlBlockReason.TransactionPending,
+            s.generation,
+        )
+    }
+    match s.hot_pixel.status {
+        CameraHotPixelBaselineStatus.Ready { .. } => ()
+        _ => return camera_controls_blocked_outcome(
+            .None,
+            CameraControlBlockReason.NoHotPixelBaseline,
+            s.generation,
+        ),
+    }
+    if s.hot_pixel.ranked.len() == 0u64 {
+        return camera_controls_blocked_outcome(
+            .None,
+            CameraControlBlockReason.NoHotPixelCandidates,
+            s.generation,
+        )
+    }
+    if !camera_hot_pixel_rank_exists(s.hot_pixel.clone(), rank) {
+        return camera_controls_blocked_outcome(
+            .None,
+            CameraControlBlockReason.SelectionOutOfRange,
+            s.generation,
+        )
+    }
+    match camera_hot_pixel_toggle_selection(s.hot_pixel.clone(), rank) {
+        .Some(next_baseline) => {
+            s.hot_pixel = next_baseline
+        }
+        .None => {
+            return camera_controls_blocked_outcome(
+                .None,
+                CameraControlBlockReason.NoHotPixelSelection,
+                s.generation,
+            )
+        }
+    }
+    CameraControlsOutcome {
+        kind: CameraControlsOutcomeKind.SelectionChanged
+        operation: .None
+        blocked: .None
+        validation: .None
+        command: .None
+        generation: s.generation
+        detail: "Hot-pixel selection updated.".clone()
+    }
+}
+
+pub fn CameraControlsState.clear_hot_pixel_selection(mut s: CameraControlsState) -> CameraControlsOutcome {
+    if s.transaction.is_pending() {
+        return camera_controls_blocked_outcome(
+            .None,
+            CameraControlBlockReason.TransactionPending,
+            s.generation,
+        )
+    }
+    if s.hot_pixel.selected_ranks.is_empty() {
+        return CameraControlsOutcome {
+            kind: CameraControlsOutcomeKind.NoChange
+            operation: .None
+            blocked: .None
+            validation: .None
+            command: .None
+            generation: s.generation
+            detail: "No hot-pixel candidates are selected.".clone()
+        }
+    }
+    s.hot_pixel.selected_ranks = []
+    CameraControlsOutcome {
+        kind: CameraControlsOutcomeKind.SelectionCleared
+        operation: .None
+        blocked: .None
+        validation: .None
+        command: .None
+        generation: s.generation
+        detail: "Hot-pixel selection cleared.".clone()
+    }
+}
+
+pub fn CameraControlsState.update_driver_readback(
+    mut s: CameraControlsState,
+    snapshot: CameraReadbackSnapshot,
+) {
+    s.readback.driver_returned = snapshot.clone()
+}
+
+pub fn CameraControlsState.update_hardware_readback(
+    mut s: CameraControlsState,
+    snapshot: CameraReadbackSnapshot,
+) {
+    s.readback.hardware_readback = snapshot.clone()
+}
+
+pub fn CameraControlsState.mark_readback_unknown(mut s: CameraControlsState) {
+    s.readback.driver_returned = CameraReadbackSnapshot.unknown()
+    s.readback.hardware_readback = CameraReadbackSnapshot.unknown()
+}
+
+pub fn CameraControlsState.push_diagnostic(
+    mut s: CameraControlsState,
+    category: DiagnosticCategory,
+    detail: str,
+) -> bool {
+    if s.diagnostics.len() >= CAMERA_DIAGNOSTIC_LIMIT {
+        return false
+    }
+    let diagnostic = SessionDiagnostic.from_category(category, DeviceIdentity {}, detail)
+    s.diagnostics.push(diagnostic)
+    true
+}
+
+pub fn camera_controls_diagnostics_text(s: CameraControlsState) -> str {
+    let out = ""
+    let operation_text = match s.transaction.operation() {
+        .Some(value) => value.key()
+        .None => "none"
+    }
+    out.push("camera_controls\n")
+    out.push("adapter=${s.adapter.label()}\n")
+    out.push("camera=${s.camera_state.label()}\n")
+    out.push("write_access=${s.write_access.label()}\n")
+    out.push("transaction=${s.transaction.key()}\n")
+    out.push("operation=${operation_text}\n")
+    out.push("generation=${s.generation}\n")
+    out.push("requested_threshold=${s.readback.requested.threshold.label()}\n")
+    out.push("requested_bias=${s.readback.requested.bias.label()}\n")
+    out.push("requested_mask=${s.readback.requested.mask_words.label()}\n")
+    out.push("requested_preset=${s.readback.requested.preset.label()}\n")
+    out.push("requested_display_policy=${s.readback.requested.display_policy.label()}\n")
+    out.push("shadow_threshold=${s.readback.applied_shadow.threshold.label()}\n")
+    out.push("shadow_bias=${s.readback.applied_shadow.bias.label()}\n")
+    out.push("shadow_mask=${s.readback.applied_shadow.mask_words.label()}\n")
+    out.push("shadow_preset=${s.readback.applied_shadow.preset.label()}\n")
+    out.push("shadow_display_policy=${s.readback.applied_shadow.display_policy.label()}\n")
+    out.push("driver_threshold=${s.readback.driver_returned.threshold.label()}\n")
+    out.push("driver_bias=${s.readback.driver_returned.bias.label()}\n")
+    out.push("driver_mask=${s.readback.driver_returned.mask_words.label()}\n")
+    out.push("driver_preset=${s.readback.driver_returned.preset.label()}\n")
+    out.push("driver_display_policy=${s.readback.driver_returned.display_policy.label()}\n")
+    out.push("hardware_threshold=${s.readback.hardware_readback.threshold.label()}\n")
+    out.push("hardware_bias=${s.readback.hardware_readback.bias.label()}\n")
+    out.push("hardware_mask=${s.readback.hardware_readback.mask_words.label()}\n")
+    out.push("hardware_preset=${s.readback.hardware_readback.preset.label()}\n")
+    out.push("hardware_display_policy=${s.readback.hardware_readback.display_policy.label()}\n")
+    out.push("hot_pixel=${s.hot_pixel.status.key()}\n")
+    out.push("hot_pixel_candidates=${s.hot_pixel.ranked.len()}\n")
+    out.push("hot_pixel_selected=${s.hot_pixel.selected_ranks.len()}\n")
+    let entries = s.diagnostics.clone()
+    for entry in entries {
+        out.push("diagnostic=${entry.category.wire_name()};${entry.title()};${entry.display_detail()}\n")
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraControlsAction {
+    ApplySettings
+    RevertSettings
+    DiscardDraft
+    CancelTransaction
+    ReconnectCamera
+    SavePreset
+    LoadPreset
+    StageDriverDefaults
+    CheckHotPixels
+    ApplyHotPixelMask
+    ToggleHotPixelRank(u64)
+    CopyDiagnostics
+    DismissIssue
+    EditField(CameraDraftField)
+}
+
+pub fn CameraControlsAction.key(action: CameraControlsAction) -> str {
+    match action {
+        CameraControlsAction.ApplySettings => "device.apply"
+        CameraControlsAction.RevertSettings => "device.revert"
+        CameraControlsAction.DiscardDraft => "device.discard"
+        CameraControlsAction.CancelTransaction => "device.cancel"
+        CameraControlsAction.ReconnectCamera => "device.reconnect"
+        CameraControlsAction.SavePreset => "device.save-preset"
+        CameraControlsAction.LoadPreset => "device.load-preset"
+        CameraControlsAction.StageDriverDefaults => "device.stage-defaults"
+        CameraControlsAction.CheckHotPixels => "device.check-hot-pixels"
+        CameraControlsAction.ApplyHotPixelMask => "device.apply-hot-pixels"
+        CameraControlsAction.ToggleHotPixelRank(rank) => "device.hot-pixel-rank.${rank}"
+        CameraControlsAction.CopyDiagnostics => "device.copy-diagnostics"
+        CameraControlsAction.DismissIssue => "device.dismiss-issue"
+        CameraControlsAction.EditField(field) => "device.field.${field.key()}"
+    }
+}
+
+pub fn CameraControlsAction.label(action: CameraControlsAction) -> str {
+    match action {
+        CameraControlsAction.ApplySettings => "Apply"
+        CameraControlsAction.RevertSettings => "Revert"
+        CameraControlsAction.DiscardDraft => "Discard draft"
+        CameraControlsAction.CancelTransaction => "Cancel command"
+        CameraControlsAction.ReconnectCamera => "Reconnect camera"
+        CameraControlsAction.SavePreset => "Save preset"
+        CameraControlsAction.LoadPreset => "Load preset"
+        CameraControlsAction.StageDriverDefaults => "Stage driver defaults"
+        CameraControlsAction.CheckHotPixels => "Check hot pixels"
+        CameraControlsAction.ApplyHotPixelMask => "Apply selected mask"
+        CameraControlsAction.ToggleHotPixelRank(rank) => "Toggle candidate ${rank}"
+        CameraControlsAction.CopyDiagnostics => "Copy diagnostics"
+        CameraControlsAction.DismissIssue => "Dismiss"
+        CameraControlsAction.EditField(field) => field.label()
+    }
+}
+
+pub fn CameraControlsAction.description(action: CameraControlsAction) -> str {
+    match action {
+        CameraControlsAction.ApplySettings => "Apply the validated draft to the camera."
+        CameraControlsAction.RevertSettings => "Revert camera settings to the applied shadow."
+        CameraControlsAction.DiscardDraft => "Discard draft edits."
+        CameraControlsAction.CancelTransaction => "Cancel the pending camera command."
+        CameraControlsAction.ReconnectCamera => "Reconnect the camera."
+        CameraControlsAction.SavePreset => "Save the camera preset by name."
+        CameraControlsAction.LoadPreset => "Load the camera preset by name."
+        CameraControlsAction.StageDriverDefaults => "Stage driver default values."
+        CameraControlsAction.CheckHotPixels => "Measure a hot-pixel baseline."
+        CameraControlsAction.ApplyHotPixelMask => "Apply the selected ranked hot-pixel candidates."
+        CameraControlsAction.ToggleHotPixelRank(_) => "Select or deselect this hot-pixel candidate."
+        CameraControlsAction.CopyDiagnostics => "Copy redacted camera diagnostics."
+        CameraControlsAction.DismissIssue => "Dismiss this camera issue."
+        CameraControlsAction.EditField(field) => "Edit ${field.label()}."
+    }
+}
+
+pub fn camera_controls_disabled_reason(reason: CameraControlBlockReason) -> ContextUiDisabledReason {
+    match reason {
+        CameraControlBlockReason.SupervisorUnavailable => ContextUiDisabledReason.ControllerUnavailable
+        CameraControlBlockReason.CameraUnknown | CameraControlBlockReason.CameraUnavailable => ContextUiDisabledReason.CameraUnavailable
+        CameraControlBlockReason.WriteAccessUnknown => ContextUiDisabledReason.WriteAccessUnknown
+        CameraControlBlockReason.WriteLocked => ContextUiDisabledReason.WriteLocked
+        CameraControlBlockReason.ValidationFailed { .. } => ContextUiDisabledReason.ValidationPending
+        CameraControlBlockReason.NoPendingChanges => ContextUiDisabledReason.NoPendingChanges
+        CameraControlBlockReason.TransactionPending => ContextUiDisabledReason.TransactionPending
+        CameraControlBlockReason.NoTransaction => ContextUiDisabledReason.NoTransaction
+        CameraControlBlockReason.NoPresetName => ContextUiDisabledReason.NoPresetName
+        CameraControlBlockReason.NoHotPixelBaseline => ContextUiDisabledReason.NoHotPixelBaseline
+        CameraControlBlockReason.NoHotPixelCandidates => ContextUiDisabledReason.NoHotPixelCandidates
+        CameraControlBlockReason.NoHotPixelSelection => ContextUiDisabledReason.NoHotPixelSelection
+        CameraControlBlockReason.SelectionOutOfRange => ContextUiDisabledReason.ValidationPending
+        CameraControlBlockReason.HotPixelMeasurementFailed { .. } => ContextUiDisabledReason.NoHotPixelBaseline
+        CameraControlBlockReason.StaleGeneration => ContextUiDisabledReason.TransactionPending
+        CameraControlBlockReason.Cancelled => ContextUiDisabledReason.NoTransaction
+        CameraControlBlockReason.DiagnosticsUnavailable => ContextUiDisabledReason.NoDiagnosticsAvailable
+    }
+}
+
+@derive(Eq, Show)
+pub struct CameraControlsControlDescriptor {
+    pub key: str
+    pub label: str
+    pub role: ContextUiControlRole
+    pub state: ContextUiControlState
+    pub focus_key: str
+    pub description: str
+    pub action: CameraControlsAction
+    pub min_target_height_pts: f32
+    pub min_target_width_pts: f32
+}
+
+@derive(Eq, Show)
+pub struct CameraControlsRow {
+    pub key: str
+    pub label: str
+    pub value: str
+    pub detail: str
+    pub tone: ContextUiTone
+    pub control: Option<CameraControlsControlDescriptor>
+}
+
+@derive(Eq, Show)
+pub struct CameraControlsSection {
+    pub key: str
+    pub title: str
+    pub detail: str
+    pub rows: Vec<CameraControlsRow>
+}
+
+@derive(Eq, Show)
+pub struct CameraControlsNotice {
+    pub key: str
+    pub severity: ContextUiNoticeSeverity
+    pub title: str
+    pub detail: str
+    pub actions: Vec<CameraControlsControlDescriptor>
+}
+
+@derive(Eq, Show)
+pub struct CameraControlsOutline {
+    pub title: str
+    pub subtitle: str
+    pub focus_key: str
+    pub metrics: ContextUiMetrics
+    pub sections: Vec<CameraControlsSection>
+    pub notices: Vec<CameraControlsNotice>
+}
+
+priv fn camera_controls_control(
+    metrics: ContextUiMetrics,
+    key: str,
+    label: str,
+    role: ContextUiControlRole,
+    state: ContextUiControlState,
+    description: str,
+    action: CameraControlsAction,
+) -> CameraControlsControlDescriptor {
+    CameraControlsControlDescriptor {
+        key: key.clone()
+        label: label.clone()
+        role: role
+        state: state
+        focus_key: action.key()
+        description: description.clone()
+        action: action
+        min_target_height_pts: metrics.min_target_height_pts
+        min_target_width_pts: metrics.min_target_width_pts
+    }
+}
+
+priv fn camera_controls_row(
+    key: str,
+    label: str,
+    value: str,
+    detail: str,
+    tone: ContextUiTone,
+    control: Option<CameraControlsControlDescriptor>,
+) -> CameraControlsRow {
+    CameraControlsRow {
+        key: key.clone()
+        label: label.clone()
+        value: value.clone()
+        detail: detail.clone()
+        tone: tone
+        control: control.clone()
+    }
+}
+
+priv fn camera_controls_section(
+    key: str,
+    title: str,
+    detail: str,
+    rows: Vec<CameraControlsRow>,
+) -> CameraControlsSection {
+    CameraControlsSection {
+        key: key.clone()
+        title: title.clone()
+        detail: detail.clone()
+        rows: rows.clone()
+    }
+}
+
+priv fn camera_controls_operation_state(
+    s: CameraControlsState,
+    operation: CameraControlOperation,
+) -> ContextUiControlState {
+    if s.transaction.is_pending() && !(operation is CameraControlOperation.CopyDiagnostics) {
+        return ContextUiControlState.Disabled(ContextUiDisabledReason.TransactionPending)
+    }
+    match camera_controls_request_precheck(s, operation) {
+        .Some(reason) => ContextUiControlState.Disabled(camera_controls_disabled_reason(reason)),
+        .None => ContextUiControlState.Enabled,
+    }
+}
+
+priv fn camera_controls_action_row(
+    metrics: ContextUiMetrics,
+    key: str,
+    action: CameraControlsAction,
+    state: ContextUiControlState,
+) -> CameraControlsRow {
+    let label = action.label()
+    let description = action.description()
+    let control = camera_controls_control(
+        metrics,
+        key.clone(),
+        label.clone(),
+        ContextUiControlRole.Button,
+        state,
+        description.clone(),
+        action,
+    )
+    CameraControlsRow {
+        key: key.clone()
+        label: label.clone()
+        value: state.label()
+        detail: description.clone()
+        tone: if state.is_disabled() { ContextUiTone.Status } else { ContextUiTone.Neutral }
+        control: .Some(control)
+    }
+}
+
+priv fn camera_controls_field_state(s: CameraControlsState, field: CameraDraftField) -> ContextUiControlState {
+    if s.transaction.is_pending() {
+        return ContextUiControlState.Disabled(ContextUiDisabledReason.TransactionPending)
+    }
+    match field {
+        CameraDraftField.Threshold => match s.draft.threshold {
+            CameraThresholdDraft.NotSet => ContextUiControlState.Enabled
+            CameraThresholdDraft.Value(_) => ContextUiControlState.Selected
+        }
+        CameraDraftField.Bias => match s.draft.bias {
+            CameraBiasDraft.NotSet => ContextUiControlState.Enabled
+            CameraBiasDraft.Value(_) => ContextUiControlState.Selected
+        }
+        CameraDraftField.MaskWords => match s.draft.mask_words {
+            CameraMaskDraft.NotSet => ContextUiControlState.Enabled
+            CameraMaskDraft.Words(_) => ContextUiControlState.Selected
+        }
+        CameraDraftField.Preset => match s.draft.preset {
+            CameraPresetDraft.NotSet => ContextUiControlState.Enabled
+            CameraPresetDraft.Named { .. } => ContextUiControlState.Selected
+        }
+        CameraDraftField.DisplayPolicy => match s.draft.display_policy {
+            CameraDisplayPolicyDraft.NotSet => ContextUiControlState.Enabled
+            CameraDisplayPolicyDraft.Selected(_) => ContextUiControlState.Selected
+        }
+    }
+}
+
+priv fn camera_controls_field_value(draft: CameraControlsDraft, field: CameraDraftField) -> str {
+    match field {
+        CameraDraftField.Threshold => draft.threshold.label()
+        CameraDraftField.Bias => draft.bias.label()
+        CameraDraftField.MaskWords => draft.mask_words.label()
+        CameraDraftField.Preset => draft.preset.label()
+        CameraDraftField.DisplayPolicy => draft.display_policy.label()
+    }
+}
+
+priv fn camera_controls_field_detail(s: CameraControlsState, field: CameraDraftField) -> str {
+    match s.last_issue {
+        .Some(error) if error.field == field => error.detail()
+        _ => match field {
+            CameraDraftField.Threshold => "Sensor threshold value. Unknown when unset."
+            CameraDraftField.Bias => "Sensor bias value. Unknown when unset."
+            CameraDraftField.MaskWords => "Comma-separated 32-bit mask words, for example 0x1f,0x20."
+            CameraDraftField.Preset => "Camera preset name for save or load."
+            CameraDraftField.DisplayPolicy => "Preview display mode, preset and sampling policy."
+        }
+    }
+}
+
+priv fn camera_controls_field_row(
+    s: CameraControlsState,
+    field: CameraDraftField,
+    metrics: ContextUiMetrics,
+) -> CameraControlsRow {
+    let key = "device.field.${field.key()}"
+    let label = field.label()
+    let description = camera_controls_field_detail(s, field)
+    let action = CameraControlsAction.EditField(field)
+    let control = camera_controls_control(
+        metrics,
+        key.clone(),
+        label.clone(),
+        ContextUiControlRole.TextInput,
+        camera_controls_field_state(s, field),
+        description.clone(),
+        action,
+    )
+    let tone = match s.last_issue {
+        .Some(error) if error.field == field => ContextUiTone.Error
+        _ => match field {
+            CameraDraftField.Threshold => if s.draft.threshold is CameraThresholdDraft.NotSet { ContextUiTone.Warning } else { ContextUiTone.Neutral }
+            CameraDraftField.Bias => if s.draft.bias is CameraBiasDraft.NotSet { ContextUiTone.Warning } else { ContextUiTone.Neutral }
+            CameraDraftField.MaskWords => if s.draft.mask_words is CameraMaskDraft.NotSet { ContextUiTone.Warning } else { ContextUiTone.Neutral }
+            CameraDraftField.Preset => if s.draft.preset is CameraPresetDraft.NotSet { ContextUiTone.Warning } else { ContextUiTone.Neutral }
+            CameraDraftField.DisplayPolicy => if s.draft.display_policy is CameraDisplayPolicyDraft.NotSet { ContextUiTone.Warning } else { ContextUiTone.Neutral }
+        }
+    }
+    camera_controls_row(
+        key,
+        label,
+        camera_controls_field_value(s.draft.clone(), field),
+        description,
+        tone,
+        .Some(control),
+    )
+}
+
+priv fn camera_controls_snapshot_rows(
+    prefix: str,
+    title: str,
+    snapshot: CameraReadbackSnapshot,
+    tone: ContextUiTone,
+) -> Vec<CameraControlsRow> {
+    let rows: Vec<CameraControlsRow> = [
+        camera_controls_row(
+            "${prefix}.threshold",
+            "${title}: threshold",
+            snapshot.threshold.label(),
+            "Sensor threshold readback. Unknown is never shown as zero.",
+            if snapshot.threshold is CameraThresholdReadback.Known(_) { ContextUiTone.Neutral } else { tone },
+            .None,
+        ),
+        camera_controls_row(
+            "${prefix}.bias",
+            "${title}: bias",
+            snapshot.bias.label(),
+            "Sensor bias readback. Unknown is never shown as zero.",
+            if snapshot.bias is CameraBiasReadback.Known(_) { ContextUiTone.Neutral } else { tone },
+            .None,
+        ),
+        camera_controls_row(
+            "${prefix}.mask",
+            "${title}: mask words",
+            snapshot.mask_words.label(),
+            "Sensor mask readback.",
+            if snapshot.mask_words is CameraMaskReadback.Known { ContextUiTone.Neutral } else { tone },
+            .None,
+        ),
+        camera_controls_row(
+            "${prefix}.preset",
+            "${title}: preset",
+            snapshot.preset.label(),
+            "Camera preset readback.",
+            if snapshot.preset is CameraPresetReadback.Known { ContextUiTone.Neutral } else { tone },
+            .None,
+        ),
+        camera_controls_row(
+            "${prefix}.display-policy",
+            "${title}: display policy",
+            snapshot.display_policy.label(),
+            "Preview display policy readback.",
+            if snapshot.display_policy is CameraDisplayPolicyReadback.Known { ContextUiTone.Neutral } else { tone },
+            .None,
+        ),
+    ]
+    rows
+}
+
+pub fn camera_controls_outline(s: CameraControlsState, rem: f32) -> CameraControlsOutline {
+    let metrics = context_ui_metrics(rem)
+    let sections: Vec<CameraControlsSection> = []
+
+    let cancel_state: ContextUiControlState = if s.transaction.is_pending() {
+        ContextUiControlState.Enabled
+    } else {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoTransaction)
+    }
+    let action_rows: Vec<CameraControlsRow> = [
+        camera_controls_action_row(
+            metrics,
+            "device-action-apply",
+            CameraControlsAction.ApplySettings,
+            camera_controls_operation_state(s, CameraControlOperation.ApplySettings),
+        ),
+        camera_controls_action_row(
+            metrics,
+            "device-action-revert",
+            CameraControlsAction.RevertSettings,
+            camera_controls_operation_state(s, CameraControlOperation.RevertSettings),
+        ),
+        camera_controls_action_row(
+            metrics,
+            "device-action-discard",
+            CameraControlsAction.DiscardDraft,
+            if s.transaction.is_pending() {
+                ContextUiControlState.Disabled(ContextUiDisabledReason.TransactionPending)
+            } else {
+                ContextUiControlState.Enabled
+            },
+        ),
+        camera_controls_action_row(
+            metrics,
+            "device-action-cancel",
+            CameraControlsAction.CancelTransaction,
+            cancel_state,
+        ),
+        camera_controls_action_row(
+            metrics,
+            "device-action-reconnect",
+            CameraControlsAction.ReconnectCamera,
+            camera_controls_operation_state(s, CameraControlOperation.ReconnectCamera),
+        ),
+        camera_controls_action_row(
+            metrics,
+            "device-action-save-preset",
+            CameraControlsAction.SavePreset,
+            camera_controls_operation_state(s, CameraControlOperation.SavePreset),
+        ),
+        camera_controls_action_row(
+            metrics,
+            "device-action-load-preset",
+            CameraControlsAction.LoadPreset,
+            camera_controls_operation_state(s, CameraControlOperation.LoadPreset),
+        ),
+        camera_controls_action_row(
+            metrics,
+            "device-action-stage-defaults",
+            CameraControlsAction.StageDriverDefaults,
+            camera_controls_operation_state(s, CameraControlOperation.StageDriverDefaults),
+        ),
+        camera_controls_action_row(
+            metrics,
+            "device-action-check-hot-pixels",
+            CameraControlsAction.CheckHotPixels,
+            camera_controls_operation_state(s, CameraControlOperation.CheckHotPixels),
+        ),
+        camera_controls_action_row(
+            metrics,
+            "device-action-apply-hot-pixels",
+            CameraControlsAction.ApplyHotPixelMask,
+            camera_controls_operation_state(s, CameraControlOperation.ApplyHotPixelMask),
+        ),
+        camera_controls_action_row(
+            metrics,
+            "device-action-copy-diagnostics",
+            CameraControlsAction.CopyDiagnostics,
+            camera_controls_operation_state(s, CameraControlOperation.CopyDiagnostics),
+        ),
+    ]
+    sections.push(camera_controls_section(
+        "device-actions",
+        "Camera actions",
+        "Commands fail closed until the device is ready.",
+        action_rows,
+    ))
+
+    let editable_rows: Vec<CameraControlsRow> = [
+        camera_controls_field_row(s, CameraDraftField.Threshold, metrics),
+        camera_controls_field_row(s, CameraDraftField.Bias, metrics),
+        camera_controls_field_row(s, CameraDraftField.MaskWords, metrics),
+        camera_controls_field_row(s, CameraDraftField.Preset, metrics),
+        camera_controls_field_row(s, CameraDraftField.DisplayPolicy, metrics),
+    ]
+    sections.push(camera_controls_section(
+        "device-editable",
+        "Editable camera settings",
+        "Draft values are not hardware state until confirmed by readback.",
+        editable_rows,
+    ))
+
+    let status_rows: Vec<CameraControlsRow> = [
+        camera_controls_row(
+            "device-adapter",
+            "Device adapter",
+            s.adapter.label(),
+            "Hardware adapter availability.",
+            if s.adapter is InteractiveAdapter.Ready { ContextUiTone.Success } else { ContextUiTone.Warning },
+            .None,
+        ),
+        camera_controls_row(
+            "device-camera-state",
+            "Camera state",
+            s.camera_state.label(),
+            "Camera connection state.",
+            if s.camera_state is HardwareState.Ready { ContextUiTone.Success } else { ContextUiTone.Warning },
+            .None,
+        ),
+        camera_controls_row(
+            "device-write-access",
+            "Write access",
+            s.write_access.label(),
+            "Sensor write access. Unknown blocks writes.",
+            if s.write_access is HardwareState.Ready { ContextUiTone.Success } else { ContextUiTone.Warning },
+            .None,
+        ),
+        camera_controls_row(
+            "device-transaction",
+            "Transaction",
+            s.transaction.key(),
+            "Generation-fenced camera command state.",
+            if s.transaction.is_pending() { ContextUiTone.Status } else { ContextUiTone.Status },
+            .None,
+        ),
+        camera_controls_row(
+            "device-generation",
+            "Command generation",
+            "${s.generation}",
+            "Stale completions are rejected by generation.",
+            ContextUiTone.Status,
+            .None,
+        ),
+    ]
+    sections.push(camera_controls_section(
+        "device-status",
+        "Connection and transaction",
+        "Live device state.",
+        status_rows,
+    ))
+
+    let readback_rows: Vec<CameraControlsRow> = []
+    readback_rows.push(camera_controls_row(
+        "device-requested-threshold",
+        "Requested threshold",
+        s.readback.requested.threshold.label(),
+        "Operator draft last requested.",
+        if s.readback.requested.threshold is CameraThresholdDraft.NotSet { ContextUiTone.Status } else { ContextUiTone.Neutral },
+        .None,
+    ))
+    readback_rows.push(camera_controls_row(
+        "device-requested-bias",
+        "Requested bias",
+        s.readback.requested.bias.label(),
+        "Operator draft last requested.",
+        if s.readback.requested.bias is CameraBiasDraft.NotSet { ContextUiTone.Status } else { ContextUiTone.Neutral },
+        .None,
+    ))
+    readback_rows.push(camera_controls_row(
+        "device-requested-mask",
+        "Requested mask words",
+        s.readback.requested.mask_words.label(),
+        "Operator draft last requested.",
+        if s.readback.requested.mask_words is CameraMaskDraft.NotSet { ContextUiTone.Status } else { ContextUiTone.Neutral },
+        .None,
+    ))
+    readback_rows.push(camera_controls_row(
+        "device-requested-preset",
+        "Requested preset",
+        s.readback.requested.preset.label(),
+        "Operator draft last requested.",
+        if s.readback.requested.preset is CameraPresetDraft.NotSet { ContextUiTone.Status } else { ContextUiTone.Neutral },
+        .None,
+    ))
+    readback_rows.push(camera_controls_row(
+        "device-requested-display-policy",
+        "Requested display policy",
+        s.readback.requested.display_policy.label(),
+        "Operator draft last requested.",
+        if s.readback.requested.display_policy is CameraDisplayPolicyDraft.NotSet { ContextUiTone.Status } else { ContextUiTone.Neutral },
+        .None,
+    ))
+    let shadow_rows = camera_controls_snapshot_rows("device-shadow", "Applied shadow", s.readback.applied_shadow, ContextUiTone.Status)
+    let driver_rows = camera_controls_snapshot_rows("device-driver", "Driver response", s.readback.driver_returned, ContextUiTone.Warning)
+    let hardware_rows = camera_controls_snapshot_rows("device-hardware", "Hardware readback", s.readback.hardware_readback, ContextUiTone.Warning)
+    for row in shadow_rows {
+        readback_rows.push(row.clone())
+    }
+    for row in driver_rows {
+        readback_rows.push(row.clone())
+    }
+    for row in hardware_rows {
+        readback_rows.push(row.clone())
+    }
+    sections.push(camera_controls_section(
+        "device-readback",
+        "Readback and configuration provenance",
+        "Requested, shadow, driver and hardware values stay distinct.",
+        readback_rows,
+    ))
+
+    let hot_pixel_rows: Vec<CameraControlsRow> = [
+        camera_controls_row(
+            "device-hot-pixel-status",
+            "Baseline",
+            s.hot_pixel.status.label(),
+            "Hot-pixel baseline status.",
+            match s.hot_pixel.status {
+                CameraHotPixelBaselineStatus.Ready { .. } => ContextUiTone.Success
+                CameraHotPixelBaselineStatus.Failed { .. } | CameraHotPixelBaselineStatus.Cancelled { .. } => ContextUiTone.Warning
+                CameraHotPixelBaselineStatus.Unknown | CameraHotPixelBaselineStatus.Unavailable | CameraHotPixelBaselineStatus.Idle | CameraHotPixelBaselineStatus.Measuring { .. } => ContextUiTone.Status
+            },
+            .None,
+        ),
+        camera_controls_row(
+            "device-hot-pixel-candidates",
+            "Ranked candidates",
+            "${s.hot_pixel.ranked.len()}",
+            "Candidates ranked by observation count.",
+            if s.hot_pixel.ranked.is_empty() { ContextUiTone.Status } else { ContextUiTone.Neutral },
+            .None,
+        ),
+        camera_controls_row(
+            "device-hot-pixel-selected",
+            "Selected candidates",
+            "${s.hot_pixel.selected_ranks.len()}",
+            "Ranks selected for the next mask apply.",
+            if s.hot_pixel.selected_ranks.is_empty() { ContextUiTone.Status } else { ContextUiTone.Neutral },
+            .None,
+        ),
+    ]
+    sections.push(camera_controls_section(
+        "device-hot-pixel",
+        "Hot-pixel baseline",
+        "Candidate ranks are measured, never fabricated.",
+        hot_pixel_rows,
+    ))
+    let ranked_rows: Vec<CameraControlsRow> = []
+    let ranked = s.hot_pixel.ranked.clone()
+    for candidate in ranked {
+        let selected = camera_hot_pixel_selected(s.hot_pixel.clone(), candidate.rank)
+        let action = CameraControlsAction.ToggleHotPixelRank(candidate.rank)
+        let key = "device-hot-pixel-rank-${candidate.rank}"
+        let state: ContextUiControlState = if s.transaction.is_pending() {
+            ContextUiControlState.Disabled(ContextUiDisabledReason.TransactionPending)
+        } else if selected {
+            ContextUiControlState.On
+        } else {
+            ContextUiControlState.Off
+        }
+        let control = camera_controls_control(
+            metrics,
+            key.clone(),
+            action.label(),
+            ContextUiControlRole.Toggle,
+            state,
+            action.description(),
+            action,
+        )
+        ranked_rows.push(camera_controls_row(
+            key,
+            "#${candidate.rank} (${candidate.x}, ${candidate.y})",
+            "${candidate.observations} events · ${if selected { "selected" } else { "not selected" }}",
+            "Ranked hot-pixel candidate.",
+            if selected { ContextUiTone.Status } else { ContextUiTone.Neutral },
+            .Some(control),
+        ))
+    }
+    if !ranked_rows.is_empty() {
+        sections.push(camera_controls_section(
+            "device-hot-pixel-candidates-list",
+            "Ranked hot-pixel candidates",
+            "Toggle candidates to include in the mask.",
+            ranked_rows,
+        ))
+    }
+
+    let diagnostic_rows: Vec<CameraControlsRow> = []
+    let entries = s.diagnostics.clone()
+    for entry in entries {
+        diagnostic_rows.push(camera_controls_row(
+            "device-diagnostic-${entry.category.wire_name()}",
+            entry.title(),
+            entry.display_detail(),
+            entry.recovery(),
+            ContextUiTone.Status,
+            .None,
+        ))
+    }
+    if diagnostic_rows.is_empty() {
+        diagnostic_rows.push(camera_controls_row(
+            "device-diagnostic-empty".clone(),
+            "Diagnostics".clone(),
+            "No diagnostics recorded".clone(),
+            "Camera diagnostics appear here; unknown hardware values stay unknown.".clone(),
+            ContextUiTone.Neutral,
+            .None,
+        ))
+    }
+    sections.push(camera_controls_section(
+        "device-diagnostics",
+        "Diagnostics",
+        "Grouped, redacted camera diagnostics.",
+        diagnostic_rows,
+    ))
+
+    let notices: Vec<CameraControlsNotice> = []
+    match s.last_issue {
+        .Some(error) => {
+            let dismiss = camera_controls_control(
+                metrics,
+                "device-notice-dismiss",
+                "Dismiss",
+                ContextUiControlRole.Button,
+                ContextUiControlState.Enabled,
+                "Dismiss this camera issue.",
+                CameraControlsAction.DismissIssue,
+            )
+            let actions: Vec<CameraControlsControlDescriptor> = [dismiss]
+            notices.push(CameraControlsNotice {
+                key: "device-validation-error".clone()
+                severity: ContextUiNoticeSeverity.Error
+                title: "Camera value rejected".clone()
+                detail: error.detail()
+                actions: actions
+            })
+        }
+        .None => ()
+    }
+    match s.transaction.clone() {
+        CameraTransactionState.Pending { generation, operation } => {
+            let cancel = camera_controls_control(
+                metrics,
+                "device-notice-cancel",
+                "Cancel command",
+                ContextUiControlRole.Button,
+                ContextUiControlState.Enabled,
+                "Cancel this camera command.",
+                CameraControlsAction.CancelTransaction,
+            )
+            let actions: Vec<CameraControlsControlDescriptor> = [cancel]
+            notices.push(CameraControlsNotice {
+                key: "device-transaction-pending".clone()
+                severity: ContextUiNoticeSeverity.Status
+                title: "Camera command in progress".clone()
+                detail: "${operation.label()} (generation ${generation}) is waiting for confirmation."
+                actions: actions
+            })
+        }
+        CameraTransactionState.AwaitingReadback { generation, operation } => {
+            let cancel = camera_controls_control(
+                metrics,
+                "device-notice-cancel",
+                "Cancel command",
+                ContextUiControlRole.Button,
+                ContextUiControlState.Enabled,
+                "Cancel this camera command.",
+                CameraControlsAction.CancelTransaction,
+            )
+            let actions: Vec<CameraControlsControlDescriptor> = [cancel]
+            notices.push(CameraControlsNotice {
+                key: "device-awaiting-readback".clone()
+                severity: ContextUiNoticeSeverity.Advisory
+                title: "Hardware readback pending".clone()
+                detail: "${operation.label()} (generation ${generation}) returned driver values; hardware readback is not confirmed."
+                actions: actions
+            })
+        }
+        CameraTransactionState.Failed { generation, operation, reason } => {
+            let actions: Vec<CameraControlsControlDescriptor> = []
+            notices.push(CameraControlsNotice {
+                key: "device-transaction-failed".clone()
+                severity: ContextUiNoticeSeverity.Error
+                title: "Camera command failed".clone()
+                detail: "${operation.label()} (generation ${generation}): ${reason.message()}"
+                actions: actions
+            })
+        }
+        CameraTransactionState.Cancelled { generation, operation } => {
+            let actions: Vec<CameraControlsControlDescriptor> = []
+            notices.push(CameraControlsNotice {
+                key: "device-transaction-cancelled".clone()
+                severity: ContextUiNoticeSeverity.Advisory
+                title: "Camera command cancelled".clone()
+                detail: "${operation.label()} (generation ${generation}) was cancelled; late results are ignored."
+                actions: actions
+            })
+        }
+        CameraTransactionState.Idle | CameraTransactionState.Confirmed { .. } => ()
+    }
+    if (s.hot_pixel.status is CameraHotPixelBaselineStatus.Failed { .. }) || (s.hot_pixel.status is CameraHotPixelBaselineStatus.Cancelled { .. }) {
+        let retry = camera_controls_control(
+            metrics,
+            "device-notice-retry-hot-pixels",
+            "Check hot pixels",
+            ContextUiControlRole.Button,
+            camera_controls_operation_state(s, CameraControlOperation.CheckHotPixels),
+            "Measure a hot-pixel baseline again.",
+            CameraControlsAction.CheckHotPixels,
+        )
+        let actions: Vec<CameraControlsControlDescriptor> = [retry]
+        notices.push(CameraControlsNotice {
+            key: "device-hot-pixel-failed".clone()
+            severity: ContextUiNoticeSeverity.Advisory
+            title: "Hot-pixel baseline unavailable".clone()
+            detail: s.hot_pixel.status.label()
+            actions: actions
+        })
+    }
+
+    let focus_key: str = match s.last_issue {
+        .Some(error) => CameraControlsAction.EditField(error.field).key()
+        .None => "".clone()
+    }
+    CameraControlsOutline {
+        title: "Camera controls".clone()
+        subtitle: "Typed sensor drafts with fail-closed hardware commands and truthful readback.".clone()
+        focus_key: focus_key
+        metrics: metrics
+        sections: sections
+        notices: notices
+    }
+}
+
+priv fn camera_controls_push_control(mut out: str, control: CameraControlsControlDescriptor) {
+    out.push(control.key)
+    out.push("|")
+    out.push(control.label)
+    out.push("|")
+    out.push(control.role.key())
+    out.push("|")
+    out.push(control.state.label())
+    out.push("|")
+    out.push(control.focus_key)
+    out.push("|")
+    out.push(std.text.fmt_f32_fixed(control.min_target_height_pts, 2u64))
+    out.push("x")
+    out.push(std.text.fmt_f32_fixed(control.min_target_width_pts, 2u64))
+    out.push("|")
+    out.push(control.action.key())
+    out.push("|")
+    out.push(control.description)
+}
+
+pub fn render_camera_controls_outline(move outline: CameraControlsOutline) -> str {
+    let out = ""
+    let metrics = outline.metrics
+    out.push("surface=camera_controls;title=${outline.title};subtitle=${outline.subtitle};focus=${outline.focus_key}\n")
+    out.push("metrics=rem:${std.text.fmt_f32_fixed(metrics.rem_size, 2u64)};target:${std.text.fmt_f32_fixed(metrics.min_target_height_pts, 2u64)}x${std.text.fmt_f32_fixed(metrics.min_target_width_pts, 2u64)};pad:${std.text.fmt_f32_fixed(metrics.pad_x_pts, 2u64)}x${std.text.fmt_f32_fixed(metrics.pad_y_pts, 2u64)};gap:${std.text.fmt_f32_fixed(metrics.section_gap_pts, 2u64)};row_gap:${std.text.fmt_f32_fixed(metrics.row_gap_pts, 2u64)};control_gap:${std.text.fmt_f32_fixed(metrics.control_gap_pts, 2u64)};border:${std.text.fmt_f32_fixed(metrics.border_width_pts, 2u64)};radius:${std.text.fmt_f32_fixed(metrics.radius_pts, 2u64)};focus_ring:${std.text.fmt_f32_fixed(metrics.focus_ring_width_pts, 2u64)};heading:${std.text.fmt_f32_fixed(metrics.heading_font_pts, 2u64)};body:${std.text.fmt_f32_fixed(metrics.body_font_pts, 2u64)};small:${std.text.fmt_f32_fixed(metrics.small_font_pts, 2u64)}\n")
+    let sections = move outline.sections
+    for section in move sections {
+        out.push("section=${section.key};title=${section.title};detail=${section.detail}\n")
+        let rows = move section.rows
+        for row in move rows {
+            out.push("row=${row.key};label=${row.label};value=${row.value};tone=${row.tone.key()};detail=${row.detail};control=")
+            match row.control {
+                .Some(control) => camera_controls_push_control(mut out, control)
+                .None => out.push("none")
+            }
+            out.push("\n")
+        }
+    }
+    let notices = move outline.notices
+    for notice in move notices {
+        out.push("notice=${notice.key};severity=${notice.severity.key()};title=${notice.title};detail=${notice.detail}\n")
+        let actions = move notice.actions
+        for action in move actions {
+            out.push("notice_control=")
+            camera_controls_push_control(mut out, action)
+            out.push("\n")
+        }
+    }
+    out
+}

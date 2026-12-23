@@ -82,8 +82,22 @@ priv struct TReplayUiApp {
     commands: Vec<ReplayUiCommand> = []
 }
 
-priv fn t_replay_ui_draw(s: TReplayUiApp, mut v: ui.View<ReplayUiMsg>) {
+priv fn t_replay_ui_panel(s: TReplayUiApp, mut v: ui.View<ReplayUiMsg>) {
     draw_replay_ui(s.model, ui.Theme.dark(), mut v)
+}
+
+priv fn t_replay_ui_draw(s: TReplayUiApp, mut v: ui.View<ReplayUiMsg>) {
+    v.stack("capture-root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.col("capture-shell", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.col("capture-body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                v.col("replay-surface", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                    v.col("replay-content", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                        t_replay_ui_panel(s, mut v)
+                    })
+                })
+            })
+        })
+    })
 }
 
 priv fn t_replay_ui_on(mut s: TReplayUiApp, move msg: ReplayUiMsg, move cmds: ui.Cmds<ReplayUiMsg>) -> ui.Cmds<ReplayUiMsg> {
@@ -102,15 +116,21 @@ priv fn t_replay_ui_on(mut s: TReplayUiApp, move msg: ReplayUiMsg, move cmds: ui
 }
 
 priv fn t_scroll_host_draw(s: TReplayUiApp, mut v: ui.View<ReplayUiMsg>) {
-    v.col("scroll-host", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-        v.scroll("outer-scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-            draw_replay_ui(s.model, ui.Theme.dark(), mut v)
-            v.spacer("tall-filler", .Fill, .Fixed { pt: 600.0 })
+    v.stack("capture-root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.col("capture-shell", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.scroll("capture-body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                v.col("replay-surface", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                    v.col("replay-content", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                        t_replay_ui_panel(s, mut v)
+                        v.spacer("tall-filler", .Fill, .Fixed { pt: 600.0 })
+                    })
+                })
+            })
         })
     })
 }
 
-priv fn t_rect(w: ui.Scene<ReplayUiMsg>, id: ui.Id) -> ui.Rect {
+priv fn t_rect<SceneMsg>(w: ui.Scene<SceneMsg>, id: ui.Id) -> ui.Rect {
     match w.rect_of(id) {
         .Some(rect) => rect,
         .None => {
@@ -122,6 +142,116 @@ priv fn t_rect(w: ui.Scene<ReplayUiMsg>, id: ui.Id) -> ui.Rect {
 
 priv fn t_abs(value: f32) -> f32 {
     if value < 0.0 { -value } else { value }
+}
+
+priv fn ru_push_string(mut out: Vec<u8>, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+priv fn ru_push_record(mut out: Vec<u8>, opcode: u8, body: Vec<u8>) {
+    out.push_byte(opcode)
+    out.push_u64_le(body.len())
+    out.push_bytes(body.view_of())
+}
+
+priv fn ru_fixture_mcap() -> Vec<u8> fails { RecordingError } {
+    let geometry = RecordingGeometry { width: 8u32, height: 8u32 }
+    let events: Vec<RecordingEvent> = [
+        RecordingEvent { t_us: 100u64, x: 1u16, y: 2u16, on: true },
+        RecordingEvent { t_us: 105u64, x: 3u16, y: 4u16, on: false },
+        RecordingEvent { t_us: 205u64, x: 1u16, y: 2u16, on: false },
+        RecordingEvent { t_us: 20_000u64, x: 5u16, y: 6u16, on: true },
+    ]
+    let triggers: Vec<RecordingTrigger> = [
+        RecordingTrigger { t_us: 104u64, id: 7u8, rising: true },
+    ]
+    let event_payload = encode_recording_events(events.view_of(), geometry)?
+    let trigger_payload = encode_recording_triggers(triggers.view_of())?
+    let inner: Vec<u8> = []
+    let event_message: Vec<u8> = []
+    event_message.push_u16_le(RECORDING_EVENT_CHANNEL_ID)
+    event_message.push_u32_le(0u32)
+    event_message.push_u64_le(1_000u64)
+    event_message.push_u64_le(1_000u64)
+    event_message.push_bytes(event_payload.view_of())
+    ru_push_record(mut inner, 5u8, event_message)
+    let trigger_message: Vec<u8> = []
+    trigger_message.push_u16_le(RECORDING_TRIGGER_CHANNEL_ID)
+    trigger_message.push_u32_le(1u32)
+    trigger_message.push_u64_le(2_000u64)
+    trigger_message.push_u64_le(2_000u64)
+    trigger_message.push_bytes(trigger_payload.view_of())
+    ru_push_record(mut inner, 5u8, trigger_message)
+    let out: Vec<u8> = []
+    out.push_bytes(MCAP_FILE_MAGIC)
+    let header: Vec<u8> = []
+    ru_push_string(mut header, "")
+    ru_push_string(mut header, "replay-ui-workspace-test")
+    ru_push_record(mut out, 1u8, header)
+    let event_schema: Vec<u8> = []
+    event_schema.push_u16_le(RECORDING_EVENT_SCHEMA_ID)
+    ru_push_string(mut event_schema, MCAP_EVENT_SCHEMA_NAME)
+    ru_push_string(mut event_schema, MCAP_MESSAGE_ENCODING)
+    let event_schema_text = "EVB1:dt_us:u32,x:u16,y:u16,polarity:u8,pad:u8;t_start_us:u64"
+    event_schema.push_u32_le(event_schema_text.len().to_u32())
+    event_schema.push_str(event_schema_text)
+    ru_push_record(mut out, 3u8, event_schema)
+    let trigger_schema: Vec<u8> = []
+    trigger_schema.push_u16_le(RECORDING_TRIGGER_SCHEMA_ID)
+    ru_push_string(mut trigger_schema, MCAP_TRIGGER_SCHEMA_NAME)
+    ru_push_string(mut trigger_schema, MCAP_MESSAGE_ENCODING)
+    let trigger_schema_text = "TRG1:t_us:u64,id:u8,rising:u8"
+    trigger_schema.push_u32_le(trigger_schema_text.len().to_u32())
+    trigger_schema.push_str(trigger_schema_text)
+    ru_push_record(mut out, 3u8, trigger_schema)
+    let event_channel: Vec<u8> = []
+    event_channel.push_u16_le(RECORDING_EVENT_CHANNEL_ID)
+    event_channel.push_u16_le(RECORDING_EVENT_SCHEMA_ID)
+    ru_push_string(mut event_channel, MCAP_EVENT_TOPIC)
+    ru_push_string(mut event_channel, MCAP_MESSAGE_ENCODING)
+    event_channel.push_u32_le(0u32)
+    ru_push_record(mut out, 4u8, event_channel)
+    let trigger_channel: Vec<u8> = []
+    trigger_channel.push_u16_le(RECORDING_TRIGGER_CHANNEL_ID)
+    trigger_channel.push_u16_le(RECORDING_TRIGGER_SCHEMA_ID)
+    ru_push_string(mut trigger_channel, MCAP_TRIGGER_TOPIC)
+    ru_push_string(mut trigger_channel, MCAP_MESSAGE_ENCODING)
+    trigger_channel.push_u32_le(0u32)
+    ru_push_record(mut out, 4u8, trigger_channel)
+    let run_stats: Vec<u8> = []
+    let stats_map: Vec<u8> = []
+    ru_push_string(mut stats_map, "sensor_width")
+    ru_push_string(mut stats_map, "8")
+    ru_push_string(mut stats_map, "sensor_height")
+    ru_push_string(mut stats_map, "8")
+    ru_push_string(mut stats_map, "events_total")
+    ru_push_string(mut stats_map, "4")
+    ru_push_string(mut stats_map, "triggers_total")
+    ru_push_string(mut stats_map, "1")
+    ru_push_string(mut run_stats, "run_stats")
+    run_stats.push_u32_le(stats_map.len().to_u32())
+    run_stats.push_bytes(stats_map.view_of())
+    ru_push_record(mut out, 12u8, run_stats)
+    let chunk: Vec<u8> = []
+    chunk.push_u64_le(1_000u64)
+    chunk.push_u64_le(2_000u64)
+    chunk.push_u64_le(inner.len())
+    chunk.push_u32_le(0u32)
+    ru_push_string(mut chunk, "")
+    chunk.push_u64_le(inner.len())
+    chunk.push_bytes(inner.view_of())
+    ru_push_record(mut out, 6u8, chunk)
+    let data_end: Vec<u8> = []
+    data_end.push_u32_le(0u32)
+    ru_push_record(mut out, 15u8, data_end)
+    let footer: Vec<u8> = []
+    footer.push_u64_le(0u64)
+    footer.push_u64_le(0u64)
+    footer.push_u32_le(0u32)
+    ru_push_record(mut out, 2u8, footer)
+    out.push_bytes(MCAP_FILE_MAGIC)
+    out
 }
 
 test "timecode parsing, formatting and inline timecode snapshot preserve validation boundaries" {
@@ -159,15 +289,17 @@ test "transport labels and inline transport snapshot stay icon plus text" {
     assert ReplayUiTransportAction.Pause.visible_label() == "⏸ Pause"
     assert ReplayUiTransportAction.PlayAgain.visible_label() == "↻ Play again"
     assert ReplayUiTransportAction.Step.visible_label() == "⏭ Step"
+    assert ReplayUiTransportAction.StepBackward.visible_label() == "⏮ Step back"
     assert ReplayUiTransportAction.SetIn.visible_label() == "⟦ Set loop start"
     assert ReplayUiTransportAction.SetOut.visible_label() == "⟧ Set loop end"
     assert ReplayUiTransportAction.Play.accessible_label() == "Play"
     assert ReplayUiTransportAction.Pause.accessible_label() == "Pause"
     assert ReplayUiTransportAction.PlayAgain.accessible_label() == "Play again"
     assert ReplayUiTransportAction.Step.accessible_label() == "Step"
+    assert ReplayUiTransportAction.StepBackward.accessible_label() == "Step back"
     assert ReplayUiTransportAction.SetIn.accessible_label() == "Set loop start"
     assert ReplayUiTransportAction.SetOut.accessible_label() == "Set loop end"
-    std.test.expect(replay_ui_transport_labels_snapshot(), "play=▶ Play\npause=⏸ Pause\nplay_again=↻ Play again\nstep=⏭ Step\nset_in=⟦ Set loop start\nset_out=⟧ Set loop end")
+    std.test.expect(replay_ui_transport_labels_snapshot(), "play=▶ Play\npause=⏸ Pause\nplay_again=↻ Play again\nstep=⏭ Step\nstep_back=⏮ Step back\nset_in=⟦ Set loop start\nset_out=⟧ Set loop end")
 }
 
 test "timeline snapshot, truthful states and lifecycle reject invalid transitions" {
@@ -656,9 +788,11 @@ test "replay UI renders scrubber above centered controls with minimum target siz
     assert scrubber.h >= 24.0 && scrubber.h >= rem * REPLAY_UI_SCRUBBER_HEIGHT_REM
     assert primary.h >= 24.0 && primary.h >= rem * REPLAY_UI_MIN_CONTROL_REM
     assert step.h >= 24.0 && step.h >= rem * REPLAY_UI_MIN_CONTROL_REM
-    let group_center = (primary.x + step.x + step.w) * 0.5
+    let primary_center = primary.x + primary.w * 0.5
     let row_center = controls.x + controls.w * 0.5
-    assert t_abs(group_center - row_center) < 1.0
+    assert t_abs(primary_center - row_center) < 1.0
+    let step_back = t_rect(w, replay_ui_step_back_id())
+    assert step_back.h >= 24.0 && step_back.x >= root.x - 0.5
     assert scrubber.x >= root.x - 0.5 && scrubber.x + scrubber.w <= root.x + root.w + 0.5
     assert primary.x >= root.x - 0.5 && step.x + step.w <= root.x + root.w + 0.5
     assert w.rect_of(replay_ui_set_in_id()) is .Some(_)
@@ -740,9 +874,9 @@ test "nested trackpad scrolling over scrubber contains wheel input and scrubs ti
     let sh = ui.Window.headless(ui.tokens.Theme.Dark)
     let text = ui.OutlineText {}
     let _ = w.step_with(app, mut sh, text, t_scroll_host_draw)
-    let outer = ui.key("scroll-host").child("outer-scroll")
-    let nested_root = outer.child("replay-ui")
-    let scrubber = t_rect(w, nested_root.child("replay-transport").child("replay-scrubber").child("action"))
+    let outer = ui.key("capture-root").child("capture-shell").child("capture-body")
+    let nested_root = replay_ui_root_id()
+    let scrubber = t_rect(w, replay_ui_scrubber_action_id())
     assert w.scroll_of(outer) == 0.0
     w.input_with(mut app, ui.Input.Wheel { x: scrubber.x + scrubber.w * 0.5, y: scrubber.y + scrubber.h * 0.5, dy: -40.0, dx: 0.0, precise: true }, t_scroll_host_draw, t_replay_ui_on)
     assert w.scroll_of(outer) == 0.0
@@ -914,4 +1048,381 @@ test "reset request and playback tick intervals follow replay state" {
     assert replay_ui_tick_interval_ms(Option.Some(ReplayUiRate.Normal)) == 10u64
     assert replay_ui_tick_interval_ms(Option.Some(ReplayUiRate.Double)) == 5u64
     assert replay_ui_tick_interval_ms(Option.None) == 10u64
+}
+
+test "step backward pointer drag range and unload emit typed commands" {
+    let model = t_ready_model()
+    let back = replay_ui_update(mut model, ReplayUiMsg.Transport(ReplayUiTransportAction.StepBackward))
+    assert t_first_command(back) == ReplayUiCommand.StepBackward
+    assert model.phase is ReplayUiPhase.Ready
+
+    let down = replay_ui_update(mut model, ReplayUiMsg.TimelinePointerDown { x_pt: 25.0, track_width_pt: 100.0 })
+    assert t_is_seek(t_first_command(down), 500_000u64)
+    assert model.pointer_scrub_active
+    assert model.range_drag == ReplayUiRangeDrag.Dragging { anchor_us: 500_000u64, current_us: 500_000u64 }
+    assert replay_ui_confirm_cursor(mut model, 500_000u64) is .None
+    let moved = replay_ui_update(mut model, ReplayUiMsg.TimelinePointerMove { x_pt: 75.0, track_width_pt: 100.0 })
+    assert t_is_seek(t_first_command(moved), 1_500_000u64)
+    assert model.range_drag == ReplayUiRangeDrag.Dragging { anchor_us: 500_000u64, current_us: 1_500_000u64 }
+    assert replay_ui_confirm_cursor(mut model, 1_500_000u64) is .None
+    let up = replay_ui_update(mut model, ReplayUiMsg.TimelinePointerUp)
+    assert !model.pointer_scrub_active
+    assert model.range_drag == ReplayUiRangeDrag.Idle
+    assert t_first_command(up) == ReplayUiCommand.SetRange { range: ReplayUiRange { start_us: 500_000u64, end_us: 1_500_000u64 } }
+    assert model.range == ReplayUiRangeSelection.None
+
+    let dragged = replay_ui_update(mut model, ReplayUiMsg.TimelinePointerDown { x_pt: 80.0, track_width_pt: 100.0 })
+    assert t_is_seek(t_first_command(dragged), 1_600_000u64)
+    assert replay_ui_confirm_cursor(mut model, 1_600_000u64) is .None
+    let leftward = replay_ui_update(mut model, ReplayUiMsg.TimelinePointerMove { x_pt: 30.0, track_width_pt: 100.0 })
+    assert t_is_seek(t_first_command(leftward), 600_000u64)
+    assert replay_ui_confirm_cursor(mut model, 600_000u64) is .None
+    let released = replay_ui_update(mut model, ReplayUiMsg.TimelinePointerUp)
+    assert t_first_command(released) == ReplayUiCommand.SetRange { range: ReplayUiRange { start_us: 600_000u64, end_us: 1_600_000u64 } }
+    assert replay_ui_confirm_range(mut model, ReplayUiRangeSelection.Loop { range: ReplayUiRange { start_us: 600_000u64, end_us: 1_600_000u64 } })
+
+    let cancelled = replay_ui_update(mut model, ReplayUiMsg.TimelinePointerDown { x_pt: 40.0, track_width_pt: 100.0 })
+    assert t_is_seek(t_first_command(cancelled), 800_000u64)
+    assert replay_ui_confirm_cursor(mut model, 800_000u64) is .None
+    let cancel = replay_ui_update(mut model, ReplayUiMsg.TimelinePointerCancel)
+    assert cancel.commands.len() == 0u64
+    assert model.range_drag == ReplayUiRangeDrag.Idle
+    assert !model.pointer_scrub_active
+
+    assert replay_ui_confirm_cursor(mut model, 2_000_000u64) is .None
+    let at_end = replay_ui_update(mut model, ReplayUiMsg.ScrubStep { forward: true })
+    assert at_end.commands.len() == 0u64
+    let back_one = replay_ui_update(mut model, ReplayUiMsg.ScrubStep { forward: false })
+    assert t_is_seek(t_first_command(back_one), 1_000_000u64)
+    assert replay_ui_confirm_cursor(mut model, 0u64) is .None
+    let at_start = replay_ui_update(mut model, ReplayUiMsg.ScrubStep { forward: false })
+    assert at_start.commands.len() == 0u64
+    let forward_one = replay_ui_update(mut model, ReplayUiMsg.ScrubStep { forward: true })
+    assert t_is_seek(t_first_command(forward_one), 1_000_000u64)
+
+    let unload = replay_ui_update(mut model, ReplayUiMsg.Unload)
+    assert t_first_command(unload) == ReplayUiCommand.Unload
+    assert model.phase is ReplayUiPhase.Ready
+    t_ok_unit(replay_ui_unload(mut model))
+    assert model.phase is ReplayUiPhase.Unavailable
+    assert replay_ui_update(mut model, ReplayUiMsg.Unload).commands.len() == 0u64
+}
+
+test "playback shortcuts gate on loaded replay surface without dialogs or timecode editing" {
+    let st = AppState {}
+    assert !replay_shortcuts_active(st)
+    st.surface = ShellSurface.Replay
+    assert !replay_shortcuts_active(st)
+    st.replay_ui = t_ready_model()
+    assert replay_shortcuts_active(st)
+    let active_input = st.shortcut_input_state()
+    assert active_input.replay_ready && !active_input.timecode_editing && !active_input.dialog_open
+    st.show_notice = true
+    assert !replay_shortcuts_active(st)
+    st.show_notice = false
+    st.replay_ui.timecode_mode = ReplayUiTimecodeMode.Editing
+    assert !replay_shortcuts_active(st)
+    let editing_input = st.shortcut_input_state()
+    assert editing_input.replay_ready && editing_input.timecode_editing
+    st.replay_ui.timecode_mode = ReplayUiTimecodeMode.Viewing
+    st.recording_picker = recording_picker_open_default()
+    assert !replay_shortcuts_active(st)
+    assert st.shortcut_input_state().recording_picker_open
+    st.recording_picker = RecordingPickerState.Closed
+    st.commands.overlay = prophesee_capture.commands.CommandOverlay.Palette
+    assert !replay_shortcuts_active(st)
+    st.commands.overlay = prophesee_capture.commands.CommandOverlay.None
+    st.surface = ShellSurface.Capture
+    assert !replay_shortcuts_active(st)
+    st.surface = ShellSurface.Replay
+    assert replay_shortcuts_active(st)
+}
+
+test "production replay workspace uploads preview and scrubs pointer range and keyboard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("replay_ui_workspace_scrub")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let fixture_path = std.path.join(base.clone(), "fixture.mcap")
+        let fixture_bytes = ru_fixture_mcap()?
+        std.sys.Fs.write(fixture_path.clone(), fixture_bytes)?
+        let env_map = std.sys.EnvMap.from([("HOME", base.clone())])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            provide { ui.WindowHost } {
+                let st = AppState {}
+                assert open_recording_path(mut st, fixture_path.clone()).is_ok()
+                assert st.surface is ShellSurface.Replay
+                assert st.replay_ui.phase is ReplayUiPhase.Ready
+                assert st.pending_replay_upload == Option.Some(1u64)
+                let absent_host = ui.Window.headless(ui.tokens.Theme.Dark)
+                assert upload_pending_replay_frame(mut st, mut absent_host)
+                assert st.pending_replay_upload == Option.Some(1u64)
+                assert st.replay_upload_failed_sequence == Option.Some(1u64)
+                assert st.preview_image.is_none()
+                assert st.show_notice && st.notice == REPLAY_UPLOAD_FAILURE_NOTICE
+                assert !upload_pending_replay_frame(mut st, mut absent_host)
+                assert st.pending_replay_upload == Option.Some(1u64)
+                assert st.show_notice
+                let win = ui.Window.open(1100.0, 800.0, "replay-ui-workspace-scrub", ui.tokens.Theme.Dark, .Headless { scale: .Scale1x })
+                assert win.is_open()
+                defer win.close()
+                assert upload_pending_replay_frame(mut st, mut win)
+                assert st.pending_replay_upload is .None
+                assert st.replay_upload_failed_sequence is .None
+                assert !st.show_notice
+                let slot = ui.ExternalSlot { raw: REPLAY_PREVIEW_SLOT_RAW }
+                assert st.preview_image == ui.ImageId.external(slot)
+
+                let w = ui.Scene.open<Msg>(512u64, 1100.0, 800.0)
+                w.prefer(.Instant)
+                let sh = ui.FakeShell {}
+                let text = ui.OutlineText { advance: 8.5 }
+                let _ = w.step_with(st, mut sh, text, draw)
+                let body = ui.key("capture-root").child("capture-shell").child("capture-body")
+                let content = body.child("replay-surface").child("replay-content")
+                let preview = content.child("preview-pane")
+                assert w.rect_of(body.child("replay-surface")) is .Some(_)
+                assert w.rect_of(preview) is .Some(_)
+                assert w.rect_of(preview.child("preview-viewport").child("preview-empty")) is .None
+                assert w.rect_of(preview.child("preview-viewport").child("preview-image-fit").child("preview-image")) is .Some(_)
+                assert w.rect_of(content.child("replay-ui")) is .Some(_)
+                assert w.rect_of(replay_ui_primary_id()) is .Some(_)
+                assert w.rect_of(replay_ui_scrubber_action_id()) is .Some(_)
+                assert w.rect_of(replay_ui_activity_bars_id()) is .Some(_)
+                assert w.rect_of(replay_ui_timeline_current_time_id()) is .Some(_)
+                assert w.rect_of(replay_ui_timeline_duration_id()) is .Some(_)
+                let scrubber = t_rect(w, replay_ui_scrubber_action_id())
+                assert scrubber.h >= 24.0
+                assert w.scroll_of(content) == 0.0
+                let cursor_before = st.replay_ui.cursor_us
+                w.input_with(mut st, ui.Input.Wheel { x: scrubber.x + scrubber.w * 0.55, y: scrubber.y + scrubber.h * 0.5, dy: -400.0, dx: 0.0, precise: true }, draw, on)
+                assert st.replay_ui.cursor_us > cursor_before
+                let after_wheel = st.replay_ui.cursor_us
+                assert st.preview_sequence == 2u64
+                assert st.pending_replay_upload == Option.Some(2u64)
+                assert w.scroll_of(content) == 0.0
+
+                w.invalidate()
+                let _ = w.step_with(st, mut sh, text, draw)
+                let scrubber_now = t_rect(w, replay_ui_scrubber_action_id())
+                let mid_y = scrubber_now.y + scrubber_now.h * 0.5
+                let click_x = scrubber_now.x + scrubber_now.w * 0.25
+                w.input_with(mut st, ui.Input.Down { x: click_x, y: mid_y }, draw, on)
+                assert st.replay_ui.pointer_scrub_active
+                let click_cursor = st.replay_ui.cursor_us
+                assert click_cursor > cursor_before
+                assert click_cursor < after_wheel
+                w.input_with(mut st, ui.Input.Up { x: click_x, y: mid_y }, draw, on)
+                assert !st.replay_ui.pointer_scrub_active
+
+                let drag_start_x = scrubber_now.x + scrubber_now.w * 0.35
+                let drag_end_x = scrubber_now.x + scrubber_now.w * 0.80
+                w.input_with(mut st, ui.Input.Down { x: drag_start_x, y: mid_y }, draw, on)
+                w.input_with(mut st, ui.Input.Move { x: drag_end_x, y: mid_y }, draw, on)
+                assert st.replay_ui.range_drag is ReplayUiRangeDrag.Dragging { .. }
+                w.input_with(mut st, ui.Input.Up { x: drag_end_x, y: mid_y }, draw, on)
+                assert st.replay_ui.range_drag is ReplayUiRangeDrag.Idle
+                assert !st.replay_ui.pointer_scrub_active
+                let loop_start = match st.replay_ui.range {
+                    ReplayUiRangeSelection.Loop { range } => {
+                        assert range.start_us > 100u64
+                        assert range.end_us < 20_000u64
+                        assert range.start_us < range.end_us
+                        assert st.interactive.replay.range_in == InteractiveReplayTime.At { sensor_time_us: range.start_us }
+                        assert st.interactive.replay.range_out == InteractiveReplayTime.At { sensor_time_us: range.end_us + 1u64 }
+                        match st.runtime.replay_selection {
+                            ReplaySelection.Loaded { range: ReplayRangeSelection.Selected { range: selected }, looping, .. } => {
+                                assert selected.start_sensor_time_us == range.start_us
+                                assert selected.end_sensor_time_us_exclusive == range.end_us + 1u64
+                                assert looping is ReplayLoop.Off
+                            }
+                            _ => assert false,
+                        }
+                        range.start_us
+                    }
+                    _ => {
+                        assert false
+                        0u64
+                    }
+                }
+                assert st.replay_ui.cursor_us >= 10_000u64
+
+                w.invalidate()
+                let _ = w.step_with(st, mut sh, text, draw)
+                w.input_with(mut st, ui.Input.Activate { id: replay_ui_loop_id() }, draw, on)
+                assert st.replay_ui.loop_enabled
+                assert st.interactive.replay.selection is ReplaySelection.Loaded { looping: ReplayLoop.On, .. }
+                w.invalidate()
+                let _ = w.step_with(st, mut sh, text, draw)
+                w.input_with(mut st, ui.Input.Activate { id: replay_ui_primary_id() }, draw, on)
+                assert st.replay_ui.phase is ReplayUiPhase.Playing
+                assert st.runtime.replay is ReplayTransportLifecycle.Playing { generation: 1u64 }
+                let tick_token = st.replay_tick_token
+                st.on(Msg.ReplayTick(tick_token))
+                assert st.replay_ui.phase is ReplayUiPhase.Playing
+                assert st.replay_ui.cursor_us == loop_start
+                assert st.replay_session.cursor_us == loop_start
+                w.invalidate()
+                let _ = w.step_with(st, mut sh, text, draw)
+                w.input_with(mut st, ui.Input.Activate { id: replay_ui_primary_id() }, draw, on)
+                assert st.replay_ui.phase is ReplayUiPhase.Paused
+                assert st.runtime.replay is ReplayTransportLifecycle.Paused { generation: 1u64 }
+
+                w.invalidate()
+                let _ = w.step_with(st, mut sh, text, draw)
+                w.input_with(mut st, ui.Input.Activate { id: replay_ui_clear_range_id() }, draw, on)
+                assert st.replay_ui.range is ReplayUiRangeSelection.None
+                assert !st.replay_ui.loop_enabled
+                assert st.runtime.replay_selection is ReplaySelection.Loaded { range: ReplayRangeSelection.None, looping: ReplayLoop.Off, .. }
+                assert st.interactive.replay.range_in is InteractiveReplayTime.Unknown
+                assert st.interactive.replay.range_out is InteractiveReplayTime.Unknown
+
+                w.invalidate()
+                let _ = w.step_with(st, mut sh, text, draw)
+                w.input_with(mut st, ui.Input.Focus { id: replay_ui_scrubber_action_id() }, draw, on)
+                let _ = w.step_with(st, mut sh, text, draw)
+                assert w.focused() == replay_ui_scrubber_action_id()
+                w.input_with(mut st, ui.Input.Key { key: ui.KeyIn.Right }, draw, on)
+                assert st.replay_ui.cursor_us == 20_000u64
+                w.input_with(mut st, ui.Input.Key { key: ui.KeyIn.Left }, draw, on)
+                assert st.replay_ui.cursor_us == 100u64
+
+                let preview_rect = t_rect(w, preview)
+                w.input_with(mut st, ui.Input.Wheel { x: preview_rect.x + preview_rect.w * 0.5, y: preview_rect.y + preview_rect.h * 0.5, dy: 80.0, dx: 0.0, precise: false }, draw, on)
+                assert w.scroll_of(content) > 0.0
+                assert !st.show_notice
+            }
+        }
+    }
+}
+
+test "production replay workspace edits timecode steps plays unloads reopens and exits focus view" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("replay_ui_workspace_flow")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let fixture_path = std.path.join(base.clone(), "fixture.mcap")
+        let fixture_bytes = ru_fixture_mcap()?
+        std.sys.Fs.write(fixture_path.clone(), fixture_bytes)?
+        let env_map = std.sys.EnvMap.from([("HOME", base.clone())])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            provide { ui.WindowHost } {
+                let st = AppState {}
+                assert open_recording_path(mut st, fixture_path.clone()).is_ok()
+                let win = ui.Window.open(1100.0, 1300.0, "replay-ui-workspace-flow", ui.tokens.Theme.Dark, .Headless { scale: .Scale1x })
+                assert win.is_open()
+                defer win.close()
+                assert upload_pending_replay_frame(mut st, mut win)
+                let slot = ui.ExternalSlot { raw: REPLAY_PREVIEW_SLOT_RAW }
+                assert st.preview_image == ui.ImageId.external(slot)
+
+                let w = ui.Scene.open<Msg>(512u64, 1100.0, 1300.0)
+                w.prefer(.Instant)
+                let sh = ui.FakeShell {}
+                let text = ui.OutlineText { advance: 8.5 }
+                let _ = w.step_with(st, mut sh, text, draw)
+                let body = ui.key("capture-root").child("capture-shell").child("capture-body")
+                let content = body.child("replay-surface").child("replay-content")
+
+                w.input_with(mut st, ui.Input.Activate { id: replay_ui_timecode_button_id() }, draw, on)
+                assert st.replay_ui.timecode_mode == ReplayUiTimecodeMode.Editing
+                let _ = w.step_with(st, mut sh, text, draw)
+                assert w.rect_of(replay_ui_timecode_input_id()) is .Some(_)
+                assert w.focused() == replay_ui_timecode_input_id()
+                w.input_with(mut st, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, on)
+                for c in "00:00.015".chars() {
+                    let code: u32 = c
+                    w.input_with(mut st, ui.Input.Key { key: ui.KeyIn.Char { ch: code } }, draw, on)
+                }
+                w.input_with(mut st, ui.Input.Key { key: ui.KeyIn.Enter }, draw, on)
+                assert st.replay_ui.timecode_mode == ReplayUiTimecodeMode.Viewing
+                assert st.replay_ui.cursor_us == 15_100u64
+                assert st.replay_session.cursor_us == 15_100u64
+                let _ = w.step_with(st, mut sh, text, draw)
+                assert w.focused() == replay_ui_timecode_button_id()
+                assert !st.show_notice
+
+                w.input_with(mut st, ui.Input.Activate { id: replay_ui_timecode_button_id() }, draw, on)
+                let _ = w.step_with(st, mut sh, text, draw)
+                assert w.focused() == replay_ui_timecode_input_id()
+                w.input_with(mut st, ui.Input.Key { key: ui.KeyIn.Escape }, draw, on)
+                assert st.replay_ui.timecode_mode == ReplayUiTimecodeMode.Viewing
+                assert st.replay_ui.cursor_us == 15_100u64
+                let _ = w.step_with(st, mut sh, text, draw)
+                assert w.focused() == replay_ui_timecode_button_id()
+
+                w.input_with(mut st, ui.Input.Activate { id: replay_ui_step_id() }, draw, on)
+                assert st.replay_ui.cursor_us == 20_000u64
+                w.input_with(mut st, ui.Input.Activate { id: replay_ui_step_back_id() }, draw, on)
+                assert st.replay_ui.cursor_us == 205u64
+                assert st.replay_session.cursor_us == 205u64
+
+                w.input_with(mut st, ui.Input.Activate { id: replay_ui_primary_id() }, draw, on)
+                assert st.replay_ui.phase is ReplayUiPhase.Playing
+                assert st.runtime.replay is ReplayTransportLifecycle.Playing { generation: 1u64 }
+                assert st.replay_tick_token > 0u64
+                let tick_token = st.replay_tick_token
+                st.on(Msg.ReplayTick(tick_token))
+                assert st.replay_ui.cursor_us == 10_205u64
+                assert st.replay_session.cursor_us == 10_205u64
+                w.invalidate()
+                let _ = w.step_with(st, mut sh, text, draw)
+                w.input_with(mut st, ui.Input.Activate { id: replay_ui_primary_id() }, draw, on)
+                assert st.replay_ui.phase is ReplayUiPhase.Paused
+                assert st.runtime.replay is ReplayTransportLifecycle.Paused { generation: 1u64 }
+                w.invalidate()
+                let _ = w.step_with(st, mut sh, text, draw)
+                w.input_with(mut st, ui.Input.Activate { id: replay_ui_rate_id(ReplayUiRate.Double) }, draw, on)
+                assert st.replay_ui.rate == Option.Some(ReplayUiRate.Double)
+                assert !st.show_notice
+
+                w.input_with(mut st, ui.Input.Activate { id: replay_ui_unload_id() }, draw, on)
+                assert st.replay_ui.phase is ReplayUiPhase.Unavailable
+                assert st.replay_session.is_unloaded()
+                assert st.runtime.replay is ReplayTransportLifecycle.Unloaded
+                assert st.runtime.replay_selection is ReplaySelection.Empty
+                assert st.surface is ShellSurface.Replay
+                assert st.preview_image.is_none()
+                assert st.pending_replay_upload is .None
+                assert st.replay_rgba.len() == 0u64
+                let _ = w.step_with(st, mut sh, text, draw)
+                assert w.rect_of(content.child("preview-pane").child("preview-viewport").child("preview-empty")) is .Some(_)
+                assert w.rect_of(replay_ui_primary_id()) is .Some(_)
+                let primary_id = replay_ui_primary_id()
+                let .Some(primary_node) = w.a11y.node(primary_id) else { assert false; return }
+                assert (primary_node.flags & ui.DISABLED) != 0u8
+                assert primary_node.value_len > 0u32
+
+                assert open_recording_path(mut st, fixture_path.clone()).is_ok()
+                assert st.replay_ui.phase is ReplayUiPhase.Ready
+                assert st.runtime.replay is ReplayTransportLifecycle.Ready { generation: 2u64 }
+                assert st.replay_generation == 2u64
+                assert st.preview_sequence == 1u64
+                assert st.pending_replay_upload == Option.Some(1u64)
+                assert upload_pending_replay_frame(mut st, mut win)
+                assert st.preview_image == ui.ImageId.external(slot)
+                w.invalidate()
+                let _ = w.step_with(st, mut sh, text, draw)
+                assert w.rect_of(content.child("preview-pane").child("preview-viewport").child("preview-image-fit").child("preview-image")) is .Some(_)
+
+                st.on(Msg.ToggleFocusView)
+                assert st.focus_view
+                w.invalidate()
+                let _ = w.step_with(st, mut sh, text, draw)
+                assert w.rect_of(disarm_shaker_id(true)) is .Some(_)
+                let focus_bar = ui.key("capture-root").child("capture-shell").child("focus-safety-bar")
+                assert w.rect_of(focus_bar.child("focus-heading").child("focus-exit")) is .Some(_)
+                let focus_preview = body.child("preview-pane")
+                assert w.rect_of(focus_preview) is .Some(_)
+                assert w.rect_of(focus_preview.child("preview-viewport").child("preview-image-fit").child("preview-image")) is .Some(_)
+                w.input_with(mut st, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, draw, on)
+                assert !st.focus_view
+                assert st.commands.focus is prophesee_capture.commands.FocusViewMode.Standard
+                w.invalidate()
+                let _ = w.step_with(st, mut sh, text, draw)
+                assert w.rect_of(body.child("replay-surface")) is .Some(_)
+                assert w.rect_of(content.child("preview-pane")) is .Some(_)
+            }
+        }
+    }
 }

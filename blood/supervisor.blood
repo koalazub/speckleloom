@@ -2269,3 +2269,251 @@ pub fn Runtime.complete_exit(
         .Err(error) => .Err(error)
     }
 }
+
+pub const DISARM_WATCHDOG_TIMEOUT_MS: u64 = 2_000u64;
+
+@derive(Copy, Eq)
+pub struct DisarmWatchdog {
+    pub plan: prophesee_capture.safety.DisarmPlan
+    pub deadline_ms: u64
+}
+
+@derive(Copy, Eq)
+pub enum DisarmLifecycleError {
+    InvalidGeneration { generation: u64 }
+    TriggerFailed { generation: u64, cause: prophesee_capture.safety.DisarmFault }
+    TimedOut { generation: u64, deadline_ms: u64, now_ms: u64 }
+    StaleGeneration { expected: u64, received: u64 }
+    InvalidState { state: prophesee_capture.safety.WavegenOutputState }
+    Runtime { error: RuntimeError }
+}
+
+@derive(Copy, Eq)
+pub enum DisarmDeadlineOutcome {
+    Pending { deadline_ms: u64 }
+    TimedOut { generation: u64, deadline_ms: u64, now_ms: u64 }
+}
+
+pub fn disarm_fault_label(fault: prophesee_capture.safety.DisarmFault) -> str {
+    match fault {
+        prophesee_capture.safety.DisarmFault.LinkUnavailable => "link unavailable"
+        prophesee_capture.safety.DisarmFault.OutputStillOn => "output still on"
+        prophesee_capture.safety.DisarmFault.SyncStillOn => "sync still on"
+        prophesee_capture.safety.DisarmFault.InvalidReadback => "invalid readback"
+        prophesee_capture.safety.DisarmFault.CommandFailed => "command failed"
+    }
+}
+
+pub fn DisarmLifecycleError.label(error: DisarmLifecycleError) -> str {
+    match error {
+        DisarmLifecycleError.InvalidGeneration { generation } => "Invalid disarm generation ${generation}"
+        DisarmLifecycleError.TriggerFailed { cause, .. } => "Shaker disarm failed: ${disarm_fault_label(cause)}"
+        DisarmLifecycleError.TimedOut { .. } => "Shaker disarm timed out"
+        DisarmLifecycleError.StaleGeneration { expected, received } => "Stale disarm completion ${received}; expected ${expected}"
+        DisarmLifecycleError.InvalidState { .. } => "Shaker is not pending disarm"
+        DisarmLifecycleError.Runtime { .. } => "Shaker disarm was rejected"
+    }
+}
+
+pub fn DisarmLifecycleError.message(error: DisarmLifecycleError) -> str {
+    match error {
+        DisarmLifecycleError.InvalidGeneration { .. } => {
+            "Retry the shaker disarm command."
+        }
+        DisarmLifecycleError.TriggerFailed { cause, .. } => {
+            "Shaker disarm failed (${disarm_fault_label(cause)}). Turn off the power amplifier and waveform generator output, verify the shaker is de-energized physically, then retry."
+        }
+        DisarmLifecycleError.TimedOut { .. } => {
+            "Shaker disarm timed out. Turn off the power amplifier and waveform generator output, verify the shaker is de-energized physically, then retry."
+        }
+        DisarmLifecycleError.StaleGeneration { .. } => {
+            "Shaker disarm completion was out of date. Verify the amplifier physically before continuing."
+        }
+        DisarmLifecycleError.InvalidState { .. } => {
+            "Shaker output is not pending disarm. Verify the amplifier physically."
+        }
+        DisarmLifecycleError.Runtime { .. } => {
+            "Shaker disarm was rejected. Verify the amplifier physically before continuing."
+        }
+    }
+}
+
+pub fn DisarmLifecycleError.remedy(error: DisarmLifecycleError) -> str {
+    match error {
+        DisarmLifecycleError.InvalidGeneration { .. } => "Try disarming the shaker again.",
+        DisarmLifecycleError.TriggerFailed { .. }
+        | DisarmLifecycleError.TimedOut { .. }
+        | DisarmLifecycleError.StaleGeneration { .. }
+        | DisarmLifecycleError.InvalidState { .. }
+        | DisarmLifecycleError.Runtime { .. } => {
+            "Turn off the power amplifier and waveform generator output, verify the shaker is de-energized physically, then retry."
+        }
+    }
+}
+
+pub fn disarm_outcome_message(outcome: prophesee_capture.safety.DisarmOutcome) -> str {
+    match outcome {
+        prophesee_capture.safety.DisarmOutcome.ConfirmedOff => {
+            "Shaker output off: OUTPut OFF and sync off confirmed by readback."
+        }
+        prophesee_capture.safety.DisarmOutcome.Faulted { cause } => {
+            "Shaker disarm fault (${disarm_fault_label(cause)}). Turn off the power amplifier and waveform generator output, verify the shaker is de-energized physically."
+        }
+    }
+}
+
+pub fn disarm_deadline_message(outcome: DisarmDeadlineOutcome) -> str {
+    match outcome {
+        DisarmDeadlineOutcome.Pending { .. } => {
+            "Shaker disarm is pending. Verify the amplifier physically before exit or source switch."
+        }
+        DisarmDeadlineOutcome.TimedOut { .. } => {
+            "Shaker disarm timed out. Turn off the power amplifier and waveform generator output, verify the shaker is de-energized physically."
+        }
+    }
+}
+
+pub fn Runtime.disarm_failure_message(r: Runtime) -> Option<str> {
+    match r.safety.output {
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOff => .None,
+        prophesee_capture.safety.WavegenOutputState.Unknown => {
+            .Some("Shaker output is unknown. Turn off the power amplifier and waveform generator output and verify the shaker is de-energized physically.".clone())
+        }
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOn => {
+            .Some("Shaker output is on — shaker energized. Disarm and verify the amplifier physically.".clone())
+        }
+        prophesee_capture.safety.WavegenOutputState.DisarmPending { .. } => {
+            .Some("Shaker disarm is pending. Verify the amplifier physically before exit or source switch.".clone())
+        }
+        prophesee_capture.safety.WavegenOutputState.Faulted { cause } => {
+            let text = "Shaker disarm fault (${disarm_fault_label(cause)}). Turn off the power amplifier and waveform generator output, verify the shaker is de-energized physically."
+            .Some(text)
+        }
+    }
+}
+
+pub fn Runtime.quit_blocked_message(r: Runtime) -> Option<str> {
+    r.disarm_failure_message()
+}
+
+priv fn supervisor_map_disarm_error(
+    error: RuntimeError,
+    generation: u64,
+) -> DisarmLifecycleError {
+    match error {
+        RuntimeError.StaleDisarmGeneration { expected, received } => {
+            DisarmLifecycleError.StaleGeneration { expected, received }
+        }
+        RuntimeError.InvalidSafetyTransition { state } => {
+            DisarmLifecycleError.InvalidState { state }
+        }
+        RuntimeError.DisarmFault { cause } => {
+            DisarmLifecycleError.TriggerFailed { generation, cause }
+        }
+        RuntimeError.InvalidGeneration { received } => {
+            DisarmLifecycleError.InvalidGeneration { generation: received }
+        }
+        _ => DisarmLifecycleError.Runtime { error }
+    }
+}
+
+pub fn Runtime.complete_disarm_checked(
+    mut r: Runtime,
+    generation: u64,
+    readback: prophesee_capture.safety.DisarmReadback,
+) -> Result<prophesee_capture.safety.DisarmOutcome, DisarmLifecycleError> {
+    if generation == 0u64 {
+        return .Err(DisarmLifecycleError.InvalidGeneration { generation })
+    }
+    match r.complete_disarm(generation, readback) {
+        .Ok(outcome) => .Ok(outcome)
+        .Err(error) => .Err(supervisor_map_disarm_error(error, generation))
+    }
+}
+
+pub fn Runtime.fail_disarm_checked(
+    mut r: Runtime,
+    generation: u64,
+    cause: prophesee_capture.safety.DisarmFault,
+) -> Result<(), DisarmLifecycleError> {
+    if generation == 0u64 {
+        return .Err(DisarmLifecycleError.InvalidGeneration { generation })
+    }
+    match r.fail_disarm(generation, cause) {
+        .Ok(()) => .Ok(())
+        .Err(error) => .Err(supervisor_map_disarm_error(error, generation))
+    }
+}
+
+pub fn Runtime.complete_exit_checked(
+    mut r: Runtime,
+    generation: u64,
+    readback: prophesee_capture.safety.DisarmReadback,
+) -> Result<(), DisarmLifecycleError> {
+    if generation == 0u64 {
+        return .Err(DisarmLifecycleError.InvalidGeneration { generation })
+    }
+    match r.complete_exit(generation, readback) {
+        .Ok(()) => .Ok(())
+        .Err(error) => .Err(supervisor_map_disarm_error(error, generation))
+    }
+}
+
+pub fn Runtime.begin_disarm_watchdog(
+    mut r: Runtime,
+    trigger: prophesee_capture.safety.DisarmTrigger,
+    now_ms: u64,
+) -> DisarmWatchdog {
+    let plan = r.request_exit(trigger)
+    DisarmWatchdog {
+        plan
+        deadline_ms: std.u64.saturating_add(now_ms, DISARM_WATCHDOG_TIMEOUT_MS)
+    }
+}
+
+pub fn Runtime.complete_disarm_watchdog(
+    mut r: Runtime,
+    watchdog: DisarmWatchdog,
+    readback: prophesee_capture.safety.DisarmReadback,
+    now_ms: u64,
+) -> Result<prophesee_capture.safety.DisarmOutcome, DisarmLifecycleError> {
+    if now_ms >= watchdog.deadline_ms {
+        match r.fail_disarm_checked(
+            watchdog.plan.generation,
+            prophesee_capture.safety.DisarmFault.CommandFailed,
+        ) {
+            .Ok(()) => {}
+            .Err(error) => return .Err(error),
+        }
+        return .Err(DisarmLifecycleError.TimedOut {
+            generation: watchdog.plan.generation
+            deadline_ms: watchdog.deadline_ms
+            now_ms
+        })
+    }
+    r.complete_disarm_checked(watchdog.plan.generation, readback)
+}
+
+pub fn Runtime.expire_disarm_watchdog(
+    mut r: Runtime,
+    watchdog: DisarmWatchdog,
+    now_ms: u64,
+) -> Result<DisarmDeadlineOutcome, DisarmLifecycleError> {
+    if now_ms < watchdog.deadline_ms {
+        return .Ok(DisarmDeadlineOutcome.Pending {
+            deadline_ms: watchdog.deadline_ms
+        })
+    }
+    match r.fail_disarm_checked(
+        watchdog.plan.generation,
+        prophesee_capture.safety.DisarmFault.CommandFailed,
+    ) {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error),
+    }
+    .Ok(DisarmDeadlineOutcome.TimedOut {
+        generation: watchdog.plan.generation
+        deadline_ms: watchdog.deadline_ms
+        now_ms
+    })
+}

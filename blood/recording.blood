@@ -767,3 +767,186 @@ pub fn RecordingMcapWriter.finish(move w: RecordingMcapWriter) -> std.bytes.Byte
     out.push_bytes(MCAP_MAGIC)
     out
 }
+
+pub const MAX_RECORDING_FILENAME_BYTES: u64 = 128u64;
+
+@derive(Copy, Eq)
+pub enum RecordingFilenameError {
+    Empty
+    TooLong { bytes: u64, limit: u64 }
+    ContainsControl
+    ContainsPathSeparator
+    ReservedName
+}
+
+pub fn RecordingFilenameError.label(error: RecordingFilenameError) -> str {
+    match error {
+        RecordingFilenameError.Empty => "Enter a recording filename"
+        RecordingFilenameError.TooLong { bytes, limit } => "Filename is ${bytes} bytes; limit is ${limit} bytes"
+        RecordingFilenameError.ContainsControl => "Filename cannot contain control characters"
+        RecordingFilenameError.ContainsPathSeparator => "Filename cannot contain path separators"
+        RecordingFilenameError.ReservedName => "Choose a different filename"
+    }
+}
+
+pub fn RecordingFilenameError.remedy(error: RecordingFilenameError) -> str {
+    match error {
+        RecordingFilenameError.Empty => "Enter a name for the recording file."
+        RecordingFilenameError.TooLong { limit, .. } => "Shorten the filename below ${limit} bytes."
+        RecordingFilenameError.ContainsControl => "Remove control characters from the filename."
+        RecordingFilenameError.ContainsPathSeparator => "Remove slashes and colons from the filename."
+        RecordingFilenameError.ReservedName => "Choose a name other than . or .."
+    }
+}
+
+priv fn recording_filename_has_control(text: str) -> bool {
+    for code in text.chars() {
+        if code < 32u32 || code == 127u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn recording_filename_has_separator(text: str) -> bool {
+    for code in text.chars() {
+        if code == 47u32 || code == 92u32 || code == 58u32 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn validate_recording_filename(input: str) -> Result<str, RecordingFilenameError> {
+    let trimmed = input.trim()
+    if trimmed.len() == 0u64 {
+        return .Err(RecordingFilenameError.Empty)
+    }
+    let lower = std.text.lower(trimmed)
+    let base_raw = if lower.ends_with(".mcap") {
+        if trimmed.len() <= 5u64 {
+            return .Err(RecordingFilenameError.Empty)
+        }
+        let cut = trimmed.len() - 5u64
+        let end = trimmed.floor_char_boundary(cut)
+        trimmed[0..end].clone()
+    } else {
+        trimmed.clone()
+    }
+    let base = base_raw.trim()
+    if base.len() == 0u64 {
+        return .Err(RecordingFilenameError.Empty)
+    }
+    if base == "." || base == ".." {
+        return .Err(RecordingFilenameError.ReservedName)
+    }
+    if recording_filename_has_control(base) {
+        return .Err(RecordingFilenameError.ContainsControl)
+    }
+    if recording_filename_has_separator(base) {
+        return .Err(RecordingFilenameError.ContainsPathSeparator)
+    }
+    let total = base.len() + 5u64
+    if total > MAX_RECORDING_FILENAME_BYTES {
+        return .Err(RecordingFilenameError.TooLong {
+            bytes: total
+            limit: MAX_RECORDING_FILENAME_BYTES
+        })
+    }
+    let out = ""
+    out.push(base)
+    out.push(".mcap")
+    .Ok(out)
+}
+
+@derive(Eq)
+pub struct RecordingFilenameState {
+    pub saved: str = ""
+    pub draft: str = ""
+    pub editing: bool = false
+    pub error: Option<RecordingFilenameError> = Option.None
+}
+
+pub fn RecordingFilenameState.from_saved(name: str) -> Result<RecordingFilenameState, RecordingFilenameError> {
+    let normalized = validate_recording_filename(name)?
+    .Ok(RecordingFilenameState {
+        saved: normalized.clone()
+        draft: normalized
+        editing: false
+        error: Option.None
+    })
+}
+
+pub fn RecordingFilenameState.is_set(state: RecordingFilenameState) -> bool {
+    match validate_recording_filename(state.saved) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+pub fn RecordingFilenameState.display_name(state: RecordingFilenameState) -> str {
+    match validate_recording_filename(state.saved) {
+        .Ok(normalized) => normalized
+        .Err(_) => "Not set"
+    }
+}
+
+pub fn RecordingFilenameState.field_text(state: RecordingFilenameState) -> str {
+    if state.editing {
+        state.draft.clone()
+    } else {
+        state.saved.clone()
+    }
+}
+
+pub fn RecordingFilenameState.begin_edit(mut state: RecordingFilenameState) {
+    state.editing = true
+    state.draft = if state.saved.len() > 0u64 {
+        state.saved.clone()
+    } else {
+        ""
+    }
+    state.error = Option.None
+}
+
+pub fn RecordingFilenameState.set_draft(mut state: RecordingFilenameState, text: str) {
+    state.editing = true
+    state.draft = text.clone()
+    state.error = Option.None
+}
+
+pub fn RecordingFilenameState.commit_edit(mut state: RecordingFilenameState) -> Result<str, RecordingFilenameError> {
+    match validate_recording_filename(state.draft) {
+        .Ok(normalized) => {
+            state.saved = normalized.clone()
+            state.draft = normalized.clone()
+            state.editing = false
+            state.error = Option.None
+            .Ok(normalized)
+        }
+        .Err(error) => {
+            state.error = Option.Some(error)
+            .Err(error)
+        }
+    }
+}
+
+pub fn RecordingFilenameState.cancel_edit(mut state: RecordingFilenameState) {
+    state.draft = state.saved.clone()
+    state.editing = false
+    state.error = Option.None
+}
+
+pub fn RecordingFilenameState.error_label(state: RecordingFilenameState) -> str {
+    match state.error {
+        Option.Some(error) => error.label(),
+        Option.None => ""
+    }
+}
+
+pub fn RecordingFilenameState.error_remedy(state: RecordingFilenameState) -> str {
+    match state.error {
+        Option.Some(error) => error.remedy(),
+        Option.None => ""
+    }
+}

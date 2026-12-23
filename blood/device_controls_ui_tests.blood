@@ -1,0 +1,641 @@
+namespace prophesee_capture
+
+priv fn camera_ui_test_find_control(
+    outline: CameraControlsOutline,
+    action_key: str,
+) -> Option<CameraControlsControlDescriptor> {
+    let sections = outline.sections.clone()
+    for section in sections {
+        let rows = section.rows.clone()
+        for row in rows {
+            match row.control.clone() {
+                .Some(control) => {
+                    if control.action.key() == action_key {
+                        return .Some(control.clone())
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    let notices = outline.notices.clone()
+    for notice in notices {
+        let actions = notice.actions.clone()
+        for action in actions {
+            if action.action.key() == action_key {
+                return .Some(action.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn camera_ui_test_row_value(outline: CameraControlsOutline, row_key: str) -> Option<str> {
+    let sections = outline.sections.clone()
+    for section in sections {
+        let rows = section.rows.clone()
+        for row in rows {
+            if row.key == row_key {
+                return .Some(row.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn camera_ui_test_ready_state() -> CameraControlsState {
+    let state = CameraControlsState.new()
+    state.adapter = InteractiveAdapter.Ready
+    state.camera_state = HardwareState.Ready
+    state.write_access = HardwareState.Ready
+    state
+}
+
+priv fn camera_ui_test_stage_complete_draft(mut state: CameraControlsState) -> () {
+    assert state.stage_threshold_text("512").kind is CameraControlsOutcomeKind.Staged
+    assert state.stage_bias_text("-128").kind is CameraControlsOutcomeKind.Staged
+    assert state.stage_mask_text("0x1f, 0x20").kind is CameraControlsOutcomeKind.Staged
+    assert state.stage_preset_text("bench trial").kind is CameraControlsOutcomeKind.Staged
+    let policy = CameraDisplayPolicy {
+        sampling_policy: VisualizationSamplingPolicy.FixedRate
+        display_mode: DisplayMode.Automatic
+        display_preset: DisplayPreset.Detail
+    }
+    assert state.stage_display_policy(policy).kind is CameraControlsOutcomeKind.Staged
+}
+
+priv fn camera_ui_test_known_snapshot() -> CameraReadbackSnapshot {
+    CameraReadbackSnapshot {
+        threshold: CameraThresholdReadback.Known(512u64)
+        bias: CameraBiasReadback.Known(-128i64)
+        mask_words: CameraMaskReadback.Known { words: [31u32, 32u32] }
+        preset: CameraPresetReadback.Known { name: "bench trial".clone() }
+        display_policy: CameraDisplayPolicyReadback.Known(CameraDisplayPolicy {
+            sampling_policy: VisualizationSamplingPolicy.FixedRate
+            display_mode: DisplayMode.Automatic
+            display_preset: DisplayPreset.Detail
+        })
+    }
+}
+
+priv fn camera_ui_test_check_controls(outline: CameraControlsOutline) -> u64 {
+    let count = 0u64
+    let sections = outline.sections.clone()
+    for section in sections {
+        let rows = section.rows.clone()
+        for row in rows {
+            match row.control {
+                .Some(control) => {
+                    count += 1u64
+                    assert control.key.len() > 0u64
+                    assert control.label.len() > 0u64
+                    assert control.description.len() > 0u64
+                    assert control.focus_key == control.action.key()
+                    assert control.min_target_height_pts >= 24.0
+                    assert control.min_target_width_pts > 0.0
+                }
+                .None => ()
+            }
+        }
+    }
+    let notices = outline.notices.clone()
+    for notice in notices {
+        let actions = notice.actions.clone()
+        for action in actions {
+            count += 1u64
+            assert action.focus_key == action.action.key()
+            assert action.min_target_height_pts >= 24.0
+        }
+    }
+    count
+}
+
+test "camera controls parse typed drafts and reject invalid input truthfully" {
+    match parse_camera_threshold_text(" 512 ") {
+        .Ok(value) => assert value is .Value(512u64),
+        .Err(_) => assert false,
+    }
+    match parse_camera_threshold_text("65536") {
+        .Err(error) => {
+            assert error.field is CameraDraftField.Threshold
+            assert error.kind is CameraDraftErrorKind.OutOfRange
+        }
+        .Ok(_) => assert false,
+    }
+    match parse_camera_threshold_text("-1") {
+        .Err(error) => assert error.kind is CameraDraftErrorKind.InvalidInteger,
+        .Ok(_) => assert false,
+    }
+    match parse_camera_threshold_text("   ") {
+        .Err(error) => assert error.kind is CameraDraftErrorKind.EmptyValue,
+        .Ok(_) => assert false,
+    }
+    match parse_camera_bias_text("-128") {
+        .Ok(value) => assert value is .Value(-128i64),
+        .Err(_) => assert false,
+    }
+    match parse_camera_bias_text("40000") {
+        .Err(error) => assert error.kind is CameraDraftErrorKind.OutOfRange,
+        .Ok(_) => assert false,
+    }
+    match parse_camera_bias_text("nope") {
+        .Err(error) => assert error.kind is CameraDraftErrorKind.InvalidInteger,
+        .Ok(_) => assert false,
+    }
+    match parse_camera_mask_text("0x1f, 0x20, 7") {
+        .Ok(value) => match value {
+            CameraMaskDraft.Words(words) => {
+                assert words.len() == 3u64
+                assert words.get_cloned(0u64) == .Some(31u32)
+                assert words.get_cloned(1u64) == .Some(32u32)
+                assert words.get_cloned(2u64) == .Some(7u32)
+            }
+            CameraMaskDraft.NotSet => assert false
+        }
+        .Err(_) => assert false,
+    }
+    match parse_camera_mask_text("1,1") {
+        .Err(error) => assert error.kind is CameraDraftErrorKind.DuplicateWord,
+        .Ok(_) => assert false,
+    }
+    match parse_camera_mask_text("1,,2") {
+        .Err(error) => assert error.kind is CameraDraftErrorKind.EmptyValue,
+        .Ok(_) => assert false,
+    }
+    match parse_camera_mask_text("0x100000000") {
+        .Err(error) => assert error.kind is CameraDraftErrorKind.InvalidInteger,
+        .Ok(_) => assert false,
+    }
+    let many_text = ""
+    for index in 0..(CAMERA_MASK_WORD_LIMIT + 1u64) {
+        if index > 0u64 {
+            many_text.push(",")
+        }
+        many_text.push("${index + 1u64}")
+    }
+    match parse_camera_mask_text(many_text) {
+        .Err(error) => assert error.kind is CameraDraftErrorKind.TooManyWords,
+        .Ok(_) => assert false,
+    }
+    match parse_camera_preset_text(" trial one ") {
+        .Ok(value) => match value {
+            CameraPresetDraft.Named { name } => assert name == "trial one",
+            CameraPresetDraft.NotSet => assert false
+        }
+        .Err(_) => assert false,
+    }
+    match parse_camera_preset_text("   ") {
+        .Err(error) => assert error.kind is CameraDraftErrorKind.NameEmpty,
+        .Ok(_) => assert false,
+    }
+    match parse_camera_preset_text("bad\nname") {
+        .Err(error) => assert error.kind is CameraDraftErrorKind.NameControl,
+        .Ok(_) => assert false,
+    }
+    let long_name = ""
+    for _ in 0..(CAMERA_PRESET_NAME_MAX_BYTES + 1u64) {
+        long_name.push("a")
+    }
+    match parse_camera_preset_text(long_name) {
+        .Err(error) => assert error.kind is CameraDraftErrorKind.NameTooLong,
+        .Ok(_) => assert false,
+    }
+
+    let empty = CameraControlsDraft.empty()
+    match camera_controls_validate_draft(empty) {
+        .Some(error) => {
+            assert error.field is CameraDraftField.Threshold
+            assert error.kind is CameraDraftErrorKind.NotSet
+        }
+        .None => assert false,
+    }
+    match camera_controls_validate_preset(empty) {
+        .Some(error) => {
+            assert error.field is CameraDraftField.Preset
+            assert error.kind is CameraDraftErrorKind.NotSet
+        }
+        .None => assert false,
+    }
+    assert CameraThresholdDraft.Value(7u64).label() == "7"
+    assert CameraBiasDraft.Value(-7i64).label() == "-7"
+    assert CameraMaskDraft.NotSet.label() == "Not set"
+    assert CameraPresetDraft.NotSet.label() == "Not set"
+    assert CameraDisplayPolicyDraft.NotSet.label() == "Not set"
+    assert CameraDisplayPolicy.default().label().contains("manual")
+    assert CameraThresholdReadback.Unknown.label() == "Unknown"
+    assert CameraThresholdReadback.Unavailable.label() == "Unavailable"
+    assert CameraBiasReadback.Unknown.label() == "Unknown"
+    assert CameraMaskReadback.Known { words: [31u32, 32u32] }.label() == "31 32"
+    assert CameraPresetReadback.Known { name: "p".clone() }.label() == "p"
+    assert CameraDisplayPolicyReadback.Unavailable.label() == "Unavailable"
+    assert CameraHotPixelError.Cancelled.label().contains("cancelled")
+    assert CameraControlOperation.ReconnectCamera.key() == "reconnect_camera"
+    assert CameraControlOperation.CopyDiagnostics.label() == "Copy diagnostics"
+    assert CameraControlBlockReason.NoHotPixelSelection.label().contains("hot-pixel")
+    assert CameraControlsAction.CopyDiagnostics.key() == "device.copy-diagnostics"
+    assert CameraControlsAction.CopyDiagnostics.label() == "Copy diagnostics"
+    assert CameraControlsAction.EditField(CameraDraftField.Threshold).key() == "device.field.threshold"
+}
+
+test "camera controls drafts fail closed and transaction cancellation fences late results" {
+    let state = CameraControlsState.new()
+    assert state.adapter is InteractiveAdapter.Unwired
+    assert state.camera_state is HardwareState.Unknown
+    assert state.write_access is HardwareState.Unavailable
+    let empty_apply = state.apply_settings()
+    assert empty_apply.kind is CameraControlsOutcomeKind.ValidationRejected
+    match empty_apply.validation {
+        .Some(error) => assert error.field is CameraDraftField.Threshold,
+        .None => assert false,
+    }
+    assert state.transaction is CameraTransactionState.Idle
+
+    camera_ui_test_stage_complete_draft(mut state)
+    let before_bad_bias = state.draft.bias
+    let bad_bias = state.stage_bias_text("not-an-integer")
+    assert bad_bias.kind is CameraControlsOutcomeKind.ValidationRejected
+    assert state.draft.bias == before_bad_bias
+    match state.last_issue {
+        .Some(error) => {
+            assert error.field is CameraDraftField.Bias
+            assert error.kind is CameraDraftErrorKind.InvalidInteger
+        }
+        .None => assert false,
+    }
+    assert state.stage_threshold_text("513").kind is CameraControlsOutcomeKind.Staged
+    assert state.last_issue.is_none()
+
+    let unwired = state.apply_settings()
+    assert unwired.kind is CameraControlsOutcomeKind.Blocked
+    assert unwired.blocked == .Some(CameraControlBlockReason.SupervisorUnavailable)
+    assert unwired.command.is_none()
+    assert state.transaction is CameraTransactionState.Idle
+
+    state.adapter = InteractiveAdapter.Ready
+    state.camera_state = HardwareState.Unknown
+    let camera_unknown = state.apply_settings()
+    assert camera_unknown.blocked == .Some(CameraControlBlockReason.CameraUnknown)
+    state.camera_state = HardwareState.Ready
+    state.write_access = HardwareState.Unknown
+    let write_unknown = state.apply_settings()
+    assert write_unknown.blocked == .Some(CameraControlBlockReason.WriteAccessUnknown)
+    state.write_access = HardwareState.Unavailable
+    let write_locked = state.apply_settings()
+    assert write_locked.blocked == .Some(CameraControlBlockReason.WriteLocked)
+    state.write_access = HardwareState.Ready
+
+    let requested = state.apply_settings()
+    assert requested.kind is CameraControlsOutcomeKind.Requested
+    assert requested.generation == 1u64
+    assert requested.operation == .Some(CameraControlOperation.ApplySettings)
+    match requested.command.clone() {
+        .Some(command) => {
+            assert command.operation() is CameraControlOperation.ApplySettings
+            assert camera_control_command_hardware_request(command) is InteractiveHardwareRequest.ApplyCameraSettings
+        }
+        .None => assert false,
+    }
+    assert state.generation == 1u64
+    assert state.transaction is CameraTransactionState.Pending {
+        generation: 1u64
+        operation: CameraControlOperation.ApplySettings
+    }
+    assert camera_controls_draft_equal(state.readback.requested.clone(), state.draft.clone())
+    assert state.stage_threshold_text("600").kind is CameraControlsOutcomeKind.Blocked
+    assert state.toggle_hot_pixel_rank(1u64).blocked == .Some(CameraControlBlockReason.TransactionPending)
+
+    let cancelled = state.cancel_transaction()
+    assert cancelled.kind is CameraControlsOutcomeKind.Cancelled
+    assert cancelled.generation == 1u64
+    assert state.transaction is CameraTransactionState.Cancelled {
+        generation: 1u64
+        operation: CameraControlOperation.ApplySettings
+    }
+    assert state.generation == 2u64
+    let late = state.complete_transaction(1u64, CameraTransactionResult.Confirmed { snapshot: camera_ui_test_known_snapshot() })
+    assert late.kind is CameraControlsOutcomeKind.StaleGeneration
+    assert state.readback.hardware_readback.threshold is CameraThresholdReadback.Unknown
+    let cancel_again = state.cancel_transaction()
+    assert cancel_again.kind is CameraControlsOutcomeKind.NoChange
+
+    let requested_again = state.apply_settings()
+    assert requested_again.kind is CameraControlsOutcomeKind.Requested
+    assert requested_again.generation == 3u64
+
+    let restored = state.discard_draft()
+    assert restored.kind is CameraControlsOutcomeKind.Blocked
+    state.cancel_transaction()
+    assert state.discard_draft().kind is CameraControlsOutcomeKind.Reverted
+    assert camera_controls_draft_equal(state.draft.clone(), state.committed.clone())
+}
+
+test "camera controls apply readback reconnect presets and diagnostics stay truthful" {
+    let state = camera_ui_test_ready_state()
+    camera_ui_test_stage_complete_draft(mut state)
+
+    let reconnect = state.request(CameraControlOperation.ReconnectCamera)
+    assert reconnect.kind is CameraControlsOutcomeKind.Requested
+    assert reconnect.generation == 1u64
+    assert state.request(CameraControlOperation.ReconnectCamera).blocked == .Some(CameraControlBlockReason.TransactionPending)
+    let reconnected = state.complete_transaction(1u64, CameraTransactionResult.Confirmed {
+        snapshot: CameraReadbackSnapshot.unknown()
+    })
+    assert reconnected.kind is CameraControlsOutcomeKind.Confirmed
+    assert state.transaction is CameraTransactionState.Confirmed {
+        generation: 1u64
+        operation: CameraControlOperation.ReconnectCamera
+    }
+
+    let requested = state.apply_settings()
+    assert requested.kind is CameraControlsOutcomeKind.Requested
+    let generation = requested.generation
+    let driver_snapshot = camera_ui_test_known_snapshot()
+    let driver_returned = state.complete_transaction(generation, CameraTransactionResult.DriverReturned {
+        snapshot: driver_snapshot.clone()
+    })
+    assert driver_returned.kind is CameraControlsOutcomeKind.DriverReturned
+    match state.transaction.clone() {
+        CameraTransactionState.AwaitingReadback { generation: awaiting_generation, operation } => {
+            assert awaiting_generation == generation
+            assert operation is CameraControlOperation.ApplySettings
+        }
+        _ => assert false,
+    }
+    assert state.readback.driver_returned.threshold is CameraThresholdReadback.Known(512u64)
+    assert state.readback.hardware_readback.threshold is CameraThresholdReadback.Unknown
+    assert state.committed.threshold is CameraThresholdDraft.NotSet
+    assert state.committed.bias is CameraBiasDraft.NotSet
+    assert state.committed.mask_words is CameraMaskDraft.NotSet
+    assert state.committed.preset is CameraPresetDraft.NotSet
+    assert state.committed.display_policy is CameraDisplayPolicyDraft.NotSet
+    assert state.readback.driver_returned.bias.label() == "-128"
+    assert state.readback.hardware_readback.bias.label() == "Unknown"
+
+    let confirmed = state.complete_transaction(generation, CameraTransactionResult.Confirmed {
+        snapshot: driver_snapshot.clone()
+    })
+    assert confirmed.kind is CameraControlsOutcomeKind.Confirmed
+    assert state.readback.hardware_readback.threshold is CameraThresholdReadback.Known(512u64)
+    assert state.readback.applied_shadow.mask_words.label() == "31 32"
+    assert state.committed.threshold is CameraThresholdDraft.Value(512u64)
+    assert state.committed.bias is CameraBiasDraft.Value(-128i64)
+    match state.committed.preset.clone() {
+        CameraPresetDraft.Named { name } => assert name == "bench trial",
+        CameraPresetDraft.NotSet => assert false,
+    }
+    assert camera_controls_draft_equal(state.draft.clone(), state.committed.clone())
+    assert camera_readback_confirms_draft(driver_snapshot.clone(), state.draft.clone())
+    let stale = state.complete_transaction(generation + 10u64, CameraTransactionResult.Rejected {
+        reason: CameraControlBlockReason.Cancelled
+    })
+    assert stale.kind is CameraControlsOutcomeKind.StaleGeneration
+
+    camera_ui_test_stage_complete_draft(mut state)
+    assert state.stage_threshold_text("700").kind is CameraControlsOutcomeKind.Staged
+    let second = state.apply_settings()
+    let second_gen = second.generation
+    let unknown_confirm = state.complete_transaction(second_gen, CameraTransactionResult.Confirmed {
+        snapshot: CameraReadbackSnapshot.unknown()
+    })
+    assert unknown_confirm.kind is CameraControlsOutcomeKind.Confirmed
+    assert state.readback.hardware_readback.threshold is CameraThresholdReadback.Unknown
+    assert state.committed.threshold is CameraThresholdDraft.Value(512u64)
+    assert !camera_readback_confirms_draft(CameraReadbackSnapshot.unknown(), state.draft.clone())
+
+    let save = state.request(CameraControlOperation.SavePreset)
+    assert save.kind is CameraControlsOutcomeKind.Requested
+    match save.command.clone() {
+        .Some(command) => match command {
+            CameraControlCommand.SavePreset { name, .. } => assert name == "bench trial",
+            _ => assert false
+        }
+        .None => assert false,
+    }
+    assert state.complete_transaction(save.generation, CameraTransactionResult.Confirmed {
+        snapshot: driver_snapshot.clone()
+    }).kind is CameraControlsOutcomeKind.Confirmed
+    let load_preset = state.request(CameraControlOperation.LoadPreset)
+    assert load_preset.kind is CameraControlsOutcomeKind.Requested
+    assert state.complete_transaction(load_preset.generation, CameraTransactionResult.Rejected {
+        reason: CameraControlBlockReason.CameraUnavailable
+    }).kind is CameraControlsOutcomeKind.Rejected
+    match state.transaction {
+        CameraTransactionState.Failed { generation, operation, reason } => {
+            assert generation == load_preset.generation
+            assert operation is CameraControlOperation.LoadPreset
+            assert reason is CameraControlBlockReason.CameraUnavailable
+        }
+        _ => assert false,
+    }
+
+    let no_preset_state = camera_ui_test_ready_state()
+    let missing_preset = no_preset_state.request(CameraControlOperation.SavePreset)
+    assert missing_preset.kind is CameraControlsOutcomeKind.ValidationRejected
+    assert missing_preset.validation == .Some(CameraDraftError {
+        field: CameraDraftField.Preset
+        kind: CameraDraftErrorKind.NotSet
+    })
+    assert missing_preset.command.is_none()
+
+    let no_changes = camera_ui_test_ready_state()
+    let unchanged = no_changes.apply_settings()
+    assert unchanged.kind is CameraControlsOutcomeKind.ValidationRejected
+    assert unchanged.validation == .Some(CameraDraftError {
+        field: CameraDraftField.Threshold
+        kind: CameraDraftErrorKind.NotSet
+    })
+
+    let unwired = CameraControlsState.new()
+    let blocked_copy = unwired.copy_diagnostics()
+    assert blocked_copy.kind is CameraControlsOutcomeKind.Blocked
+    assert blocked_copy.blocked == .Some(CameraControlBlockReason.SupervisorUnavailable)
+    let wired = camera_ui_test_ready_state()
+    assert wired.push_diagnostic(DiagnosticCategory.CameraConfiguration, "password=topsecret; serial=ABC123; threshold unknown")
+    assert wired.push_diagnostic(DiagnosticCategory.HotPixel, "baseline not measured")
+    let copy = wired.copy_diagnostics()
+    assert copy.kind is CameraControlsOutcomeKind.Requested
+    match copy.command.clone() {
+        .Some(command) => match command {
+            CameraControlCommand.CopyDiagnostics { text, .. } => {
+                assert text.contains("camera_controls")
+                assert text.contains("hardware_threshold=Unknown")
+                assert text.contains("hot_pixel=unknown")
+                assert text.contains("[redacted]")
+                assert !text.contains("topsecret")
+                assert !text.contains("ABC123")
+            }
+            _ => assert false
+        }
+        .None => assert false,
+    }
+    let outlined = camera_controls_outline(wired.clone(), 14.0)
+    assert outlined.sections.len() > 0u64
+    let rendered = render_camera_controls_outline(outlined)
+    assert rendered.contains("device-diagnostic-camera_configuration")
+    assert rendered.contains("Camera configuration failed")
+    assert !rendered.contains("topsecret")
+    assert camera_control_operation_hardware_request(CameraControlOperation.ApplyHotPixelMask) is InteractiveHardwareRequest.ApplyHotPixelMask
+    assert camera_control_operation_hardware_request(CameraControlOperation.CheckHotPixels) is InteractiveHardwareRequest.CheckHotPixels
+    assert camera_control_operation_hardware_request(CameraControlOperation.StageDriverDefaults) is InteractiveHardwareRequest.StageDriverDefaults
+    assert camera_control_operation_hardware_request(CameraControlOperation.RevertSettings) is InteractiveHardwareRequest.RevertCameraSettings
+}
+
+test "camera hot pixel baseline ranks candidates selection apply mask and cancellation" {
+    let candidates: Vec<CameraHotPixelCandidate> = [
+        CameraHotPixelCandidate { x: 2u32, y: 1u32, observations: 5u64 },
+        CameraHotPixelCandidate { x: 1u32, y: 1u32, observations: 5u64 },
+        CameraHotPixelCandidate { x: 5u32, y: 5u32, observations: 10u64 },
+        CameraHotPixelCandidate { x: 0u32, y: 9u32, observations: 5u64 },
+    ]
+    let ranked = camera_rank_hot_pixel_candidates(candidates.clone())
+    assert ranked.len() == 4u64
+    assert ranked.get_cloned(0u64) == .Some(CameraRankedHotPixelCandidate { rank: 1u64, x: 5u32, y: 5u32, observations: 10u64 })
+    assert ranked.get_cloned(1u64) == .Some(CameraRankedHotPixelCandidate { rank: 2u64, x: 1u32, y: 1u32, observations: 5u64 })
+    assert ranked.get_cloned(2u64) == .Some(CameraRankedHotPixelCandidate { rank: 3u64, x: 2u32, y: 1u32, observations: 5u64 })
+    assert ranked.get_cloned(3u64) == .Some(CameraRankedHotPixelCandidate { rank: 4u64, x: 0u32, y: 9u32, observations: 5u64 })
+
+    let state = camera_ui_test_ready_state()
+    let check = state.request(CameraControlOperation.CheckHotPixels)
+    assert check.kind is CameraControlsOutcomeKind.Requested
+    assert state.hot_pixel.status is CameraHotPixelBaselineStatus.Measuring { generation: 1u64 }
+    assert state.request(CameraControlOperation.CheckHotPixels).blocked == .Some(CameraControlBlockReason.TransactionPending)
+    let completed = state.complete_hot_pixel_baseline(1u64, .Ok(candidates.clone()))
+    assert completed.kind is CameraControlsOutcomeKind.Confirmed
+    assert state.hot_pixel.status is CameraHotPixelBaselineStatus.Ready { generation: 1u64 }
+    assert state.hot_pixel.ranked.len() == 4u64
+    assert state.hot_pixel.selected_ranks.is_empty()
+    assert state.toggle_hot_pixel_rank(2u64).kind is CameraControlsOutcomeKind.SelectionChanged
+    assert state.hot_pixel.selected_ranks.get_cloned(0u64) == .Some(2u64)
+    assert state.toggle_hot_pixel_rank(1u64).kind is CameraControlsOutcomeKind.SelectionChanged
+    assert state.hot_pixel.selected_ranks.len() == 2u64
+    assert state.hot_pixel.selected_ranks.get_cloned(0u64) == .Some(1u64)
+    assert state.hot_pixel.selected_ranks.get_cloned(1u64) == .Some(2u64)
+    assert state.toggle_hot_pixel_rank(2u64).kind is CameraControlsOutcomeKind.SelectionChanged
+    assert state.hot_pixel.selected_ranks.len() == 1u64
+    assert state.toggle_hot_pixel_rank(99u64).blocked == .Some(CameraControlBlockReason.SelectionOutOfRange)
+    assert state.toggle_hot_pixel_rank(3u64).kind is CameraControlsOutcomeKind.SelectionChanged
+    assert state.hot_pixel.selected_ranks.len() == 2u64
+    assert state.clear_hot_pixel_selection().kind is CameraControlsOutcomeKind.SelectionCleared
+    assert state.hot_pixel.selected_ranks.is_empty()
+    assert state.apply_hot_pixel_mask().blocked == .Some(CameraControlBlockReason.NoHotPixelSelection)
+    assert state.toggle_hot_pixel_rank(2u64).kind is CameraControlsOutcomeKind.SelectionChanged
+    let mask = state.apply_hot_pixel_mask()
+    assert mask.kind is CameraControlsOutcomeKind.Requested
+    assert mask.generation == 2u64
+    match mask.command.clone() {
+        .Some(command) => match command {
+            CameraControlCommand.ApplyHotPixelMask { baseline_generation, selected_ranks, .. } => {
+                assert baseline_generation == 1u64
+                assert selected_ranks.len() == 1u64
+                assert selected_ranks.get_cloned(0u64) == .Some(2u64)
+            }
+            _ => assert false
+        }
+        .None => assert false,
+    }
+    let cancelled = state.cancel_transaction()
+    assert cancelled.kind is CameraControlsOutcomeKind.Cancelled
+    let late = state.complete_transaction(mask.generation, CameraTransactionResult.Confirmed {
+        snapshot: camera_ui_test_known_snapshot()
+    })
+    assert late.kind is CameraControlsOutcomeKind.StaleGeneration
+    assert state.hot_pixel.status is CameraHotPixelBaselineStatus.Ready { generation: 1u64 }
+
+    let failed_state = camera_ui_test_ready_state()
+    let failed_check = failed_state.request(CameraControlOperation.CheckHotPixels)
+    let failed = failed_state.complete_hot_pixel_baseline(failed_check.generation, .Err(CameraHotPixelError.MeasurementFailed))
+    assert failed.kind is CameraControlsOutcomeKind.Failed
+    assert failed_state.hot_pixel.status is CameraHotPixelBaselineStatus.Failed {
+        generation: 1u64
+        reason: CameraHotPixelError.MeasurementFailed
+    }
+    assert failed_state.hot_pixel.ranked.is_empty()
+    assert failed_state.apply_hot_pixel_mask().blocked == .Some(CameraControlBlockReason.NoHotPixelBaseline)
+
+    let installed = camera_ui_test_ready_state()
+    assert !installed.install_hot_pixel_baseline(0u64, candidates.clone())
+    assert installed.install_hot_pixel_baseline(7u64, candidates.clone())
+    assert installed.hot_pixel.status is CameraHotPixelBaselineStatus.Ready { generation: 7u64 }
+    assert installed.hot_pixel.ranked.get_cloned(0u64).is_some()
+    assert camera_hot_pixel_selected(installed.hot_pixel.clone(), 1u64) == false
+}
+
+test "camera controls outline descriptors remain accessible and fail closed" {
+    let empty = CameraControlsState.new()
+    let outline = camera_controls_outline(empty.clone(), 14.0)
+    assert camera_ui_test_check_controls(outline.clone()) > 15u64
+    assert camera_ui_test_row_value(outline.clone(), "device-camera-state") == .Some("Unknown")
+    assert camera_ui_test_row_value(outline.clone(), "device-write-access") == .Some("Unavailable")
+    assert camera_ui_test_row_value(outline.clone(), "device-hardware.bias") == .Some("Unknown")
+    assert camera_ui_test_row_value(outline.clone(), "device-shadow.mask") == .Some("Unknown")
+    match camera_ui_test_find_control(outline.clone(), "device.apply") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.ValidationPending),
+        .None => assert false,
+    }
+    match camera_ui_test_find_control(outline.clone(), "device.reconnect") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.ControllerUnavailable),
+        .None => assert false,
+    }
+    match camera_ui_test_find_control(outline.clone(), "device.copy-diagnostics") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.ControllerUnavailable),
+        .None => assert false,
+    }
+    assert outline.focus_key.len() == 0u64
+
+    let state = camera_ui_test_ready_state()
+    camera_ui_test_stage_complete_draft(mut state)
+    state.push_diagnostic(DiagnosticCategory.HotPixel, "baseline not measured")
+    let ready_outline = camera_controls_outline(state.clone(), 14.0)
+    match camera_ui_test_find_control(ready_outline.clone(), "device.apply") {
+        .Some(control) => assert !control.state.is_disabled(),
+        .None => assert false,
+    }
+    match camera_ui_test_find_control(ready_outline.clone(), "device.reconnect") {
+        .Some(control) => assert !control.state.is_disabled(),
+        .None => assert false,
+    }
+    match camera_ui_test_find_control(ready_outline.clone(), "device.copy-diagnostics") {
+        .Some(control) => assert !control.state.is_disabled(),
+        .None => assert false,
+    }
+    match camera_ui_test_find_control(ready_outline.clone(), "device.apply-hot-pixels") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.NoHotPixelBaseline),
+        .None => assert false,
+    }
+    let rendered = render_camera_controls_outline(ready_outline.clone())
+    assert rendered.contains("surface=camera_controls")
+    assert rendered.contains("section=device-editable")
+    assert rendered.contains("row=device.field.threshold;label=Threshold;value=512")
+    assert rendered.contains("notice=") == false
+
+    let invalid = CameraControlsState.new()
+    let rejected = invalid.stage_threshold_text("bad")
+    assert rejected.kind is CameraControlsOutcomeKind.ValidationRejected
+    let invalid_outline = camera_controls_outline(invalid.clone(), 14.0)
+    assert invalid_outline.focus_key == "device.field.threshold"
+    assert invalid_outline.notices.len() == 1u64
+    assert invalid_outline.notices.get_cloned(0u64).is_some()
+    let rendered_invalid = render_camera_controls_outline(invalid_outline)
+    assert rendered_invalid.contains("notice=device-validation-error")
+    assert rendered_invalid.contains("notice_control=device-notice-dismiss")
+
+    let selected = camera_ui_test_ready_state()
+    let single_candidate: Vec<CameraHotPixelCandidate> = [
+        CameraHotPixelCandidate { x: 4u32, y: 2u32, observations: 9u64 },
+    ]
+    selected.install_hot_pixel_baseline(3u64, single_candidate)
+    selected.toggle_hot_pixel_rank(1u64)
+    let selected_outline = camera_controls_outline(selected.clone(), 14.0)
+    match camera_ui_test_find_control(selected_outline.clone(), "device.hot-pixel-rank.1") {
+        .Some(control) => {
+            assert control.state == ContextUiControlState.On
+            assert control.role is ContextUiControlRole.Toggle
+        }
+        .None => assert false,
+    }
+    match camera_ui_test_find_control(selected_outline.clone(), "device.apply-hot-pixels") {
+        .Some(control) => assert !control.state.is_disabled(),
+        .None => assert false,
+    }
+    assert camera_ui_test_row_value(selected_outline, "device-hot-pixel-selected") == .Some("1")
+}

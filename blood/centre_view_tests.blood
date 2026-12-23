@@ -1,0 +1,939 @@
+namespace prophesee_capture
+
+priv fn centre_test_close(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.0001f64
+}
+
+priv fn centre_test_calibration() -> NeedleCalibration {
+    NeedleCalibration.new(0.0f64, 1.0f64, 1_000u64, "operator bench calibration")
+}
+
+priv fn centre_test_soft_limits(min_mm: f64, max_mm: f64) -> NeedleSoftLimits {
+    NeedleSoftLimits { min_mm: min_mm, max_mm: max_mm }
+}
+
+priv fn needle_target_close(result: Result<NeedleTarget, NeedleLvdtError>, expected_mm: f64) -> bool {
+    match result {
+        .Ok(NeedleTarget.At { position_mm }) => centre_test_close(position_mm, expected_mm),
+        _ => false,
+    }
+}
+
+test "centre workspace defaults map to settings centre view and accessible descriptors" {
+    let state = CentreWorkspaceState.new()
+    assert state.view is CentreView.Events
+    assert state.slots.len() == 2u64
+    assert state.selected_slot == 0u64
+    assert state.selected_pane() == .Some(CentrePaneKind.Events)
+    assert state.persistence_value() == "events"
+    assert CentreView.parse(state.persistence_value()) == .Some(CentreView.Events)
+    let summary = state.persistence_summary()
+    assert summary.contains("default_centre_view=events")
+    assert summary.contains("slot0=events>contact>needle@0")
+    assert summary.contains("slot1=contact>needle>lvdt-voltage@1")
+    let settings = Settings.default()
+    assert CentreWorkspaceState.from_settings(settings.clone()).view is CentreView.Events
+    let updated = settings.apply(state.settings_edit())?
+    assert updated.default_centre_view is CentreView.Events
+    assert CentreWorkspaceState.from_settings(updated).view is CentreView.Events
+    let split_state = CentreWorkspaceState.from_view(CentreView.Split)
+    assert split_state.view is CentreView.Split
+    let tabs = state.view_tabs()
+    assert tabs.len() == 4u64
+    let labels: Vec<str> = []
+    let selected_count: u64 = 0u64
+    for index in 0..tabs.len() {
+        match tabs.get_cloned(index) {
+            .Some(tab) => {
+                labels.push(tab.label.clone())
+                if tab.selected {
+                    selected_count += 1u64
+                    assert tab.view is CentreView.Events
+                    assert tab.flags == (ui.SELECTABLE | ui.SELECTED)
+                    assert tab.accessible_label == "Events view, selected"
+                } else {
+                    assert tab.flags == ui.SELECTABLE
+                }
+                assert tab.key.len() > 0u64
+                assert tab.accessible_label.len() > 0u64
+            }
+            .None => assert false,
+        }
+    }
+    assert selected_count == 1u64
+    assert labels.get_cloned(0u64) == .Some("Events")
+    assert labels.get_cloned(1u64) == .Some("Split")
+    assert labels.get_cloned(2u64) == .Some("Contact")
+    assert labels.get_cloned(3u64) == .Some("Needle")
+    let descriptor = state.descriptor()
+    assert descriptor.view is CentreView.Events
+    assert descriptor.single_pane == .Some(CentrePaneKind.Events)
+    assert descriptor.single_pane_label == "Events"
+    assert descriptor.accessible_label == "Centre view: Events, Events pane"
+    assert descriptor.persistence_value == "events"
+    assert descriptor.view_tabs.len() == 4u64
+    assert descriptor.slots.len() == 2u64
+    assert CentrePaneKind.Contact.key() == "contact"
+    assert CentrePaneKind.Contact.to_centre_view() == .Some(CentreView.Piezo)
+    assert CentrePaneKind.LvdtVoltage.to_centre_view() is .None
+    assert CentrePaneKind.Contact.plot_kind() == .Some(PlotKind.PiezoContact)
+    assert CentrePaneKind.Needle.plot_kind() == .Some(PlotKind.NeedleDisplacement)
+    assert CentrePaneKind.LvdtVoltage.plot_kind() == .Some(PlotKind.NeedleLvdtVoltage)
+    assert CentrePaneKind.Activity.plot_kind() == .Some(PlotKind.ActivityTimeline)
+    assert CentrePaneKind.Events.plot_kind() is .None
+    assert centre_pane_from_view(CentreView.Piezo) == .Some(CentrePaneKind.Contact)
+    assert centre_pane_from_view(CentreView.Split) is .None
+}
+
+test "centre workspace split layout tabs choose views and reject non split edits" {
+    let state = CentreWorkspaceState.new()
+    let not_split = centre_workspace_update(mut state, CentreWorkspaceMsg.SelectSlot(0u64))
+    assert not_split is .Err(CentreWorkspaceError.NotInSplitView)
+    let select_split = centre_workspace_update(mut state, CentreWorkspaceMsg.SelectView(CentreView.Split))
+    assert select_split is .Ok(CentreWorkspaceEffect.ViewChanged { view: CentreView.Split })
+    assert state.selected_pane() == .Some(CentrePaneKind.Events)
+    let descriptor = state.descriptor()
+    assert descriptor.single_pane is .None
+    assert descriptor.single_pane_label == "Split workspace"
+    assert descriptor.accessible_label == "Centre view: Split, selected pane Events, 2 slots"
+    assert descriptor.slots.len() == 2u64
+    match descriptor.slots.get_cloned(0u64) {
+        .Some(slot) => {
+            assert slot.index == 0u64
+            assert slot.slot_key == "centre-slot-0"
+            assert slot.selected_tab == 0u64
+            assert slot.selected_kind == .Some(CentrePaneKind.Events)
+            assert slot.selected_label == "Events"
+            assert slot.tabs.len() == 3u64
+            assert slot.plot_kind is .None
+            assert slot.accessible_label == "Split slot 1 of 2, Events selected, 3 tabs"
+            match slot.tabs.get_cloned(0u64) {
+                .Some(tab) => {
+                    assert tab.kind is CentrePaneKind.Events
+                    assert tab.selected
+                    assert tab.flags == (ui.SELECTABLE | ui.SELECTED)
+                    assert tab.key == "centre-slot-0-tab-0-events"
+                    assert tab.accessible_label.contains("Events tab, selected")
+                }
+                .None => assert false,
+            }
+            match slot.tabs.get_cloned(1u64) {
+                .Some(tab) => {
+                    assert tab.kind is CentrePaneKind.Contact
+                    assert !tab.selected
+                    assert tab.plot_kind == .Some(PlotKind.PiezoContact)
+                    assert tab.key == "centre-slot-0-tab-1-contact"
+                }
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+    match descriptor.slots.get_cloned(1u64) {
+        .Some(slot) => {
+            assert slot.selected_tab == 1u64
+            assert slot.selected_kind == .Some(CentrePaneKind.Needle)
+            assert slot.plot_kind == .Some(PlotKind.NeedleDisplacement)
+            assert slot.accessible_label == "Split slot 2 of 2, Needle selected, 3 tabs"
+        }
+        .None => assert false,
+    }
+    let contact = centre_workspace_update(mut state, CentreWorkspaceMsg.SelectPane(CentrePaneKind.Contact))
+    assert contact is .Ok(CentreWorkspaceEffect.ViewChanged { view: CentreView.Piezo })
+    assert state.view is CentreView.Piezo
+    assert state.selected_pane() == .Some(CentrePaneKind.Contact)
+    assert state.descriptor().single_pane == .Some(CentrePaneKind.Contact)
+    assert state.accessible_label() == "Centre view: Contact, Contact pane"
+    let needle = centre_workspace_update(mut state, CentreWorkspaceMsg.SelectPane(CentrePaneKind.Needle))
+    assert needle is .Ok(CentreWorkspaceEffect.ViewChanged { view: CentreView.Needle })
+    assert state.view is CentreView.Needle
+    let need_split = centre_workspace_update(mut state, CentreWorkspaceMsg.SelectPane(CentrePaneKind.LvdtVoltage))
+    assert need_split is .Err(CentreWorkspaceError.PaneRequiresSplit { kind: CentrePaneKind.LvdtVoltage })
+    let need_split_activity = centre_workspace_update(mut state, CentreWorkspaceMsg.SelectPane(CentrePaneKind.Activity))
+    assert need_split_activity is .Err(CentreWorkspaceError.PaneRequiresSplit { kind: CentrePaneKind.Activity })
+    let _ = centre_workspace_update(mut state, CentreWorkspaceMsg.SelectView(CentreView.Split))
+    let select_slot = centre_workspace_update(mut state, CentreWorkspaceMsg.SelectSlot(1u64))
+    assert select_slot is .Ok(CentreWorkspaceEffect.SlotSelected { index: 1u64 })
+    assert state.selected_pane() == .Some(CentrePaneKind.Needle)
+    let out_of_range = centre_workspace_update(mut state, CentreWorkspaceMsg.SelectSlot(2u64))
+    assert out_of_range is .Err(CentreWorkspaceError.SlotOutOfRange { index: 2u64, count: 2u64 })
+    let select_tab = centre_workspace_update(mut state, CentreWorkspaceMsg.SelectSlotTab { slot: 1u64, tab: 2u64 })
+    assert select_tab is .Ok(CentreWorkspaceEffect.TabSelected { slot: 1u64, tab: 2u64 })
+    assert state.selected_pane() == .Some(CentrePaneKind.LvdtVoltage)
+    let bad_tab = centre_workspace_update(mut state, CentreWorkspaceMsg.SelectSlotTab { slot: 1u64, tab: 9u64 })
+    assert bad_tab is .Err(CentreWorkspaceError.TabOutOfRange { slot: 1u64, index: 9u64, count: 3u64 })
+    let bad_slot = centre_workspace_update(mut state, CentreWorkspaceMsg.SelectSlotTab { slot: 9u64, tab: 0u64 })
+    assert bad_slot is .Err(CentreWorkspaceError.SlotOutOfRange { index: 9u64, count: 2u64 })
+}
+
+test "centre workspace split tabs add remove reorder limits and persistence" {
+    let state = CentreWorkspaceState.from_view(CentreView.Split)
+    let added = centre_workspace_update(mut state, CentreWorkspaceMsg.AddTab { slot: 0u64, kind: CentrePaneKind.Activity })
+    assert added is .Ok(CentreWorkspaceEffect.TabAdded { slot: 0u64, kind: CentrePaneKind.Activity, index: 3u64 })
+    let slot0 = match state.slots.get_cloned(0u64) { .Some(slot) => slot, .None => { assert false; return } }
+    assert slot0.tabs.len() == 4u64
+    assert slot0.selected == 3u64
+    assert slot0.selected_kind() == .Some(CentrePaneKind.Activity)
+    let duplicate = centre_workspace_update(mut state, CentreWorkspaceMsg.AddTab { slot: 0u64, kind: CentrePaneKind.Activity })
+    assert duplicate is .Err(CentreWorkspaceError.DuplicateTab { slot: 0u64, kind: CentrePaneKind.Activity })
+    let limit = centre_workspace_update(mut state, CentreWorkspaceMsg.AddTab { slot: 0u64, kind: CentrePaneKind.LvdtVoltage })
+    assert limit is .Err(CentreWorkspaceError.TabLimit { slot: 0u64, limit: CENTRE_MAX_TABS_PER_SLOT })
+    let removed = centre_workspace_update(mut state, CentreWorkspaceMsg.RemoveTab { slot: 0u64, tab: 3u64 })
+    assert removed is .Ok(CentreWorkspaceEffect.TabRemoved { slot: 0u64, kind: CentrePaneKind.Activity })
+    let slot0_after_remove = match state.slots.get_cloned(0u64) { .Some(slot) => slot, .None => { assert false; return } }
+    assert slot0_after_remove.tabs.len() == 3u64
+    assert slot0_after_remove.selected == 2u64
+    assert slot0_after_remove.selected_kind() == .Some(CentrePaneKind.Needle)
+    let select_contact = centre_workspace_update(mut state, CentreWorkspaceMsg.SelectSlotTab { slot: 0u64, tab: 1u64 })
+    assert select_contact is .Ok(CentreWorkspaceEffect.TabSelected { slot: 0u64, tab: 1u64 })
+    let remove_first = centre_workspace_update(mut state, CentreWorkspaceMsg.RemoveTab { slot: 0u64, tab: 0u64 })
+    assert remove_first is .Ok(CentreWorkspaceEffect.TabRemoved { slot: 0u64, kind: CentrePaneKind.Events })
+    let slot0_after_first = match state.slots.get_cloned(0u64) { .Some(slot) => slot, .None => { assert false; return } }
+    assert slot0_after_first.selected == 0u64
+    assert slot0_after_first.selected_kind() == .Some(CentrePaneKind.Contact)
+    let reorder = centre_workspace_update(mut state, CentreWorkspaceMsg.ReorderTab { slot: 0u64, from: 0u64, to: 1u64 })
+    assert reorder is .Ok(CentreWorkspaceEffect.TabReordered { slot: 0u64, from: 0u64, to: 1u64 })
+    let slot0_after_reorder = match state.slots.get_cloned(0u64) { .Some(slot) => slot, .None => { assert false; return } }
+    assert slot0_after_reorder.selected == 1u64
+    assert slot0_after_reorder.selected_kind() == .Some(CentrePaneKind.Contact)
+    assert slot0_after_reorder.tabs.get_cloned(0u64) == .Some(CentrePaneKind.Needle)
+    assert slot0_after_reorder.tabs.get_cloned(1u64) == .Some(CentrePaneKind.Contact)
+    let noop_reorder = centre_workspace_update(mut state, CentreWorkspaceMsg.ReorderTab { slot: 0u64, from: 1u64, to: 1u64 })
+    assert noop_reorder is .Ok(CentreWorkspaceEffect.None)
+    let bad_reorder = centre_workspace_update(mut state, CentreWorkspaceMsg.ReorderTab { slot: 0u64, from: 3u64, to: 0u64 })
+    assert bad_reorder is .Err(CentreWorkspaceError.TabOutOfRange { slot: 0u64, index: 3u64, count: 2u64 })
+    let select_slot1 = centre_workspace_update(mut state, CentreWorkspaceMsg.SelectSlot(1u64))
+    assert select_slot1 is .Ok(CentreWorkspaceEffect.SlotSelected { index: 1u64 })
+    let slot1_before = match state.slots.get_cloned(1u64) { .Some(slot) => slot, .None => { assert false; return } }
+    let slot1_remove = centre_workspace_update(mut state, CentreWorkspaceMsg.RemoveTab { slot: 1u64, tab: 0u64 })
+    assert slot1_remove is .Ok(CentreWorkspaceEffect.TabRemoved { slot: 1u64, kind: CentrePaneKind.Contact })
+    let slot1_after = match state.slots.get_cloned(1u64) { .Some(slot) => slot, .None => { assert false; return } }
+    assert slot1_after.tabs.len() == slot1_before.tabs.len() - 1u64
+    assert slot1_after.selected == 0u64
+    let add_slot = centre_workspace_update(mut state, CentreWorkspaceMsg.AddSlot { kind: CentrePaneKind.Activity })
+    assert add_slot is .Ok(CentreWorkspaceEffect.SlotAdded { index: 2u64, kind: CentrePaneKind.Activity })
+    assert state.slots.len() == 3u64
+    assert state.selected_slot == 2u64
+    assert state.selected_pane() == .Some(CentrePaneKind.Activity)
+    let reorder_slot = centre_workspace_update(mut state, CentreWorkspaceMsg.ReorderSlot { from: 2u64, to: 0u64 })
+    assert reorder_slot is .Ok(CentreWorkspaceEffect.SlotReordered { from: 2u64, to: 0u64 })
+    assert state.selected_slot == 0u64
+    assert state.selected_pane() == .Some(CentrePaneKind.Activity)
+    let remove_slot = centre_workspace_update(mut state, CentreWorkspaceMsg.RemoveSlot(0u64))
+    assert remove_slot is .Ok(CentreWorkspaceEffect.SlotRemoved { index: 0u64 })
+    assert state.slots.len() == 2u64
+    assert state.selected_slot == 0u64
+    let summary = state.persistence_summary()
+    assert summary.contains("default_centre_view=split")
+    assert CentreView.parse(state.persistence_value()) == .Some(CentreView.Split)
+    let reset = centre_workspace_update(mut state, CentreWorkspaceMsg.ResetSplit)
+    assert reset is .Ok(CentreWorkspaceEffect.SplitReset)
+    assert state.slots.len() == 2u64
+    assert state.selected_slot == 0u64
+    assert state.selected_pane() == .Some(CentrePaneKind.Events)
+    assert state.persistence_summary().contains("slot0=events>contact>needle@0")
+    while state.slots.len() > 1u64 {
+        let removal = centre_workspace_update(mut state, CentreWorkspaceMsg.RemoveSlot(state.slots.len() - 1u64))
+        assert removal is .Ok(_)
+    }
+    let last_slot = centre_workspace_update(mut state, CentreWorkspaceMsg.RemoveSlot(0u64))
+    assert last_slot is .Err(CentreWorkspaceError.LastSlot)
+    let slot0_empty = match state.slots.get_cloned(0u64) { .Some(slot) => slot, .None => { assert false; return } }
+    assert slot0_empty.tabs.len() == 3u64
+    let remove_two = centre_workspace_update(mut state, CentreWorkspaceMsg.RemoveTab { slot: 0u64, tab: 0u64 })
+    assert remove_two is .Ok(_)
+    let remove_three = centre_workspace_update(mut state, CentreWorkspaceMsg.RemoveTab { slot: 0u64, tab: 0u64 })
+    assert remove_three is .Ok(_)
+    let last_tab = centre_workspace_update(mut state, CentreWorkspaceMsg.RemoveTab { slot: 0u64, tab: 0u64 })
+    assert last_tab is .Err(CentreWorkspaceError.LastTab { slot: 0u64 })
+    let add1 = centre_workspace_update(mut state, CentreWorkspaceMsg.AddSlot { kind: CentrePaneKind.Needle })
+    assert add1 is .Ok(_)
+    let add2 = centre_workspace_update(mut state, CentreWorkspaceMsg.AddSlot { kind: CentrePaneKind.Contact })
+    assert add2 is .Ok(_)
+    let add3 = centre_workspace_update(mut state, CentreWorkspaceMsg.AddSlot { kind: CentrePaneKind.Activity })
+    assert add3 is .Ok(_)
+    let slot_limit = centre_workspace_update(mut state, CentreWorkspaceMsg.AddSlot { kind: CentrePaneKind.Events })
+    assert slot_limit is .Err(CentreWorkspaceError.SlotLimit { limit: CENTRE_MAX_SLOTS })
+    let bad_slot = centre_workspace_update(mut state, CentreWorkspaceMsg.AddTab { slot: 9u64, kind: CentrePaneKind.Events })
+    assert bad_slot is .Err(CentreWorkspaceError.SlotOutOfRange { index: 9u64, count: 4u64 })
+    assert CentreWorkspaceError.NotInSplitView.message().len() > 0u64
+    assert CentreWorkspaceError.LastSlot.message().len() > 0u64
+}
+
+test "needle hardware gate blocks requests fail closed with typed reasons" {
+    let unknown = NeedleHardwareGate.unknown()
+    assert unknown.scope_ready() is .Err(NeedleHardwareBlock.SupervisorUnknown)
+    assert unknown.wavegen_ready() is .Err(NeedleHardwareBlock.SupervisorUnknown)
+    let supervisor_ready = NeedleHardwareGate {
+        supervisor: NeedleHardwareAvailability.Ready
+        scope: NeedleHardwareAvailability.Unknown
+        wavegen: NeedleHardwareAvailability.Unavailable
+    }
+    assert supervisor_ready.supervisor_ready() is .Ok(())
+    assert supervisor_ready.scope_ready() is .Err(NeedleHardwareBlock.ScopeUnknown)
+    assert supervisor_ready.wavegen_ready() is .Err(NeedleHardwareBlock.WavegenUnavailable)
+    assert NeedleHardwareGate.ready().scope_ready() is .Ok(())
+    assert NeedleHardwareGate.ready().wavegen_ready() is .Ok(())
+    for availability in [NeedleHardwareAvailability.Ready, NeedleHardwareAvailability.Unknown, NeedleHardwareAvailability.Unavailable] {
+        assert availability.label().len() > 0u64
+    }
+    for block in [
+        NeedleHardwareBlock.SupervisorUnknown,
+        NeedleHardwareBlock.SupervisorUnavailable,
+        NeedleHardwareBlock.ScopeUnknown,
+        NeedleHardwareBlock.ScopeUnavailable,
+        NeedleHardwareBlock.WavegenUnknown,
+        NeedleHardwareBlock.WavegenUnavailable,
+        NeedleHardwareBlock.SafetyNotConfirmed,
+    ] {
+        assert block.label().len() > 0u64
+        assert block.message().len() > 0u64
+    }
+}
+
+test "lvdt channel selection readback request and confirm truthfully distinguish sources" {
+    let model = LvdtReadbackModel.new(ScopeChannel.Four)
+    assert model.channel is ScopeChannel.Four
+    assert model.state is NeedleReadbackState.Unknown
+    assert model.label().contains("Unknown")
+    assert model.select_channel(ScopeChannel.Two)
+    assert model.channel is ScopeChannel.Two
+    assert model.state is NeedleReadbackState.Unknown
+    assert !model.select_channel(ScopeChannel.Two)
+    let blocked = model.request_readback(NeedleHardwareGate.unknown())
+    assert blocked is .Err(NeedleLvdtError.HardwareBlocked { reason: NeedleHardwareBlock.SupervisorUnknown })
+    assert model.state is NeedleReadbackState.Unavailable { reason: NeedleHardwareBlock.SupervisorUnknown }
+    assert model.generation == 0u64
+    let requested = model.request_readback(NeedleHardwareGate.ready())
+    match requested {
+        .Ok(NeedleHardwareAction.RequestLvdtReadback { channel, generation }) => {
+            assert channel is OscilloscopeChannel.Two
+            assert generation == 1u64
+        }
+        _ => assert false,
+    }
+    assert model.state is NeedleReadbackState.Pending { channel: ScopeChannel.Two, generation: 1u64 }
+    assert model.label().contains("CH2")
+    assert model.label().contains("#1")
+    let fresh = LvdtReadbackModel.new(ScopeChannel.Four)
+    let no_pending = fresh.confirm_readback(
+        ScopeChannel.Four,
+        1u64,
+        NeedleReading.Unavailable,
+        Option<NeedleCalibration>.None,
+        NeedleSoftLimits.new(),
+        AppliedWaveform.default(),
+        10_000u64,
+    )
+    assert no_pending is .Err(NeedleLvdtError.NoPendingReadback)
+    let stale = model.confirm_readback(
+        ScopeChannel.Two,
+        2u64,
+        NeedleReading.Unavailable,
+        Option<NeedleCalibration>.None,
+        NeedleSoftLimits.new(),
+        AppliedWaveform.default(),
+        10_000u64,
+    )
+    assert stale is .Err(NeedleLvdtError.StaleGeneration { expected: 1u64, received: 2u64 })
+    let mismatch = model.confirm_readback(
+        ScopeChannel.Four,
+        1u64,
+        NeedleReading.Unavailable,
+        Option<NeedleCalibration>.None,
+        NeedleSoftLimits.new(),
+        AppliedWaveform.default(),
+        10_000u64,
+    )
+    assert mismatch is .Err(NeedleLvdtError.ChannelMismatch { expected: ScopeChannel.Two, received: ScopeChannel.Four })
+    let unavailable = model.confirm_readback(
+        ScopeChannel.Two,
+        1u64,
+        NeedleReading.Unavailable,
+        Option<NeedleCalibration>.None,
+        NeedleSoftLimits.new(),
+        AppliedWaveform.default(),
+        10_000u64,
+    )
+    assert unavailable is .Ok(())
+    assert model.state is NeedleReadbackState.Unavailable { reason: NeedleHardwareBlock.ScopeUnavailable }
+    let _ = model.request_readback(NeedleHardwareGate.ready())
+    let failed = model.confirm_readback(
+        ScopeChannel.Two,
+        2u64,
+        NeedleReading.Failed,
+        Option<NeedleCalibration>.None,
+        NeedleSoftLimits.new(),
+        AppliedWaveform.default(),
+        10_000u64,
+    )
+    assert failed is .Ok(())
+    assert model.state is NeedleReadbackState.Failed {
+        channel: ScopeChannel.Two
+        generation: 2u64
+        reason: NeedleReadbackFailure.ScopeReportedFailure
+    }
+    let _ = model.request_readback(NeedleHardwareGate.ready())
+    let non_finite = model.confirm_readback(
+        ScopeChannel.Two,
+        3u64,
+        NeedleReading.Measured {
+            mean_voltage_v: std.f64.NAN
+            peak_to_peak_voltage_v: Option<f64>.None
+            measured_unix_ms: 9_000u64
+        },
+        Option<NeedleCalibration>.None,
+        NeedleSoftLimits.new(),
+        AppliedWaveform.default(),
+        10_000u64,
+    )
+    assert non_finite is .Err(NeedleLvdtError.InvalidVoltage)
+    assert model.state is NeedleReadbackState.Failed {
+        channel: ScopeChannel.Two
+        generation: 3u64
+        reason: NeedleReadbackFailure.NonFiniteVoltage
+    }
+    let _ = model.request_readback(NeedleHardwareGate.ready())
+    let uncalibrated = model.confirm_readback(
+        ScopeChannel.Two,
+        4u64,
+        NeedleReading.Measured {
+            mean_voltage_v: 0.4f64
+            peak_to_peak_voltage_v: Option<f64>.None
+            measured_unix_ms: 9_500u64
+        },
+        Option<NeedleCalibration>.None,
+        NeedleSoftLimits.new(),
+        AppliedWaveform.default(),
+        10_000u64,
+    )
+    assert uncalibrated is .Ok(())
+    assert model.state.measured_mm() is .None
+    assert model.state.label().contains("uncalibrated LVDT")
+    assert model.state.label().contains("CH2")
+    assert model.state.motion() is .Some(NeedleMotion.Uncalibrated { .. })
+    let _ = model.request_readback(NeedleHardwareGate.ready())
+    let calibrated = model.confirm_readback(
+        ScopeChannel.Two,
+        5u64,
+        NeedleReading.Measured {
+            mean_voltage_v: 0.5f64
+            peak_to_peak_voltage_v: .Some(0.2f64)
+            measured_unix_ms: 9_900u64
+        },
+        .Some(centre_test_calibration()),
+        NeedleSoftLimits.new(),
+        AppliedWaveform.default(),
+        10_000u64,
+    )
+    assert calibrated is .Ok(())
+    match model.state.measured_mm() {
+        .Some(value) => assert centre_test_close(value, 0.5f64),
+        .None => assert false,
+    }
+    assert model.state.label().contains("measured LVDT")
+    assert model.state.label().contains("0.500 mm")
+    assert model.state.label().contains("Live")
+    assert model.state.channel() == .Some(ScopeChannel.Two)
+    assert model.state.accessible_label().contains("Needle LVDT channel")
+    let _ = model.request_readback(NeedleHardwareGate.ready())
+    let fail_pending = model.fail_readback(ScopeChannel.Two, 6u64, NeedleReadbackFailure.Timeout)
+    assert fail_pending is .Ok(())
+    assert model.state is NeedleReadbackState.Failed {
+        channel: ScopeChannel.Two
+        generation: 6u64
+        reason: NeedleReadbackFailure.Timeout
+    }
+    let no_pending_fail = model.fail_readback(ScopeChannel.Two, 6u64, NeedleReadbackFailure.Timeout)
+    assert no_pending_fail is .Err(NeedleLvdtError.NoPendingReadback)
+    model.mark_unavailable(NeedleHardwareBlock.ScopeUnavailable)
+    assert model.state is NeedleReadbackState.Unavailable { reason: NeedleHardwareBlock.ScopeUnavailable }
+}
+
+test "needle scope settings validate ch4 scale timebase and emit hardware commands" {
+    let settings = NeedleScopeSettings.default()
+    assert centre_test_close(settings.ch4_scale_v_per_div, DEFAULT_SCOPE_CH4_SCALE_V_PER_DIV)
+    assert centre_test_close(settings.timebase_s_per_div, DEFAULT_SCOPE_TIMEBASE_S_PER_DIV)
+    assert settings.label().contains("CH4 scale")
+    assert settings.window_seconds(AppliedWaveform.default()) > 0.0f64
+    let blocked = settings.ch4_scale(ScopeChannel.Four, 0.5f64, NeedleHardwareGate.unknown())
+    assert blocked is .Err(NeedleLvdtError.HardwareBlocked { reason: NeedleHardwareBlock.SupervisorUnknown })
+    assert centre_test_close(settings.ch4_scale_v_per_div, DEFAULT_SCOPE_CH4_SCALE_V_PER_DIV)
+    let invalid_scale = settings.ch4_scale(ScopeChannel.Four, 0.0f64, NeedleHardwareGate.ready())
+    match invalid_scale {
+        .Err(NeedleLvdtError.InvalidScale { value }) => assert centre_test_close(value, 0.0f64),
+        _ => assert false,
+    }
+    let invalid_scale_high = settings.ch4_scale(ScopeChannel.Four, std.f64.NAN, NeedleHardwareGate.ready())
+    assert invalid_scale_high is .Err(NeedleLvdtError.InvalidScale { .. })
+    let configured = settings.ch4_scale(ScopeChannel.Four, 0.5f64, NeedleHardwareGate.ready())
+    match configured {
+        .Ok(NeedleHardwareAction.ConfigureScope { channel, scale_v_per_div, timebase_s_per_div, generation }) => {
+            assert channel is OscilloscopeChannel.Four
+            assert centre_test_close(scale_v_per_div, 0.5f64)
+            assert centre_test_close(timebase_s_per_div, DEFAULT_SCOPE_TIMEBASE_S_PER_DIV)
+            assert generation == 1u64
+        }
+        _ => assert false,
+    }
+    assert centre_test_close(settings.ch4_scale_v_per_div, 0.5f64)
+    assert settings.generation == 1u64
+    let invalid_timebase = settings.timebase(ScopeChannel.Four, 100.0f64, NeedleHardwareGate.ready())
+    match invalid_timebase {
+        .Err(NeedleLvdtError.InvalidTimebase { value }) => assert centre_test_close(value, 100.0f64),
+        _ => assert false,
+    }
+    let configured_timebase = settings.timebase(ScopeChannel.Four, 0.1f64, NeedleHardwareGate.ready())
+    match configured_timebase {
+        .Ok(NeedleHardwareAction.ConfigureScope { channel, scale_v_per_div, timebase_s_per_div, generation }) => {
+            assert channel is OscilloscopeChannel.Four
+            assert centre_test_close(scale_v_per_div, 0.5f64)
+            assert centre_test_close(timebase_s_per_div, 0.1f64)
+            assert generation == 2u64
+        }
+        _ => assert false,
+    }
+    assert centre_test_close(settings.timebase_s_per_div, 0.1f64)
+    let _ = settings.ch4_scale(ScopeChannel.Four, 0.5f64, NeedleHardwareGate.ready())
+    assert settings.generation == 3u64
+    assert settings.ch4_scale(ScopeChannel.Four, 0.4f64, NeedleHardwareGate.ready()) is .Ok(_)
+    let _ = settings.timebase(ScopeChannel.Four, 0.2f64, NeedleHardwareGate.ready())
+    let scale_limits_ok = NeedleScopeSettings.scale_valid(MIN_SCOPE_CH4_SCALE_V_PER_DIV)
+        && NeedleScopeSettings.scale_valid(MAX_SCOPE_CH4_SCALE_V_PER_DIV)
+        && !NeedleScopeSettings.scale_valid(MIN_SCOPE_CH4_SCALE_V_PER_DIV / 2.0f64)
+    assert scale_limits_ok
+    let timebase_limits_ok = NeedleScopeSettings.timebase_valid(MIN_SCOPE_TIMEBASE_S_PER_DIV)
+        && NeedleScopeSettings.timebase_valid(MAX_SCOPE_TIMEBASE_S_PER_DIV)
+        && !NeedleScopeSettings.timebase_valid(MAX_SCOPE_TIMEBASE_S_PER_DIV * 2.0f64)
+    assert timebase_limits_ok
+    let read_action = NeedleHardwareAction.RequestLvdtReadback {
+        channel: OscilloscopeChannel.Four
+        generation: 2u64
+    }
+    assert needle_hardware_action_label(read_action).contains("Read LVDT CH4")
+    let read_commands = needle_hardware_action_commands(read_action)
+    match read_commands {
+        .Ok(commands) => {
+            assert commands.len() == 2u64
+            match commands.get_cloned(0u64) {
+                .Some(OscilloscopeCommand.QueryMeanVoltage(channel)) => assert channel is OscilloscopeChannel.Four,
+                _ => assert false,
+            }
+        }
+        .Err(_) => assert false,
+    }
+    let configure_action = NeedleHardwareAction.ConfigureScope {
+        channel: OscilloscopeChannel.Four
+        scale_v_per_div: 0.5f64
+        timebase_s_per_div: 0.1f64
+        generation: 3u64
+    }
+    let configure_commands = needle_hardware_action_commands(configure_action)
+    match configure_commands {
+        .Ok(commands) => assert commands.len() == 6u64,
+        .Err(_) => assert false,
+    }
+    let enable_action = NeedleHardwareAction.EnableAmplifier { generation: 4u64 }
+    match needle_hardware_action_commands(enable_action) {
+        .Ok(commands) => assert commands.len() == 0u64,
+        .Err(_) => assert false,
+    }
+    assert needle_hardware_action_label(enable_action).contains("amplifier on")
+    assert needle_hardware_action_label(NeedleHardwareAction.DisableAmplifier { generation: 5u64 }).contains("amplifier off")
+}
+
+test "needle calibration draft validates separation captures points and reports truth" {
+    let draft = NeedleCalibrationDraft.new()
+    assert draft.point_count() == 0u64
+    assert draft.summary() == "Calibration not set"
+    assert draft.fit_calibration(1_000u64) is .Err(NeedleLvdtError.CalibrationPointsIncomplete)
+    assert draft.set_separation_mm(0.0f64) is .Err(NeedleLvdtError.Calibration { source: NeedleCalibrationError.SeparationNotFinite })
+    assert draft.set_separation_mm(std.f64.NAN) is .Err(NeedleLvdtError.Calibration { source: NeedleCalibrationError.SeparationNotFinite })
+    let _ = draft.set_separation_mm(1.5f64)
+    assert centre_test_close(draft.separation_mm, 1.5f64)
+    let bad_a = draft.capture_point_a(std.f64.NAN, 100u64)
+    assert bad_a is .Err(NeedleLvdtError.Calibration { source: NeedleCalibrationError.LvdtVoltageNotFinite })
+    let point_a = draft.capture_point_a(0.0f64, 100u64)
+    match point_a {
+        .Ok(point) => assert centre_test_close(point.position_mm, -0.75f64),
+        .Err(_) => assert false,
+    }
+    assert draft.point_count() == 1u64
+    assert draft.summary() == "Point A captured; point B missing"
+    let point_b = draft.capture_point_b(1.5f64, 200u64)
+    match point_b {
+        .Ok(point) => assert centre_test_close(point.position_mm, 0.75f64),
+        .Err(_) => assert false,
+    }
+    assert draft.point_count() == 2u64
+    assert draft.summary() == "Points A and B captured; fit pending"
+    let zero_timestamp = draft.fit_calibration(0u64)
+    assert zero_timestamp is .Err(NeedleLvdtError.Calibration { source: NeedleCalibrationError.CalibrationTimestampRequired })
+    let fitted = draft.fit_calibration(1_234u64)
+    match fitted {
+        .Ok(calibration) => {
+            assert centre_test_close(calibration.zero_voltage_v, 0.75f64)
+            assert centre_test_close(calibration.volts_per_mm, 1.0f64)
+            assert calibration.calibrated_unix_ms == 1_234u64
+        }
+        .Err(_) => assert false,
+    }
+    assert draft.calibrated is .Some(_)
+    assert draft.summary().contains("Calibrated at 1234 ms")
+    let _ = draft.set_direction(CalibrationDirection.AToBRetracts)
+    assert draft.point_count() == 0u64
+    assert draft.calibrated is .None
+    assert draft.summary() == "Calibration not set"
+    let retract_a = draft.capture_point_a(1.0f64, 300u64)
+    match retract_a {
+        .Ok(point) => assert centre_test_close(point.position_mm, 0.75f64),
+        .Err(_) => assert false,
+    }
+    let point_b_only = draft.capture_point_b(0.0f64, 400u64)
+    assert point_b_only is .Ok(_)
+    assert draft.fit_calibration(2_000u64) is .Ok(_)
+    draft.clear()
+    assert draft.point_count() == 0u64
+    assert draft.calibrated is .None
+    assert draft.summary() == "Calibration not set"
+}
+
+test "needle target drag arrows soft limits envelope and uncalibrated truth" {
+    let model = NeedleTargetModel.new()
+    assert model.target_label() == "0.000 mm · Within soft limits"
+    assert model.proximity() is LimitProximity.Unknown
+    assert model.proximity().label() == "Uncalibrated"
+    assert model.envelope_label() == "Envelope not measured"
+    assert model.soft_limits_label() == "Soft limits -2.00 to 2.00 mm"
+    let limited = model.set_target_mm(5.0f64)
+    assert needle_target_close(limited, 2.0f64)
+    assert model.target_label().contains("Soft limit exceeded")
+    assert model.proximity() is LimitProximity.Exceeded
+    assert model.set_target_mm(std.f64.NAN) is .Err(NeedleLvdtError.InvalidDisplacement { .. })
+    let negative = model.set_target_mm(-5.0f64)
+    assert needle_target_close(negative, -2.0f64)
+    let invalid_limits = model.set_soft_limits(centre_test_soft_limits(1.0f64, 2.0f64))
+    assert invalid_limits is .Err(NeedleLvdtError.InvalidSoftLimits)
+    let tighter = model.set_soft_limits(centre_test_soft_limits(-0.5f64, 0.5f64))
+    assert tighter is .Ok(())
+    assert centre_test_close(model.target.position_mm() ?? 0.0f64, -0.5f64)
+    let _ = model.set_soft_limits(centre_test_soft_limits(-2.0f64, 2.0f64))
+    let dragged = model.drag_target_fraction(0.5f64, Option<NeedleCalibration>.None, 0.2f64)
+    assert needle_target_close(dragged, 1.0f64)
+    assert model.target_label().contains("Within soft limits")
+    let dragged_neg = model.drag_target_fraction(-2.0f64, Option<NeedleCalibration>.None, 0.2f64)
+    assert needle_target_close(dragged_neg, -2.0f64)
+    assert model.drag_target_fraction(std.f64.NAN, Option<NeedleCalibration>.None, 0.2f64) is .Err(NeedleLvdtError.InvalidFraction { .. })
+    let calibrated_drag = model.drag_target_fraction(0.5f64, .Some(centre_test_calibration()), 0.2f64)
+    assert needle_target_close(calibrated_drag, 0.4f64)
+    let nudged_up = model.nudge_target(NeedleNudgeDirection.Positive, .Some(centre_test_calibration()), 0.2f64)
+    assert needle_target_close(nudged_up, 0.45f64)
+    let nudged_down = model.nudge_target(NeedleNudgeDirection.Negative, .Some(centre_test_calibration()), 0.2f64)
+    assert needle_target_close(nudged_down, 0.4f64)
+    let fraction = model.axis_fraction(.Some(centre_test_calibration()), 0.2f64)
+    match fraction {
+        .Some(value) => assert centre_test_close(value, 0.5f64),
+        .None => assert false,
+    }
+    assert model.observe_envelope(0.5f64, .Some(1.0f64)) is .Ok(())
+    assert model.observe_envelope(-0.5f64, .Some(0.4f64)) is .Ok(())
+    assert model.observe_envelope(2.5f64, .Some(1.0f64)) is .Ok(())
+    assert model.envelope_label() == "Envelope +3.000 mm to -0.700 mm"
+    assert model.proximity() is LimitProximity.Exceeded
+    assert model.observe_envelope(std.f64.NAN, .Some(1.0f64)) is .Err(NeedleLvdtError.InvalidDisplacement { .. })
+    assert model.observe_envelope(0.0f64, .Some(-1.0f64)) is .Err(NeedleLvdtError.InvalidDisplacement { .. })
+    model.clear_envelope()
+    assert model.envelope_label() == "Envelope not measured"
+    assert model.nudge_target(NeedleNudgeDirection.Positive, Option<NeedleCalibration>.None, 0.2f64) is .Ok(_)
+}
+
+test "needle amplifier operator toggle stays fail closed until confirmed readback" {
+    let model = NeedleAmplifierModel.new()
+    assert model.state is NeedleAmplifierState.Unknown
+    assert !model.state.is_truthfully_off()
+    assert !model.state.is_energized()
+    assert model.state.label().contains("verify amplifier physically")
+    assert model.toggle(true, NeedleHardwareGate.unknown()) is .Err(NeedleLvdtError.HardwareBlocked { reason: NeedleHardwareBlock.SupervisorUnknown })
+    assert model.state is NeedleAmplifierState.Unknown
+    assert model.toggle(false, NeedleHardwareGate.ready()) is .Err(NeedleLvdtError.HardwareBlocked { reason: NeedleHardwareBlock.SafetyNotConfirmed })
+    assert model.state is NeedleAmplifierState.Unknown
+    let enable = model.toggle(true, NeedleHardwareGate.ready())
+    assert enable is .Ok(NeedleHardwareAction.EnableAmplifier { generation: 1u64 })
+    assert model.state is NeedleAmplifierState.RequestPending { target_on: true, generation: 1u64 }
+    assert model.state.label().contains("Turning on")
+    assert model.toggle(true, NeedleHardwareGate.ready()) is .Err(NeedleLvdtError.AmplifierBusy)
+    assert model.confirm(2u64, true) is .Err(NeedleLvdtError.StaleAmplifierGeneration { expected: 1u64, received: 2u64 })
+    let mismatch = model.confirm(1u64, false)
+    assert mismatch is .Err(NeedleLvdtError.InvalidAmplifierTransition)
+    assert model.state is NeedleAmplifierState.Faulted { reason: NeedleAmplifierFault.ReadbackMismatch }
+    assert model.toggle(true, NeedleHardwareGate.ready()) is .Err(NeedleLvdtError.AmplifierFaulted)
+    let active = NeedleAmplifierModel.new()
+    let _ = active.toggle(true, NeedleHardwareGate.ready())
+    let confirmed_on = active.confirm(1u64, true)
+    assert confirmed_on is .Ok(())
+    assert active.state is NeedleAmplifierState.ConfirmedOn
+    assert active.state.is_energized()
+    assert !active.state.is_truthfully_off()
+    assert active.state.label() == "On — shaker energized"
+    assert active.state.toggle_label() == "Request amplifier off"
+    let blocked_off = active.toggle(false, NeedleHardwareGate.unknown())
+    assert blocked_off is .Err(NeedleLvdtError.HardwareBlocked { reason: NeedleHardwareBlock.SupervisorUnknown })
+    assert active.state is NeedleAmplifierState.ConfirmedOn
+    let disable = active.toggle(false, NeedleHardwareGate.ready())
+    assert disable is .Ok(NeedleHardwareAction.DisableAmplifier { generation: 2u64 })
+    assert active.state is NeedleAmplifierState.RequestPending { target_on: false, generation: 2u64 }
+    assert active.state.label().contains("Turning off")
+    assert active.confirm(2u64, false) is .Ok(())
+    assert active.state is NeedleAmplifierState.ConfirmedOff
+    assert active.state.is_truthfully_off()
+    assert active.state.label() == "Off"
+    active.link_lost()
+    assert active.state is NeedleAmplifierState.Unknown
+    assert !active.state.is_truthfully_off()
+    let loss = NeedleAmplifierModel.new()
+    let _ = loss.toggle(true, NeedleHardwareGate.ready())
+    let _ = loss.confirm(1u64, true)
+    loss.link_lost()
+    assert loss.state is NeedleAmplifierState.Faulted { reason: NeedleAmplifierFault.LinkLostWhileEnergized }
+    assert loss.state.label().contains("verify amplifier physically")
+    assert !loss.state.is_truthfully_off()
+    let pending_loss = NeedleAmplifierModel.new()
+    let _ = pending_loss.toggle(true, NeedleHardwareGate.ready())
+    pending_loss.link_lost()
+    assert pending_loss.state is NeedleAmplifierState.Faulted { reason: NeedleAmplifierFault.LinkLostWhileEnergized }
+    assert NeedleAmplifierFault.LinkLostWhileEnergized.label().len() > 0u64
+    assert NeedleAmplifierFault.ReadbackMismatch.label().len() > 0u64
+    assert NeedleAmplifierFault.CommandRejected.label().len() > 0u64
+}
+
+test "needle displacement readings label measured replay uncalibrated estimate and relative sources" {
+    let waveform = AppliedWaveform.default()
+    let measured_motion = NeedleMotion.MeasuredLvdt {
+        center_mm: 0.4f64
+        amplitude_mm: 0.1f64
+        freshness: ReadingFreshness.Live
+        raw_mean_voltage_v: 0.6f64
+        peak_to_peak_voltage_v: .Some(0.2f64)
+    }
+    let measured = needle_displacement_reading(measured_motion, waveform, 0.0f64)
+    assert measured.is_measured_mm()
+    assert !measured.is_estimated()
+    assert measured.label() == "Measured LVDT 0.400 mm (Live)"
+    assert measured.provenance_label() == "Measured LVDT"
+    let replay_motion = NeedleMotion.ReplayMeasuredLvdt {
+        position_mm: -0.25f64
+        raw_mean_voltage_v: 0.5f64
+        freshness: ReadingFreshness.Archived
+    }
+    let replay = needle_displacement_reading(replay_motion, waveform, 0.0f64)
+    assert replay.label() == "Replay measured LVDT -0.250 mm (Archived replay)"
+    assert replay.provenance_label() == "Replay measured LVDT"
+    let uncalibrated_motion = NeedleMotion.Uncalibrated {
+        reading: NeedleRawReading.Measured {
+            freshness: ReadingFreshness.Live
+            mean_voltage_v: 0.4f64
+            peak_to_peak_voltage_v: Option<f64>.None
+            measured_unix_ms: 500u64
+        }
+    }
+    let uncalibrated = needle_displacement_reading(uncalibrated_motion, waveform, 0.0f64)
+    assert !uncalibrated.is_measured_mm()
+    assert uncalibrated.label() == "Uncalibrated LVDT 0.4000 V (Live)"
+    assert uncalibrated.provenance_label() == "Uncalibrated LVDT voltage"
+    let estimate_motion = NeedleMotion.AppliedWaveformEstimate { amplitude_mm: 0.36f64 }
+    let estimate = needle_displacement_reading(estimate_motion, waveform, 0.0f64)
+    assert estimate.is_estimated()
+    assert !estimate.is_measured_mm()
+    assert estimate.label() == "Estimated 0.000 mm from applied waveform (not measured)"
+    assert estimate.provenance_label() == "Applied waveform estimate (not measured)"
+    let relative_motion = NeedleMotion.RelativePiezoApproximation {
+        baseline_raw: 10.0f64
+        peak_to_peak_raw: 30.0f64
+        normalized: 0.5f64
+        counts: 42.0f64
+    }
+    let relative = needle_displacement_reading(relative_motion, waveform, 0.0f64)
+    assert !relative.is_measured_mm()
+    assert relative.label().contains("no calibrated millimetres")
+    assert relative.label().contains("42.0 counts")
+    assert relative.provenance_label() == "Relative piezo approximation"
+    assert needle_displacement_reading(NeedleMotion.Failed, waveform, 0.0f64).label() == "Failed"
+    assert needle_displacement_reading(NeedleMotion.Unavailable, waveform, 0.0f64).label() == "Unavailable"
+    assert NeedleDisplacementReading.Pending.label() == "Readback pending (not measured)"
+    assert NeedleDisplacementReading.Unknown.label() == "Unknown"
+}
+
+test "needle lvdt view aggregate update keeps readbacks calibration targets and amplifier truthful" {
+    let view = NeedleLvdtView.new()
+    assert view.hardware.supervisor is NeedleHardwareAvailability.Unknown
+    assert view.hardware.scope is NeedleHardwareAvailability.Unknown
+    assert view.hardware.wavegen is NeedleHardwareAvailability.Unknown
+    assert view.readback.channel is ScopeChannel.Four
+    assert view.displacement_reading() is NeedleDisplacementReading.Unknown
+    assert view.displacement_label() == "Unknown"
+    assert view.readback_provenance_label() == "Unknown"
+    assert view.target_label() == "0.000 mm · Within soft limits"
+    assert view.amplifier_label().contains("Unknown")
+    assert view.amplifier_toggle_label() == "Request amplifier on"
+    assert view.calibration_label() == "Calibration not set"
+    assert view.waveform_label().contains("Derived drive waveform")
+    assert view.waveform_label().contains("estimate")
+    assert view.waveform_amplitude_estimate_mm() > 0.0f64
+    assert view.accessible_label().contains("Needle LVDT CH4")
+    assert view.accessible_label().contains("Unknown")
+    let blocked = needle_lvdt_update(mut view, NeedleLvdtMsg.RequestReadback)
+    assert blocked is .Err(NeedleLvdtError.HardwareBlocked { reason: NeedleHardwareBlock.SupervisorUnknown })
+    assert view.readback.state is NeedleReadbackState.Unavailable { reason: NeedleHardwareBlock.SupervisorUnknown }
+    let hardware = needle_lvdt_update(mut view, NeedleLvdtMsg.SetHardware(NeedleHardwareGate.ready()))
+    assert hardware is .Ok(NeedleLvdtEffect.None)
+    let channel = needle_lvdt_update(mut view, NeedleLvdtMsg.SelectChannel(ScopeChannel.Two))
+    assert channel is .Ok(NeedleLvdtEffect.ReadbackChanged)
+    assert view.readback.channel is ScopeChannel.Two
+    assert view.readback.state is NeedleReadbackState.Unknown
+    let same_channel = needle_lvdt_update(mut view, NeedleLvdtMsg.SelectChannel(ScopeChannel.Two))
+    assert same_channel is .Ok(NeedleLvdtEffect.None)
+    let readback_requested = needle_lvdt_update(mut view, NeedleLvdtMsg.RequestReadback)
+    match readback_requested {
+        .Ok(NeedleLvdtEffect.HardwareRequested { action: NeedleHardwareAction.RequestLvdtReadback { channel, generation } }) => {
+            assert channel is OscilloscopeChannel.Two
+            assert generation == 1u64
+        }
+        _ => assert false,
+    }
+    assert view.readback.state is NeedleReadbackState.Pending { channel: ScopeChannel.Two, generation: 1u64 }
+    assert view.displacement_reading() is NeedleDisplacementReading.Pending
+    assert view.displacement_label() == "Readback pending (not measured)"
+    let calibration_a = needle_lvdt_update(mut view, NeedleLvdtMsg.CaptureCalibrationA {
+        voltage_v: -0.5f64
+        measured_unix_ms: 100u64
+    })
+    assert calibration_a is .Ok(NeedleLvdtEffect.CalibrationChanged)
+    let calibration_b = needle_lvdt_update(mut view, NeedleLvdtMsg.CaptureCalibrationB {
+        voltage_v: 0.5f64
+        measured_unix_ms: 200u64
+    })
+    assert calibration_b is .Ok(NeedleLvdtEffect.CalibrationChanged)
+    assert view.calibration_label().contains("fit pending")
+    let fitted = needle_lvdt_update(mut view, NeedleLvdtMsg.FitCalibration { calibrated_unix_ms: 1_500u64 })
+    assert fitted is .Ok(NeedleLvdtEffect.CalibrationChanged)
+    assert view.calibration_label().contains("Calibrated at 1500 ms")
+    let confirmed = needle_lvdt_update(mut view, NeedleLvdtMsg.ConfirmReadback {
+        channel: ScopeChannel.Two
+        generation: 1u64
+        reading: NeedleReading.Measured {
+            mean_voltage_v: 0.4f64
+            peak_to_peak_voltage_v: .Some(0.2f64)
+            measured_unix_ms: 9_900u64
+        }
+        now_unix_ms: 10_000u64
+    })
+    assert confirmed is .Ok(NeedleLvdtEffect.ReadbackChanged)
+    assert view.displacement_label() == "Measured LVDT 0.400 mm (Live)"
+    assert view.readback_provenance_label() == "Measured LVDT"
+    assert view.accessible_label().contains("Measured LVDT 0.400 mm")
+    let scale_blocked = needle_lvdt_update(mut view, NeedleLvdtMsg.SetHardware(NeedleHardwareGate.unknown()))
+    assert scale_blocked is .Ok(NeedleLvdtEffect.None)
+    let scale_request = needle_lvdt_update(mut view, NeedleLvdtMsg.SetCh4Scale(0.5f64))
+    assert scale_request is .Err(NeedleLvdtError.HardwareBlocked { reason: NeedleHardwareBlock.SupervisorUnknown })
+    assert centre_test_close(view.scope.ch4_scale_v_per_div, DEFAULT_SCOPE_CH4_SCALE_V_PER_DIV)
+    let _ = needle_lvdt_update(mut view, NeedleLvdtMsg.SetHardware(NeedleHardwareGate.ready()))
+    let scale_applied = needle_lvdt_update(mut view, NeedleLvdtMsg.SetCh4Scale(0.5f64))
+    match scale_applied {
+        .Ok(NeedleLvdtEffect.HardwareRequested { action: NeedleHardwareAction.ConfigureScope { scale_v_per_div, generation, .. } }) => {
+            assert centre_test_close(scale_v_per_div, 0.5f64)
+            assert generation == 1u64
+        }
+        _ => assert false,
+    }
+    assert view.scope_label().contains("0.500 V/div")
+    assert needle_lvdt_update(mut view, NeedleLvdtMsg.SetCh4Scale(0.0f64)) is .Err(NeedleLvdtError.InvalidScale { .. })
+    assert needle_lvdt_update(mut view, NeedleLvdtMsg.SetTimebase(0.1f64)) is .Ok(NeedleLvdtEffect.HardwareRequested { .. })
+    assert view.scope_label().contains("0.100 s/div")
+    let target = needle_lvdt_update(mut view, NeedleLvdtMsg.SetTargetMm(1.0f64))
+    assert target is .Ok(NeedleLvdtEffect.TargetChanged)
+    assert view.target_label() == "1.000 mm · Within soft limits"
+    let dragged = needle_lvdt_update(mut view, NeedleLvdtMsg.DragTarget { fraction: 0.25f64 })
+    assert dragged is .Ok(NeedleLvdtEffect.TargetChanged)
+    match view.target.target.position_mm() {
+        .Some(position_mm) => assert centre_test_close(position_mm, 0.5f64),
+        .None => assert false,
+    }
+    let nudged = needle_lvdt_update(mut view, NeedleLvdtMsg.NudgeTarget(NeedleNudgeDirection.Positive))
+    assert nudged is .Ok(NeedleLvdtEffect.TargetChanged)
+    match view.target.target.position_mm() {
+        .Some(position_mm) => assert centre_test_close(position_mm, 0.55f64),
+        .None => assert false,
+    }
+    let envelope = needle_lvdt_update(mut view, NeedleLvdtMsg.ObserveEnvelope {
+        center_mm: 0.2f64
+        peak_to_peak_mm: .Some(0.4f64)
+    })
+    assert envelope is .Ok(NeedleLvdtEffect.EnvelopeChanged)
+    assert view.envelope_label().contains("+0.400 mm")
+    let cleared_envelope = needle_lvdt_update(mut view, NeedleLvdtMsg.ClearEnvelope)
+    assert cleared_envelope is .Ok(NeedleLvdtEffect.EnvelopeChanged)
+    assert view.envelope_label() == "Envelope not measured"
+    assert needle_lvdt_update(mut view, NeedleLvdtMsg.SetSoftLimits(centre_test_soft_limits(1.0f64, 2.0f64))) is .Err(NeedleLvdtError.InvalidSoftLimits)
+    let waveform = AppliedWaveform.new(WaveformFunction.Square, 2.0f64, 0.5f64, 0.0f64, 0.0f64)
+    let waveform_update = needle_lvdt_update(mut view, NeedleLvdtMsg.SetWaveform(waveform))
+    assert waveform_update is .Ok(NeedleLvdtEffect.WaveformChanged)
+    assert view.waveform_label().contains("Square")
+    let progress_update = needle_lvdt_update(mut view, NeedleLvdtMsg.SetWaveformProgress(0.25f64))
+    assert progress_update is .Ok(NeedleLvdtEffect.WaveformChanged)
+    assert centre_test_close(view.progress_cycles, 0.25f64)
+    let bad_progress = needle_lvdt_update(mut view, NeedleLvdtMsg.SetWaveformProgress(std.f64.NAN))
+    assert bad_progress is .Err(NeedleLvdtError.InvalidWaveformProgress { .. })
+    assert view.accessible_label().contains("0.500 mm")
+    let _ = needle_lvdt_update(mut view, NeedleLvdtMsg.SetWaveformProgress(0.0f64))
+    let amp_blocked = needle_lvdt_update(mut view, NeedleLvdtMsg.ToggleAmplifier { safety_clear: false })
+    assert amp_blocked is .Err(NeedleLvdtError.HardwareBlocked { reason: NeedleHardwareBlock.SafetyNotConfirmed })
+    let amp_requested = needle_lvdt_update(mut view, NeedleLvdtMsg.ToggleAmplifier { safety_clear: true })
+    match amp_requested {
+        .Ok(NeedleLvdtEffect.HardwareRequested { action: NeedleHardwareAction.EnableAmplifier { generation } }) => assert generation == 1u64,
+        _ => assert false,
+    }
+    assert view.amplifier_label().contains("Turning on")
+    assert needle_lvdt_update(mut view, NeedleLvdtMsg.ConfirmAmplifier { generation: 2u64, on: true }) is .Err(NeedleLvdtError.StaleAmplifierGeneration { expected: 1u64, received: 2u64 })
+    assert needle_lvdt_update(mut view, NeedleLvdtMsg.ConfirmAmplifier { generation: 1u64, on: true }) is .Ok(NeedleLvdtEffect.AmplifierChanged)
+    assert view.amplifier_label() == "On — shaker energized"
+    assert needle_lvdt_update(mut view, NeedleLvdtMsg.AmplifierLinkLost) is .Ok(NeedleLvdtEffect.AmplifierChanged)
+    assert view.amplifier_label().contains("verify amplifier physically")
+    assert view.accessible_label().contains("Fault")
+    let descriptor = view.descriptor()
+    assert descriptor.channel is ScopeChannel.Two
+    assert descriptor.channel_label == "CH2"
+    assert descriptor.channel_tabs.len() == 4u64
+    let selected_tabs: u64 = 0u64
+    for index in 0..descriptor.channel_tabs.len() {
+        match descriptor.channel_tabs.get_cloned(index) {
+            .Some(tab) => {
+                assert tab.key.len() > 0u64
+                if tab.selected {
+                    selected_tabs += 1u64
+                    assert tab.channel is ScopeChannel.Two
+                    assert tab.flags == (ui.SELECTABLE | ui.SELECTED)
+                    assert tab.accessible_label == "CH2 LVDT channel, selected"
+                }
+            }
+            .None => assert false,
+        }
+    }
+    assert selected_tabs == 1u64
+    assert descriptor.displacement_label == "Measured LVDT 0.500 mm (Live)"
+    assert descriptor.readback_provenance_label == "Measured LVDT"
+    assert descriptor.travel_fraction is .Some(_)
+    assert descriptor.soft_limits_label.contains("Soft limits")
+    assert descriptor.scope_label.contains("CH4 scale")
+    assert descriptor.waveform_label.contains("Square")
+    assert descriptor.calibration_label.contains("Calibrated")
+    assert descriptor.accessible_label.contains("Needle LVDT CH2")
+    assert NeedleReadbackFailure.ScopeReportedFailure.label().len() > 0u64
+    assert NeedleReadbackFailure.MalformedReadback.label().len() > 0u64
+    assert NeedleReadbackFailure.NonFiniteVoltage.label().len() > 0u64
+    assert NeedleReadbackFailure.StaleGeneration.label().len() > 0u64
+    assert NeedleReadbackFailure.Timeout.label().len() > 0u64
+    assert NeedleLvdtError.NoPendingReadback.message().len() > 0u64
+    assert NeedleLvdtError.InvalidSoftLimits.message().len() > 0u64
+    assert NeedleLvdtError.AmplifierBusy.message().len() > 0u64
+    assert NeedleLvdtError.InvalidAmplifierTransition.message().len() > 0u64
+}

@@ -1,0 +1,2397 @@
+namespace prophesee_capture
+
+pub const CENTRE_MAX_SLOTS: u64 = 4u64
+pub const CENTRE_MAX_TABS_PER_SLOT: u64 = 4u64
+
+@derive(Copy, Eq, Show)
+pub enum CentrePaneKind {
+    Events
+    Contact
+    Needle
+    LvdtVoltage
+    Activity
+}
+
+pub fn CentrePaneKind.label(kind: CentrePaneKind) -> str {
+    match kind {
+        CentrePaneKind.Events => "Events"
+        CentrePaneKind.Contact => "Contact"
+        CentrePaneKind.Needle => "Needle"
+        CentrePaneKind.LvdtVoltage => "LVDT voltage"
+        CentrePaneKind.Activity => "Event activity"
+    }
+}
+
+pub fn CentrePaneKind.description(kind: CentrePaneKind) -> str {
+    match kind {
+        CentrePaneKind.Events => "Event camera preview"
+        CentrePaneKind.Contact => "Piezo contact graph with quantile bands and onset ticks"
+        CentrePaneKind.Needle => "Needle displacement, target and LVDT readback"
+        CentrePaneKind.LvdtVoltage => "Recorded LVDT voltage readback"
+        CentrePaneKind.Activity => "Events per time bin"
+    }
+}
+
+pub fn CentrePaneKind.key(kind: CentrePaneKind) -> str {
+    match kind {
+        CentrePaneKind.Events => "events"
+        CentrePaneKind.Contact => "contact"
+        CentrePaneKind.Needle => "needle"
+        CentrePaneKind.LvdtVoltage => "lvdt-voltage"
+        CentrePaneKind.Activity => "activity"
+    }
+}
+
+pub fn CentrePaneKind.accessible_label(kind: CentrePaneKind) -> str {
+    "${kind.label()} pane: ${kind.description()}"
+}
+
+pub fn CentrePaneKind.to_centre_view(kind: CentrePaneKind) -> Option<CentreView> {
+    match kind {
+        CentrePaneKind.Events => .Some(CentreView.Events)
+        CentrePaneKind.Contact => .Some(CentreView.Piezo)
+        CentrePaneKind.Needle => .Some(CentreView.Needle)
+        CentrePaneKind.LvdtVoltage | CentrePaneKind.Activity => .None
+    }
+}
+
+pub fn centre_pane_from_view(view: CentreView) -> Option<CentrePaneKind> {
+    match view {
+        CentreView.Events => .Some(CentrePaneKind.Events)
+        CentreView.Piezo => .Some(CentrePaneKind.Contact)
+        CentreView.Needle => .Some(CentrePaneKind.Needle)
+        CentreView.Split => .None
+    }
+}
+
+pub fn CentrePaneKind.plot_kind(kind: CentrePaneKind) -> Option<PlotKind> {
+    match kind {
+        CentrePaneKind.Events => .None
+        CentrePaneKind.Contact => .Some(PlotKind.PiezoContact)
+        CentrePaneKind.Needle => .Some(PlotKind.NeedleDisplacement)
+        CentrePaneKind.LvdtVoltage => .Some(PlotKind.NeedleLvdtVoltage)
+        CentrePaneKind.Activity => .Some(PlotKind.ActivityTimeline)
+    }
+}
+
+@derive(Eq)
+pub struct CentreSlot {
+    pub tabs: Vec<CentrePaneKind> = []
+    pub selected: u64 = 0u64
+}
+
+pub fn CentreSlot.new(kind: CentrePaneKind) -> CentreSlot {
+    let tabs: Vec<CentrePaneKind> = []
+    tabs.push(kind)
+    CentreSlot {
+        tabs: move tabs
+        selected: 0u64
+    }
+}
+
+priv fn centre_slot_contains(slot: CentreSlot, kind: CentrePaneKind) -> bool {
+    let index: u64 = 0u64
+    while index < slot.tabs.len() {
+        match slot.tabs.get_cloned(index) {
+            .Some(existing) => {
+                if existing == kind {
+                    return true
+                }
+            }
+            .None => {}
+        }
+        index += 1u64
+    }
+    false
+}
+
+pub fn CentreSlot.selected_kind(slot: CentreSlot) -> Option<CentrePaneKind> {
+    slot.tabs.get_cloned(slot.selected)
+}
+
+pub fn CentreSlot.is_valid(slot: CentreSlot) -> bool {
+    slot.tabs.len() > 0u64
+        && slot.tabs.len() <= CENTRE_MAX_TABS_PER_SLOT
+        && slot.selected < slot.tabs.len()
+}
+
+priv fn centre_default_slots() -> Vec<CentreSlot> {
+    let slots: Vec<CentreSlot> = Vec.with_capacity<CentreSlot>(2u64)
+    let first_tabs: Vec<CentrePaneKind> = []
+    first_tabs.push(CentrePaneKind.Events)
+    first_tabs.push(CentrePaneKind.Contact)
+    first_tabs.push(CentrePaneKind.Needle)
+    slots.push(CentreSlot { tabs: move first_tabs, selected: 0u64 })
+    let second_tabs: Vec<CentrePaneKind> = []
+    second_tabs.push(CentrePaneKind.Contact)
+    second_tabs.push(CentrePaneKind.Needle)
+    second_tabs.push(CentrePaneKind.LvdtVoltage)
+    slots.push(CentreSlot { tabs: move second_tabs, selected: 1u64 })
+    slots
+}
+
+@derive(Copy, Eq, Show)
+pub enum CentreWorkspaceError {
+    NotInSplitView
+    SlotOutOfRange { index: u64, count: u64 }
+    TabOutOfRange { slot: u64, index: u64, count: u64 }
+    PaneRequiresSplit { kind: CentrePaneKind }
+    DuplicateTab { slot: u64, kind: CentrePaneKind }
+    TabLimit { slot: u64, limit: u64 }
+    SlotLimit { limit: u64 }
+    LastTab { slot: u64 }
+    LastSlot
+}
+
+pub fn CentreWorkspaceError.message(error: CentreWorkspaceError) -> str {
+    match error {
+        CentreWorkspaceError.NotInSplitView => "Open the Split centre view to edit its panes."
+        CentreWorkspaceError.SlotOutOfRange { index, count } => "Centre split slot ${index} is outside 0..${count}."
+        CentreWorkspaceError.TabOutOfRange { slot, index, count } => "Centre slot ${slot} tab ${index} is outside 0..${count}."
+        CentreWorkspaceError.PaneRequiresSplit { kind } => "${kind.label()} pane requires the Split centre view."
+        CentreWorkspaceError.DuplicateTab { slot, kind } => "Centre slot ${slot} already contains the ${kind.label()} tab."
+        CentreWorkspaceError.TabLimit { slot, limit } => "Centre slot ${slot} cannot exceed ${limit} tabs."
+        CentreWorkspaceError.SlotLimit { limit } => "Centre split layout cannot exceed ${limit} slots."
+        CentreWorkspaceError.LastTab { slot } => "Centre slot ${slot} must keep at least one tab."
+        CentreWorkspaceError.LastSlot => "Centre split layout must keep at least one slot."
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CentreWorkspaceEffect {
+    None
+    ViewChanged { view: CentreView }
+    SlotSelected { index: u64 }
+    TabSelected { slot: u64, tab: u64 }
+    TabAdded { slot: u64, kind: CentrePaneKind, index: u64 }
+    TabRemoved { slot: u64, kind: CentrePaneKind }
+    TabReordered { slot: u64, from: u64, to: u64 }
+    SlotAdded { index: u64, kind: CentrePaneKind }
+    SlotRemoved { index: u64 }
+    SlotReordered { from: u64, to: u64 }
+    SplitReset
+}
+
+pub enum CentreWorkspaceMsg {
+    SelectView(CentreView)
+    SelectPane(CentrePaneKind)
+    SelectSlot(u64)
+    SelectSlotTab { slot: u64, tab: u64 }
+    AddTab { slot: u64, kind: CentrePaneKind }
+    RemoveTab { slot: u64, tab: u64 }
+    ReorderTab { slot: u64, from: u64, to: u64 }
+    AddSlot { kind: CentrePaneKind }
+    RemoveSlot(u64)
+    ReorderSlot { from: u64, to: u64 }
+    ResetSplit
+}
+
+pub struct CentreWorkspaceState {
+    pub view: CentreView = CentreView.Events
+    pub slots: Vec<CentreSlot> = []
+    pub selected_slot: u64 = 0u64
+}
+
+pub fn CentreWorkspaceState.new() -> CentreWorkspaceState {
+    let slots: Vec<CentreSlot> = centre_default_slots()
+    CentreWorkspaceState {
+        view: CentreView.Events
+        slots: slots
+        selected_slot: 0u64
+    }
+}
+
+pub fn CentreWorkspaceState.from_view(view: CentreView) -> CentreWorkspaceState {
+    let state = CentreWorkspaceState.new()
+    state.view = view
+    state
+}
+
+pub fn CentreWorkspaceState.from_settings(settings: Settings) -> CentreWorkspaceState {
+    CentreWorkspaceState.from_view(settings.default_centre_view)
+}
+
+pub fn CentreWorkspaceState.settings_edit(state: CentreWorkspaceState) -> SettingsEdit {
+    SettingsEdit.SetDefaultCentreView(state.view)
+}
+
+pub fn CentreWorkspaceState.slot_count(state: CentreWorkspaceState) -> u64 {
+    state.slots.len()
+}
+
+pub fn CentreWorkspaceState.selected_slot_descriptor(state: CentreWorkspaceState) -> Option<CentreSlot> {
+    state.slots.get_cloned(state.selected_slot)
+}
+
+pub fn CentreWorkspaceState.selected_pane(state: CentreWorkspaceState) -> Option<CentrePaneKind> {
+    if !(state.view == CentreView.Split) {
+        return centre_pane_from_view(state.view)
+    }
+    match state.slots.get_cloned(state.selected_slot) {
+        .Some(slot) => slot.selected_kind()
+        .None => .None
+    }
+}
+
+priv fn centre_slot_at(slots: Vec<CentreSlot>, index: u64) -> Result<CentreSlot, CentreWorkspaceError> {
+    match slots.get_cloned(index) {
+        .Some(slot) => .Ok(slot)
+        .None => .Err(CentreWorkspaceError.SlotOutOfRange { index: index, count: slots.len() })
+    }
+}
+
+priv fn centre_replace_slot(
+    slots: Vec<CentreSlot>,
+    index: u64,
+    replacement: CentreSlot,
+) -> Result<Vec<CentreSlot>, CentreWorkspaceError> {
+    let count: u64 = slots.len()
+    if index >= count {
+        return .Err(CentreWorkspaceError.SlotOutOfRange { index: index, count: count })
+    }
+    let next: Vec<CentreSlot> = Vec.with_capacity<CentreSlot>(count)
+    let cursor: u64 = 0u64
+    while cursor < count {
+        if cursor == index {
+            next.push(replacement.clone())
+        } else {
+            match slots.get_cloned(cursor) {
+                .Some(slot) => next.push(slot)
+                .None => {}
+            }
+        }
+        cursor += 1u64
+    }
+    .Ok(next)
+}
+
+priv fn centre_adjust_index(selected: u64, from: u64, to: u64) -> u64 {
+    if selected == from {
+        to
+    } else if from < selected && selected <= to {
+        selected - 1u64
+    } else if to <= selected && selected < from {
+        selected + 1u64
+    } else {
+        selected
+    }
+}
+
+priv fn centre_removed_index(selected: u64, removed: u64, new_count: u64) -> u64 {
+    if selected > removed {
+        selected - 1u64
+    } else if selected == removed {
+        if removed >= new_count {
+            if new_count == 0u64 {
+                0u64
+            } else {
+                new_count - 1u64
+            }
+        } else {
+            removed
+        }
+    } else {
+        selected
+    }
+}
+
+priv fn centre_reorder_tabs(
+    tabs: Vec<CentrePaneKind>,
+    from: u64,
+    to: u64,
+) -> Result<Vec<CentrePaneKind>, CentreWorkspaceError> {
+    let count: u64 = tabs.len()
+    if from >= count {
+        return .Err(CentreWorkspaceError.TabOutOfRange {
+            slot: 0u64
+            index: from
+            count: count
+        })
+    }
+    if to >= count {
+        return .Err(CentreWorkspaceError.TabOutOfRange {
+            slot: 0u64
+            index: to
+            count: count
+        })
+    }
+    if from == to {
+        return .Ok(tabs.clone())
+    }
+    let .Some(moved) = tabs.get_cloned(from) else {
+        return .Err(CentreWorkspaceError.TabOutOfRange { slot: 0u64, index: from, count: count })
+    }
+    let remaining: Vec<CentrePaneKind> = Vec.with_capacity<CentrePaneKind>(count - 1u64)
+    let cursor: u64 = 0u64
+    while cursor < count {
+        if cursor != from {
+            match tabs.get_cloned(cursor) {
+                .Some(kind) => remaining.push(kind)
+                .None => {}
+            }
+        }
+        cursor += 1u64
+    }
+    let result: Vec<CentrePaneKind> = Vec.with_capacity<CentrePaneKind>(count)
+    let insert: u64 = 0u64
+    while insert <= remaining.len() {
+        if insert == to {
+            result.push(moved)
+        }
+        if insert < remaining.len() {
+            match remaining.get_cloned(insert) {
+                .Some(kind) => result.push(kind)
+                .None => {}
+            }
+        }
+        insert += 1u64
+    }
+    .Ok(result)
+}
+
+priv fn centre_adapt_tab_error(error: CentreWorkspaceError, slot: u64) -> CentreWorkspaceError {
+    match error {
+        CentreWorkspaceError.TabOutOfRange { index, count, .. } => {
+            CentreWorkspaceError.TabOutOfRange { slot: slot, index: index, count: count }
+        }
+        other => other,
+    }
+}
+
+priv fn centre_reorder_slots(
+    slots: Vec<CentreSlot>,
+    from: u64,
+    to: u64,
+) -> Result<Vec<CentreSlot>, CentreWorkspaceError> {
+    let count: u64 = slots.len()
+    if from >= count {
+        return .Err(CentreWorkspaceError.SlotOutOfRange { index: from, count: count })
+    }
+    if to >= count {
+        return .Err(CentreWorkspaceError.SlotOutOfRange { index: to, count: count })
+    }
+    if from == to {
+        return .Ok(slots.clone())
+    }
+    let .Some(moved) = slots.get_cloned(from) else {
+        return .Err(CentreWorkspaceError.SlotOutOfRange { index: from, count: count })
+    }
+    let remaining: Vec<CentreSlot> = Vec.with_capacity<CentreSlot>(count - 1u64)
+    let cursor: u64 = 0u64
+    while cursor < count {
+        if cursor != from {
+            match slots.get_cloned(cursor) {
+                .Some(slot) => remaining.push(slot)
+                .None => {}
+            }
+        }
+        cursor += 1u64
+    }
+    let result: Vec<CentreSlot> = Vec.with_capacity<CentreSlot>(count)
+    let insert: u64 = 0u64
+    while insert <= remaining.len() {
+        if insert == to {
+            result.push(moved.clone())
+        }
+        if insert < remaining.len() {
+            match remaining.get_cloned(insert) {
+                .Some(slot) => result.push(slot)
+                .None => {}
+            }
+        }
+        insert += 1u64
+    }
+    .Ok(result)
+}
+
+pub fn centre_workspace_update(
+    mut state: CentreWorkspaceState,
+    move msg: CentreWorkspaceMsg,
+) -> Result<CentreWorkspaceEffect, CentreWorkspaceError> {
+    match msg {
+        CentreWorkspaceMsg.SelectView(view) => {
+            state.view = view
+            if view == CentreView.Split && state.slots.len() == 0u64 {
+                state.slots = centre_default_slots()
+                state.selected_slot = 0u64
+            }
+            if state.selected_slot >= state.slots.len() && state.slots.len() > 0u64 {
+                state.selected_slot = 0u64
+            }
+            .Ok(CentreWorkspaceEffect.ViewChanged { view: view })
+        }
+        CentreWorkspaceMsg.SelectPane(kind) => {
+            match kind.to_centre_view() {
+                .Some(view) => {
+                    state.view = view
+                    .Ok(CentreWorkspaceEffect.ViewChanged { view: view })
+                }
+                .None => .Err(CentreWorkspaceError.PaneRequiresSplit { kind: kind }),
+            }
+        }
+        CentreWorkspaceMsg.SelectSlot(index) => {
+            if !(state.view == CentreView.Split) {
+                return .Err(CentreWorkspaceError.NotInSplitView)
+            }
+            let count: u64 = state.slots.len()
+            if index >= count {
+                return .Err(CentreWorkspaceError.SlotOutOfRange { index: index, count: count })
+            }
+            state.selected_slot = index
+            .Ok(CentreWorkspaceEffect.SlotSelected { index: index })
+        }
+        CentreWorkspaceMsg.SelectSlotTab { slot, tab } => {
+            if !(state.view == CentreView.Split) {
+                return .Err(CentreWorkspaceError.NotInSplitView)
+            }
+            let current = centre_slot_at(state.slots.clone(), slot)?
+            if tab >= current.tabs.len() {
+                return .Err(CentreWorkspaceError.TabOutOfRange {
+                    slot: slot
+                    index: tab
+                    count: current.tabs.len()
+                })
+            }
+            let updated = CentreSlot { tabs: current.tabs.clone(), selected: tab }
+            state.slots = centre_replace_slot(state.slots.clone(), slot, updated)?
+            .Ok(CentreWorkspaceEffect.TabSelected { slot: slot, tab: tab })
+        }
+        CentreWorkspaceMsg.AddTab { slot, kind } => {
+            if !(state.view == CentreView.Split) {
+                return .Err(CentreWorkspaceError.NotInSplitView)
+            }
+            let current = centre_slot_at(state.slots.clone(), slot)?
+            if centre_slot_contains(current, kind) {
+                return .Err(CentreWorkspaceError.DuplicateTab { slot: slot, kind: kind })
+            }
+            if current.tabs.len() >= CENTRE_MAX_TABS_PER_SLOT {
+                return .Err(CentreWorkspaceError.TabLimit { slot: slot, limit: CENTRE_MAX_TABS_PER_SLOT })
+            }
+            let tabs: Vec<CentrePaneKind> = current.tabs.clone()
+            tabs.push(kind)
+            let new_index: u64 = tabs.len() - 1u64
+            let updated = CentreSlot { tabs: move tabs, selected: new_index }
+            state.slots = centre_replace_slot(state.slots.clone(), slot, updated)?
+            .Ok(CentreWorkspaceEffect.TabAdded { slot: slot, kind: kind, index: new_index })
+        }
+        CentreWorkspaceMsg.RemoveTab { slot, tab } => {
+            if !(state.view == CentreView.Split) {
+                return .Err(CentreWorkspaceError.NotInSplitView)
+            }
+            let current = centre_slot_at(state.slots.clone(), slot)?
+            let count: u64 = current.tabs.len()
+            if count <= 1u64 {
+                return .Err(CentreWorkspaceError.LastTab { slot: slot })
+            }
+            if tab >= count {
+                return .Err(CentreWorkspaceError.TabOutOfRange { slot: slot, index: tab, count: count })
+            }
+            let .Some(removed_kind) = current.tabs.get_cloned(tab) else {
+                return .Err(CentreWorkspaceError.TabOutOfRange { slot: slot, index: tab, count: count })
+            }
+            let tabs: Vec<CentrePaneKind> = Vec.with_capacity<CentrePaneKind>(count - 1u64)
+            let cursor: u64 = 0u64
+            while cursor < count {
+                if cursor != tab {
+                    match current.tabs.get_cloned(cursor) {
+                        .Some(kind) => tabs.push(kind)
+                        .None => {}
+                    }
+                }
+                cursor += 1u64
+            }
+            let new_selected: u64 = centre_removed_index(current.selected, tab, tabs.len())
+            let updated = CentreSlot { tabs: move tabs, selected: new_selected }
+            state.slots = centre_replace_slot(state.slots.clone(), slot, updated)?
+            .Ok(CentreWorkspaceEffect.TabRemoved { slot: slot, kind: removed_kind })
+        }
+        CentreWorkspaceMsg.ReorderTab { slot, from, to } => {
+            if !(state.view == CentreView.Split) {
+                return .Err(CentreWorkspaceError.NotInSplitView)
+            }
+            let current = centre_slot_at(state.slots.clone(), slot)?
+            if from == to {
+                return .Ok(CentreWorkspaceEffect.None)
+            }
+            let reordered = match centre_reorder_tabs(current.tabs.clone(), from, to) {
+                .Ok(tabs) => tabs
+                .Err(error) => return .Err(centre_adapt_tab_error(error, slot)),
+            }
+            let new_selected: u64 = centre_adjust_index(current.selected, from, to)
+            let updated = CentreSlot { tabs: move reordered, selected: new_selected }
+            state.slots = centre_replace_slot(state.slots.clone(), slot, updated)?
+            .Ok(CentreWorkspaceEffect.TabReordered { slot: slot, from: from, to: to })
+        }
+        CentreWorkspaceMsg.AddSlot { kind } => {
+            if !(state.view == CentreView.Split) {
+                return .Err(CentreWorkspaceError.NotInSplitView)
+            }
+            let count: u64 = state.slots.len()
+            if count >= CENTRE_MAX_SLOTS {
+                return .Err(CentreWorkspaceError.SlotLimit { limit: CENTRE_MAX_SLOTS })
+            }
+            let slots: Vec<CentreSlot> = state.slots.clone()
+            let added = CentreSlot.new(kind)
+            slots.push(added)
+            let new_index: u64 = slots.len() - 1u64
+            state.slots = move slots
+            state.selected_slot = new_index
+            .Ok(CentreWorkspaceEffect.SlotAdded { index: new_index, kind: kind })
+        }
+        CentreWorkspaceMsg.RemoveSlot(index) => {
+            if !(state.view == CentreView.Split) {
+                return .Err(CentreWorkspaceError.NotInSplitView)
+            }
+            let count: u64 = state.slots.len()
+            if count <= 1u64 {
+                return .Err(CentreWorkspaceError.LastSlot)
+            }
+            if index >= count {
+                return .Err(CentreWorkspaceError.SlotOutOfRange { index: index, count: count })
+            }
+            let slots: Vec<CentreSlot> = Vec.with_capacity<CentreSlot>(count - 1u64)
+            let cursor: u64 = 0u64
+            while cursor < count {
+                if cursor != index {
+                    match state.slots.get_cloned(cursor) {
+                        .Some(slot) => slots.push(slot)
+                        .None => {}
+                    }
+                }
+                cursor += 1u64
+            }
+            let new_count: u64 = slots.len()
+            state.selected_slot = centre_removed_index(state.selected_slot, index, new_count)
+            state.slots = move slots
+            .Ok(CentreWorkspaceEffect.SlotRemoved { index: index })
+        }
+        CentreWorkspaceMsg.ReorderSlot { from, to } => {
+            if !(state.view == CentreView.Split) {
+                return .Err(CentreWorkspaceError.NotInSplitView)
+            }
+            if from == to {
+                return .Ok(CentreWorkspaceEffect.None)
+            }
+            let reordered = centre_reorder_slots(state.slots.clone(), from, to)?
+            state.selected_slot = centre_adjust_index(state.selected_slot, from, to)
+            state.slots = move reordered
+            .Ok(CentreWorkspaceEffect.SlotReordered { from: from, to: to })
+        }
+        CentreWorkspaceMsg.ResetSplit => {
+            state.slots = centre_default_slots()
+            state.selected_slot = 0u64
+            state.view = CentreView.Split
+            .Ok(CentreWorkspaceEffect.SplitReset)
+        }
+    }
+}
+
+pub fn CentreView.tab_key(view: CentreView) -> str {
+    match view {
+        CentreView.Events => "centre-view-events"
+        CentreView.Split => "centre-view-split"
+        CentreView.Piezo => "centre-view-contact"
+        CentreView.Needle => "centre-view-needle"
+    }
+}
+
+pub fn CentreView.accessible_tab_label(view: CentreView, selected: bool) -> str {
+    if selected {
+        "${view.label()} view, selected"
+    } else {
+        "${view.label()} view"
+    }
+}
+
+pub fn CentreView.description(view: CentreView) -> str {
+    match view {
+        CentreView.Events => "Event camera preview"
+        CentreView.Split => "Split pane workspace with tabs and slots"
+        CentreView.Piezo => "Piezo contact graph with quantile bands and onsets"
+        CentreView.Needle => "Needle displacement, target and LVDT readback"
+    }
+}
+
+pub fn CentreSlot.tab_key(slot_index: u64, tab_index: u64, kind: CentrePaneKind) -> str {
+    "centre-slot-${slot_index}-tab-${tab_index}-${kind.key()}"
+}
+
+pub fn CentreSlot.slot_key(slot_index: u64) -> str {
+    "centre-slot-${slot_index}"
+}
+
+pub fn centre_view_tab_descriptor(view: CentreView, selected: bool) -> CentreViewTabDescriptor {
+    CentreViewTabDescriptor {
+        view: view
+        label: view.label()
+        key: view.tab_key()
+        selected: selected
+        flags: if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+        accessible_label: view.accessible_tab_label(selected)
+    }
+}
+
+pub fn centre_pane_tab_descriptor(
+    slot_index: u64,
+    tab_index: u64,
+    kind: CentrePaneKind,
+    selected: bool,
+) -> CentrePaneTabDescriptor {
+    let label: str = kind.label()
+    CentrePaneTabDescriptor {
+        kind: kind
+        label: label
+        key: CentreSlot.tab_key(slot_index, tab_index, kind)
+        selected: selected
+        flags: if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+        plot_kind: kind.plot_kind()
+        accessible_label: if selected {
+            "${label} tab, selected · ${kind.description()}"
+        } else {
+            "${label} tab · ${kind.description()}"
+        }
+    }
+}
+
+pub fn CentreWorkspaceState.view_tabs(state: CentreWorkspaceState) -> Vec<CentreViewTabDescriptor> {
+    let tabs: Vec<CentreViewTabDescriptor> = Vec.with_capacity<CentreViewTabDescriptor>(4u64)
+    for view in [CentreView.Events, CentreView.Split, CentreView.Piezo, CentreView.Needle] {
+        tabs.push(centre_view_tab_descriptor(view, state.view == view))
+    }
+    tabs
+}
+
+pub fn CentreWorkspaceState.slot_descriptors(state: CentreWorkspaceState) -> Vec<CentreSlotDescriptor> {
+    let descriptors: Vec<CentreSlotDescriptor> = Vec.with_capacity<CentreSlotDescriptor>(state.slots.len())
+    let slot_count: u64 = state.slots.len()
+    let slot_index: u64 = 0u64
+    while slot_index < slot_count {
+        match state.slots.get_cloned(slot_index) {
+            .Some(slot) => {
+                let tab_descriptors: Vec<CentrePaneTabDescriptor> = Vec.with_capacity<CentrePaneTabDescriptor>(slot.tabs.len())
+                let tab_index: u64 = 0u64
+                while tab_index < slot.tabs.len() {
+                    match slot.tabs.get_cloned(tab_index) {
+                        .Some(kind) => tab_descriptors.push(centre_pane_tab_descriptor(
+                            slot_index,
+                            tab_index,
+                            kind,
+                            tab_index == slot.selected,
+                        )),
+                        .None => {}
+                    }
+                    tab_index += 1u64
+                }
+                let selected_kind: Option<CentrePaneKind> = slot.selected_kind()
+                let selected_label: str = match selected_kind {
+                    .Some(kind) => kind.label()
+                    .None => "Unknown"
+                }
+                let plot_kind: Option<PlotKind> = match selected_kind {
+                    .Some(kind) => kind.plot_kind()
+                    .None => .None
+                }
+                let accessible: str = match selected_kind {
+                    .Some(kind) => "Split slot ${slot_index + 1u64} of ${slot_count}, ${kind.label()} selected, ${slot.tabs.len()} tabs",
+                    .None => "Split slot ${slot_index + 1u64} of ${slot_count}, no selected tab",
+                }
+                descriptors.push(CentreSlotDescriptor {
+                    index: slot_index
+                    slot_key: CentreSlot.slot_key(slot_index)
+                    selected_tab: slot.selected
+                    selected_kind: selected_kind
+                    selected_label: selected_label
+                    tabs: move tab_descriptors
+                    plot_kind: plot_kind
+                    accessible_label: accessible
+                })
+            }
+            .None => {}
+        }
+        slot_index += 1u64
+    }
+    descriptors
+}
+
+pub fn CentreWorkspaceState.persistence_value(state: CentreWorkspaceState) -> str {
+    state.view.as_str()
+}
+
+pub fn CentreWorkspaceState.persistence_summary(state: CentreWorkspaceState) -> str {
+    let out: str = "default_centre_view=${state.view.as_str()};selected_slot=${state.selected_slot}"
+    let slot_index: u64 = 0u64
+    while slot_index < state.slots.len() {
+        match state.slots.get_cloned(slot_index) {
+            .Some(slot) => {
+                let keys: Vec<str> = Vec.with_capacity<str>(slot.tabs.len())
+                let tab_index: u64 = 0u64
+                while tab_index < slot.tabs.len() {
+                    match slot.tabs.get_cloned(tab_index) {
+                        .Some(kind) => keys.push(kind.key())
+                        .None => {}
+                    }
+                    tab_index += 1u64
+                }
+                out.push(";slot${slot_index}=")
+                out.push(std.text.join(keys, ">"))
+                out.push("@${slot.selected}")
+            }
+            .None => {}
+        }
+        slot_index += 1u64
+    }
+    out
+}
+
+pub fn CentreWorkspaceState.accessible_label(state: CentreWorkspaceState) -> str {
+    let tab_label = state.selected_pane()
+    match tab_label {
+        .Some(kind) => {
+            if state.view == CentreView.Split {
+                "Centre view: Split, selected pane ${kind.label()}, ${state.slots.len()} slots"
+            } else {
+                "Centre view: ${state.view.label()}, ${kind.label()} pane"
+            }
+        }
+        .None => "Centre view: ${state.view.label()}, no pane selected",
+    }
+}
+
+pub fn CentreWorkspaceState.descriptor(state: CentreWorkspaceState) -> CentreWorkspaceDescriptor {
+    let single_pane: Option<CentrePaneKind> = if state.view == CentreView.Split {
+        .None
+    } else {
+        centre_pane_from_view(state.view)
+    }
+    let single_label: str = if state.view == CentreView.Split {
+        "Split workspace".clone()
+    } else {
+        match single_pane {
+            .Some(kind) => kind.label()
+            .None => "No pane".clone()
+        }
+    }
+    let view_tabs: Vec<CentreViewTabDescriptor> = state.view_tabs()
+    let slots: Vec<CentreSlotDescriptor> = state.slot_descriptors()
+    let summary: str = state.persistence_summary()
+    let persistence: str = state.persistence_value()
+    CentreWorkspaceDescriptor {
+        view: state.view
+        view_tabs: move view_tabs
+        slots: move slots
+        single_pane: single_pane
+        single_pane_label: single_label
+        accessible_label: state.accessible_label()
+        persistence_value: persistence
+        persistence_summary: summary
+    }
+}
+
+@derive(Eq)
+pub struct CentreViewTabDescriptor {
+    pub view: CentreView
+    pub label: str
+    pub key: str
+    pub selected: bool
+    pub flags: u8
+    pub accessible_label: str
+}
+
+@derive(Eq)
+pub struct CentrePaneTabDescriptor {
+    pub kind: CentrePaneKind
+    pub label: str
+    pub key: str
+    pub selected: bool
+    pub flags: u8
+    pub plot_kind: Option<PlotKind>
+    pub accessible_label: str
+}
+
+@derive(Eq)
+pub struct CentreSlotDescriptor {
+    pub index: u64
+    pub slot_key: str
+    pub selected_tab: u64
+    pub selected_kind: Option<CentrePaneKind>
+    pub selected_label: str
+    pub tabs: Vec<CentrePaneTabDescriptor>
+    pub plot_kind: Option<PlotKind>
+    pub accessible_label: str
+}
+
+@derive(Eq)
+pub struct CentreWorkspaceDescriptor {
+    pub view: CentreView
+    pub view_tabs: Vec<CentreViewTabDescriptor>
+    pub slots: Vec<CentreSlotDescriptor>
+    pub single_pane: Option<CentrePaneKind>
+    pub single_pane_label: str
+    pub accessible_label: str
+    pub persistence_value: str
+    pub persistence_summary: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum NeedleHardwareAvailability {
+    Ready
+    Unknown
+    Unavailable
+}
+
+pub fn NeedleHardwareAvailability.label(availability: NeedleHardwareAvailability) -> str {
+    match availability {
+        NeedleHardwareAvailability.Ready => "Ready"
+        NeedleHardwareAvailability.Unknown => "Unknown"
+        NeedleHardwareAvailability.Unavailable => "Unavailable"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct NeedleHardwareGate {
+    pub supervisor: NeedleHardwareAvailability = NeedleHardwareAvailability.Unknown
+    pub scope: NeedleHardwareAvailability = NeedleHardwareAvailability.Unknown
+    pub wavegen: NeedleHardwareAvailability = NeedleHardwareAvailability.Unknown
+}
+
+pub fn NeedleHardwareGate.unknown() -> NeedleHardwareGate {
+    NeedleHardwareGate {
+        supervisor: NeedleHardwareAvailability.Unknown
+        scope: NeedleHardwareAvailability.Unknown
+        wavegen: NeedleHardwareAvailability.Unknown
+    }
+}
+
+pub fn NeedleHardwareGate.ready() -> NeedleHardwareGate {
+    NeedleHardwareGate {
+        supervisor: NeedleHardwareAvailability.Ready
+        scope: NeedleHardwareAvailability.Ready
+        wavegen: NeedleHardwareAvailability.Ready
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NeedleHardwareBlock {
+    SupervisorUnknown
+    SupervisorUnavailable
+    ScopeUnknown
+    ScopeUnavailable
+    WavegenUnknown
+    WavegenUnavailable
+    SafetyNotConfirmed
+}
+
+pub fn NeedleHardwareBlock.label(block: NeedleHardwareBlock) -> str {
+    match block {
+        NeedleHardwareBlock.SupervisorUnknown => "Hardware link Unknown"
+        NeedleHardwareBlock.SupervisorUnavailable => "Hardware link unavailable"
+        NeedleHardwareBlock.ScopeUnknown => "Oscilloscope status Unknown"
+        NeedleHardwareBlock.ScopeUnavailable => "Oscilloscope unavailable"
+        NeedleHardwareBlock.WavegenUnknown => "Waveform generator status Unknown"
+        NeedleHardwareBlock.WavegenUnavailable => "Waveform generator unavailable"
+        NeedleHardwareBlock.SafetyNotConfirmed => "Shaker safety is not confirmed off"
+    }
+}
+
+pub fn NeedleHardwareBlock.message(block: NeedleHardwareBlock) -> str {
+    match block {
+        NeedleHardwareBlock.SupervisorUnknown => "Hardware link state is Unknown; no hardware action was sent."
+        NeedleHardwareBlock.SupervisorUnavailable => "Hardware link is unavailable; no hardware action was sent."
+        NeedleHardwareBlock.ScopeUnknown => "Oscilloscope state is Unknown; no hardware action was sent."
+        NeedleHardwareBlock.ScopeUnavailable => "Oscilloscope is unavailable; no hardware action was sent."
+        NeedleHardwareBlock.WavegenUnknown => "Waveform generator state is Unknown; no hardware action was sent."
+        NeedleHardwareBlock.WavegenUnavailable => "Waveform generator is unavailable; no hardware action was sent."
+        NeedleHardwareBlock.SafetyNotConfirmed => "Shaker safety must be confirmed off before requesting amplifier output on."
+    }
+}
+
+pub fn NeedleHardwareGate.supervisor_ready(gate: NeedleHardwareGate) -> Result<(), NeedleHardwareBlock> {
+    match gate.supervisor {
+        NeedleHardwareAvailability.Ready => .Ok(())
+        NeedleHardwareAvailability.Unknown => .Err(NeedleHardwareBlock.SupervisorUnknown)
+        NeedleHardwareAvailability.Unavailable => .Err(NeedleHardwareBlock.SupervisorUnavailable)
+    }
+}
+
+pub fn NeedleHardwareGate.scope_ready(gate: NeedleHardwareGate) -> Result<(), NeedleHardwareBlock> {
+    gate.supervisor_ready()?
+    match gate.scope {
+        NeedleHardwareAvailability.Ready => .Ok(())
+        NeedleHardwareAvailability.Unknown => .Err(NeedleHardwareBlock.ScopeUnknown)
+        NeedleHardwareAvailability.Unavailable => .Err(NeedleHardwareBlock.ScopeUnavailable)
+    }
+}
+
+pub fn NeedleHardwareGate.wavegen_ready(gate: NeedleHardwareGate) -> Result<(), NeedleHardwareBlock> {
+    gate.supervisor_ready()?
+    match gate.wavegen {
+        NeedleHardwareAvailability.Ready => .Ok(())
+        NeedleHardwareAvailability.Unknown => .Err(NeedleHardwareBlock.WavegenUnknown)
+        NeedleHardwareAvailability.Unavailable => .Err(NeedleHardwareBlock.WavegenUnavailable)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NeedleReadbackFailure {
+    ScopeReportedFailure
+    MalformedReadback
+    NonFiniteVoltage
+    StaleGeneration
+    Timeout
+}
+
+pub fn NeedleReadbackFailure.label(failure: NeedleReadbackFailure) -> str {
+    match failure {
+        NeedleReadbackFailure.ScopeReportedFailure => "Oscilloscope reported failure"
+        NeedleReadbackFailure.MalformedReadback => "Malformed readback"
+        NeedleReadbackFailure.NonFiniteVoltage => "Non-finite voltage"
+        NeedleReadbackFailure.StaleGeneration => "Stale readback"
+        NeedleReadbackFailure.Timeout => "Readback timed out"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NeedleReadbackState {
+    Unknown
+    Unavailable { reason: NeedleHardwareBlock }
+    Pending { channel: ScopeChannel, generation: u64 }
+    Reading { channel: ScopeChannel, generation: u64, motion: NeedleMotion }
+    Failed { channel: ScopeChannel, generation: u64, reason: NeedleReadbackFailure }
+}
+
+pub fn NeedleReadbackState.channel(state: NeedleReadbackState) -> Option<ScopeChannel> {
+    match state {
+        NeedleReadbackState.Unknown => .None
+        NeedleReadbackState.Unavailable { .. } => .None
+        NeedleReadbackState.Pending { channel, .. } => .Some(channel)
+        NeedleReadbackState.Reading { channel, .. } => .Some(channel)
+        NeedleReadbackState.Failed { channel, .. } => .Some(channel)
+    }
+}
+
+pub fn NeedleReadbackState.motion(state: NeedleReadbackState) -> Option<NeedleMotion> {
+    match state {
+        NeedleReadbackState.Reading { motion, .. } => .Some(motion)
+        _ => .None
+    }
+}
+
+pub fn NeedleReadbackState.measured_mm(state: NeedleReadbackState) -> Option<f64> {
+    match state {
+        NeedleReadbackState.Reading { motion, .. } => {
+            if motion.is_measured_mm() {
+                .Some(motion.center_mm())
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn needle_fmt(value: f64, decimals: u64) -> str {
+    if std.f64.is_finite(value) {
+        std.text.fmt_f64_fixed(value, decimals)
+    } else {
+        "Unknown"
+    }
+}
+
+pub fn NeedleReadbackState.label(state: NeedleReadbackState) -> str {
+    match state {
+        NeedleReadbackState.Unknown => "Unknown"
+        NeedleReadbackState.Unavailable { reason } => "Unavailable — ${reason.label()}"
+        NeedleReadbackState.Pending { channel, generation } => {
+            "Requested ${channel.label()} LVDT readback #${generation}"
+        }
+        NeedleReadbackState.Failed { channel, generation, reason } => {
+            "${channel.label()} LVDT readback #${generation} failed: ${reason.label()}"
+        }
+        NeedleReadbackState.Reading { channel, generation, motion } => {
+            let channel_label: str = channel.label()
+            match motion {
+                NeedleMotion.MeasuredLvdt {
+                    center_mm
+                    amplitude_mm
+                    freshness
+                    raw_mean_voltage_v
+                    ..
+                } => {
+                    "${channel_label} measured LVDT ${needle_fmt(center_mm, 3u64)} mm ± ${needle_fmt(amplitude_mm, 3u64)} mm at ${needle_fmt(raw_mean_voltage_v, 4u64)} V, ${freshness.label()}, readback #${generation}"
+                }
+                NeedleMotion.ReplayMeasuredLvdt { position_mm, raw_mean_voltage_v, freshness } => {
+                    "${channel_label} replay measured LVDT ${needle_fmt(position_mm, 3u64)} mm at ${needle_fmt(raw_mean_voltage_v, 4u64)} V, ${freshness.label()}, readback #${generation}"
+                }
+                NeedleMotion.Uncalibrated { reading } => match reading {
+                    NeedleRawReading.Measured { freshness, mean_voltage_v, .. } => {
+                        "${channel_label} uncalibrated LVDT ${needle_fmt(mean_voltage_v, 4u64)} V, ${freshness.label()}, readback #${generation}"
+                    }
+                    NeedleRawReading.Unavailable => "${channel_label} LVDT Unavailable (uncalibrated), readback #${generation}",
+                    NeedleRawReading.Failed => "${channel_label} LVDT failed (uncalibrated), readback #${generation}",
+                },
+                NeedleMotion.AppliedWaveformEstimate { amplitude_mm } => {
+                    "${channel_label} applied waveform estimate ±${needle_fmt(amplitude_mm, 3u64)} mm (not measured), readback #${generation}"
+                }
+                NeedleMotion.RelativePiezoApproximation { normalized, counts, .. } => {
+                    "${channel_label} relative piezo approximation ${needle_fmt(normalized, 3u64)} (${needle_fmt(counts, 1u64)} counts); no calibrated millimetres, readback #${generation}"
+                }
+                NeedleMotion.Failed => "${channel_label} readback failed, readback #${generation}",
+                NeedleMotion.Unavailable => "${channel_label} readback Unavailable, readback #${generation}",
+            }
+        }
+    }
+}
+
+pub fn NeedleReadbackState.accessible_label(state: NeedleReadbackState) -> str {
+    "Needle LVDT channel: ${state.label()}"
+}
+
+pub struct LvdtReadbackModel {
+    pub channel: ScopeChannel = ScopeChannel.Four
+    pub generation: u64 = 0u64
+    pub state: NeedleReadbackState = NeedleReadbackState.Unknown
+}
+
+pub fn LvdtReadbackModel.new(channel: ScopeChannel) -> LvdtReadbackModel {
+    LvdtReadbackModel {
+        channel: channel
+        generation: 0u64
+        state: NeedleReadbackState.Unknown
+    }
+}
+
+pub fn LvdtReadbackModel.select_channel(mut model: LvdtReadbackModel, channel: ScopeChannel) -> bool {
+    if model.channel == channel {
+        return false
+    }
+    model.channel = channel
+    model.state = NeedleReadbackState.Unknown
+    true
+}
+
+pub fn LvdtReadbackModel.selected_channel_label(model: LvdtReadbackModel) -> str {
+    model.channel.label()
+}
+
+pub fn LvdtReadbackModel.label(model: LvdtReadbackModel) -> str {
+    "${model.channel.label()} LVDT readback: ${model.state.label()}"
+}
+
+priv fn needle_next_generation(current: u64) -> u64 {
+    if current == std.u64.MAX {
+        1u64
+    } else {
+        current + 1u64
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NeedleNudgeDirection {
+    Negative
+    Positive
+}
+
+pub fn NeedleNudgeDirection.label(direction: NeedleNudgeDirection) -> str {
+    match direction {
+        NeedleNudgeDirection.Negative => "Decrease target displacement"
+        NeedleNudgeDirection.Positive => "Increase target displacement"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NeedleHardwareAction {
+    RequestLvdtReadback { channel: OscilloscopeChannel, generation: u64 }
+    ConfigureScope { channel: OscilloscopeChannel, scale_v_per_div: f64, timebase_s_per_div: f64, generation: u64 }
+    EnableAmplifier { generation: u64 }
+    DisableAmplifier { generation: u64 }
+}
+
+pub fn lvdt_oscilloscope_channel(channel: ScopeChannel) -> OscilloscopeChannel {
+    match channel {
+        ScopeChannel.One => OscilloscopeChannel.One
+        ScopeChannel.Two => OscilloscopeChannel.Two
+        ScopeChannel.Three => OscilloscopeChannel.Three
+        ScopeChannel.Four => OscilloscopeChannel.Four
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NeedleLvdtError {
+    HardwareBlocked { reason: NeedleHardwareBlock }
+    NoPendingReadback
+    StaleGeneration { expected: u64, received: u64 }
+    ChannelMismatch { expected: ScopeChannel, received: ScopeChannel }
+    InvalidVoltage
+    InvalidScale { value: f64 }
+    InvalidTimebase { value: f64 }
+    Calibration { source: NeedleCalibrationError }
+    CalibrationPointsIncomplete
+    InvalidSoftLimits
+    InvalidFraction { fraction: f64 }
+    InvalidDisplacement { value: f64 }
+    InvalidWaveformProgress { progress_cycles: f64 }
+    AmplifierBusy
+    AmplifierFaulted
+    StaleAmplifierGeneration { expected: u64, received: u64 }
+    InvalidAmplifierTransition
+}
+
+pub fn NeedleLvdtError.message(error: NeedleLvdtError) -> str {
+    match error {
+        NeedleLvdtError.HardwareBlocked { reason } => reason.message()
+        NeedleLvdtError.NoPendingReadback => "No LVDT readback was requested."
+        NeedleLvdtError.StaleGeneration { expected, received } => "LVDT readback generation ${received} does not match pending ${expected}."
+        NeedleLvdtError.ChannelMismatch { expected, received } => "LVDT readback channel ${received.label()} does not match pending ${expected.label()}."
+        NeedleLvdtError.InvalidVoltage => "LVDT readback voltage is not finite."
+        NeedleLvdtError.InvalidScale { value } => "CH4 scale ${value} V/div is outside the oscilloscope range."
+        NeedleLvdtError.InvalidTimebase { value } => "Oscilloscope timebase ${value} s/div is outside the range."
+        NeedleLvdtError.Calibration { source } => source.message()
+        NeedleLvdtError.CalibrationPointsIncomplete => "Capture calibration points A and B before fitting."
+        NeedleLvdtError.InvalidSoftLimits => "Needle soft limits must be finite and bracket zero."
+        NeedleLvdtError.InvalidFraction { fraction } => "Needle axis fraction ${fraction} is not finite."
+        NeedleLvdtError.InvalidDisplacement { value } => "Needle displacement ${value} mm is not finite."
+        NeedleLvdtError.InvalidWaveformProgress { progress_cycles } => "Needle waveform progress ${progress_cycles} cycles is not finite."
+        NeedleLvdtError.AmplifierBusy => "Amplifier request is pending confirmation."
+        NeedleLvdtError.AmplifierFaulted => "Amplifier fault must be resolved before changing output."
+        NeedleLvdtError.StaleAmplifierGeneration { expected, received } => "Amplifier confirmation generation ${received} does not match pending ${expected}."
+        NeedleLvdtError.InvalidAmplifierTransition => "Amplifier confirmation does not match the pending request."
+    }
+}
+
+pub fn needle_hardware_action_commands(action: NeedleHardwareAction) -> Result<Vec<OscilloscopeCommand>, InstrumentError> {
+    match action {
+        NeedleHardwareAction.RequestLvdtReadback { channel, .. } => {
+            .Ok(build_oscilloscope_lvdt_measurement_commands(channel))
+        }
+        NeedleHardwareAction.ConfigureScope { channel, scale_v_per_div, timebase_s_per_div, .. } => {
+            let built: Result<Vec<OscilloscopeCommand>, InstrumentError> = try {
+                .Ok(build_oscilloscope_configuration_commands(
+                    channel,
+                    scale_v_per_div,
+                    timebase_s_per_div,
+                    OscilloscopeCoupling.Dc,
+                )?)
+            } catch {
+                err => .Err(err)
+            }
+            built
+        }
+        NeedleHardwareAction.EnableAmplifier { .. }
+        | NeedleHardwareAction.DisableAmplifier { .. } => {
+            let commands: Vec<OscilloscopeCommand> = []
+            .Ok(commands)
+        }
+    }
+}
+
+pub fn needle_hardware_action_label(action: NeedleHardwareAction) -> str {
+    match action {
+        NeedleHardwareAction.RequestLvdtReadback { channel, generation } => {
+            "Read LVDT ${channel.label()} (#${generation})"
+        }
+        NeedleHardwareAction.ConfigureScope { channel, scale_v_per_div, timebase_s_per_div, generation } => {
+            "Configure ${channel.label()} ${needle_fmt(scale_v_per_div, 3u64)} V/div, ${needle_fmt(timebase_s_per_div, 3u64)} s/div (#${generation})"
+        }
+        NeedleHardwareAction.EnableAmplifier { generation } => "Request amplifier on (#${generation})",
+        NeedleHardwareAction.DisableAmplifier { generation } => "Request amplifier off (#${generation})",
+    }
+}
+
+pub fn LvdtReadbackModel.request_readback(
+    mut model: LvdtReadbackModel,
+    gate: NeedleHardwareGate,
+) -> Result<NeedleHardwareAction, NeedleLvdtError> {
+    match gate.scope_ready() {
+        .Err(reason) => {
+            model.state = NeedleReadbackState.Unavailable { reason: reason }
+            .Err(NeedleLvdtError.HardwareBlocked { reason: reason })
+        }
+        .Ok(()) => {
+            let generation: u64 = needle_next_generation(model.generation)
+            model.generation = generation
+            model.state = NeedleReadbackState.Pending { channel: model.channel, generation: generation }
+            let action = NeedleHardwareAction.RequestLvdtReadback {
+                channel: lvdt_oscilloscope_channel(model.channel)
+                generation: generation
+            }
+            .Ok(action)
+        }
+    }
+}
+
+pub fn LvdtReadbackModel.confirm_readback(
+    mut model: LvdtReadbackModel,
+    channel: ScopeChannel,
+    generation: u64,
+    reading: NeedleReading,
+    calibration: Option<NeedleCalibration>,
+    limits: NeedleSoftLimits,
+    waveform: AppliedWaveform,
+    now_unix_ms: u64,
+) -> Result<(), NeedleLvdtError> {
+    let pending = match model.state {
+        NeedleReadbackState.Pending { channel: pending_channel, generation: pending_generation } => {
+            (pending_channel, pending_generation)
+        }
+        _ => return .Err(NeedleLvdtError.NoPendingReadback),
+    }
+    if pending.1 != generation {
+        return .Err(NeedleLvdtError.StaleGeneration { expected: pending.1, received: generation })
+    }
+    if pending.0 != channel {
+        return .Err(NeedleLvdtError.ChannelMismatch { expected: pending.0, received: channel })
+    }
+    match reading {
+        NeedleReading.Unavailable => {
+            model.state = NeedleReadbackState.Unavailable { reason: NeedleHardwareBlock.ScopeUnavailable }
+            .Ok(())
+        }
+        NeedleReading.Failed => {
+            model.state = NeedleReadbackState.Failed {
+                channel: channel
+                generation: generation
+                reason: NeedleReadbackFailure.ScopeReportedFailure
+            }
+            .Ok(())
+        }
+        NeedleReading.Measured { mean_voltage_v, .. } => {
+            if !std.f64.is_finite(mean_voltage_v) {
+                model.state = NeedleReadbackState.Failed {
+                    channel: channel
+                    generation: generation
+                    reason: NeedleReadbackFailure.NonFiniteVoltage
+                }
+                return .Err(NeedleLvdtError.InvalidVoltage)
+            }
+            let motion = resolve_needle_motion(reading, calibration, limits, waveform, now_unix_ms)
+            match motion {
+                NeedleMotion.Failed => {
+                    model.state = NeedleReadbackState.Failed {
+                        channel: channel
+                        generation: generation
+                        reason: NeedleReadbackFailure.MalformedReadback
+                    }
+                    .Ok(())
+                }
+                _ => {
+                    model.state = NeedleReadbackState.Reading {
+                        channel: channel
+                        generation: generation
+                        motion: motion
+                    }
+                    .Ok(())
+                }
+            }
+        }
+    }
+}
+
+pub fn LvdtReadbackModel.fail_readback(
+    mut model: LvdtReadbackModel,
+    channel: ScopeChannel,
+    generation: u64,
+    reason: NeedleReadbackFailure,
+) -> Result<(), NeedleLvdtError> {
+    let pending = match model.state {
+        NeedleReadbackState.Pending { channel: pending_channel, generation: pending_generation } => {
+            (pending_channel, pending_generation)
+        }
+        _ => return .Err(NeedleLvdtError.NoPendingReadback),
+    }
+    if pending.1 != generation {
+        return .Err(NeedleLvdtError.StaleGeneration { expected: pending.1, received: generation })
+    }
+    if pending.0 != channel {
+        return .Err(NeedleLvdtError.ChannelMismatch { expected: pending.0, received: channel })
+    }
+    model.state = NeedleReadbackState.Failed { channel: channel, generation: generation, reason: reason }
+    .Ok(())
+}
+
+pub fn LvdtReadbackModel.mark_unavailable(mut model: LvdtReadbackModel, reason: NeedleHardwareBlock) {
+    model.state = NeedleReadbackState.Unavailable { reason: reason }
+}
+
+@derive(Copy, Eq, Show)
+pub struct NeedleScopeSettings {
+    pub ch4_scale_v_per_div: f64 = DEFAULT_SCOPE_CH4_SCALE_V_PER_DIV
+    pub timebase_s_per_div: f64 = DEFAULT_SCOPE_TIMEBASE_S_PER_DIV
+    pub generation: u64 = 0u64
+}
+
+pub fn NeedleScopeSettings.scale_valid(value: f64) -> bool {
+    std.f64.is_finite(value)
+        && value >= MIN_SCOPE_CH4_SCALE_V_PER_DIV
+        && value <= MAX_SCOPE_CH4_SCALE_V_PER_DIV
+}
+
+pub fn NeedleScopeSettings.timebase_valid(value: f64) -> bool {
+    std.f64.is_finite(value)
+        && value >= MIN_SCOPE_TIMEBASE_S_PER_DIV
+        && value <= MAX_SCOPE_TIMEBASE_S_PER_DIV
+}
+
+pub fn NeedleScopeSettings.default() -> NeedleScopeSettings {
+    NeedleScopeSettings {
+        ch4_scale_v_per_div: DEFAULT_SCOPE_CH4_SCALE_V_PER_DIV
+        timebase_s_per_div: DEFAULT_SCOPE_TIMEBASE_S_PER_DIV
+        generation: 0u64
+    }
+}
+
+pub fn NeedleScopeSettings.ch4_scale(mut settings: NeedleScopeSettings, channel: ScopeChannel, value: f64, gate: NeedleHardwareGate) -> Result<NeedleHardwareAction, NeedleLvdtError> {
+    if !NeedleScopeSettings.scale_valid(value) {
+        return .Err(NeedleLvdtError.InvalidScale { value: value })
+    }
+    match gate.scope_ready() {
+        .Err(reason) => .Err(NeedleLvdtError.HardwareBlocked { reason: reason })
+        .Ok(()) => {
+            let generation: u64 = needle_next_generation(settings.generation)
+            settings.generation = generation
+            settings.ch4_scale_v_per_div = value
+            let action = NeedleHardwareAction.ConfigureScope {
+                channel: lvdt_oscilloscope_channel(channel)
+                scale_v_per_div: settings.ch4_scale_v_per_div
+                timebase_s_per_div: settings.timebase_s_per_div
+                generation: generation
+            }
+            .Ok(action)
+        }
+    }
+}
+
+pub fn NeedleScopeSettings.timebase(mut settings: NeedleScopeSettings, channel: ScopeChannel, value: f64, gate: NeedleHardwareGate) -> Result<NeedleHardwareAction, NeedleLvdtError> {
+    if !NeedleScopeSettings.timebase_valid(value) {
+        return .Err(NeedleLvdtError.InvalidTimebase { value: value })
+    }
+    match gate.scope_ready() {
+        .Err(reason) => .Err(NeedleLvdtError.HardwareBlocked { reason: reason })
+        .Ok(()) => {
+            let generation: u64 = needle_next_generation(settings.generation)
+            settings.generation = generation
+            settings.timebase_s_per_div = value
+            let action = NeedleHardwareAction.ConfigureScope {
+                channel: lvdt_oscilloscope_channel(channel)
+                scale_v_per_div: settings.ch4_scale_v_per_div
+                timebase_s_per_div: settings.timebase_s_per_div
+                generation: generation
+            }
+            .Ok(action)
+        }
+    }
+}
+
+pub fn NeedleScopeSettings.label(settings: NeedleScopeSettings) -> str {
+    "CH4 scale ${needle_fmt(settings.ch4_scale_v_per_div, 3u64)} V/div · timebase ${needle_fmt(settings.timebase_s_per_div, 3u64)} s/div"
+}
+
+pub fn NeedleScopeSettings.window_seconds(settings: NeedleScopeSettings, waveform: AppliedWaveform) -> f64 {
+    plot_window_seconds(waveform, Option<f64>.Some(settings.timebase_s_per_div))
+}
+
+pub struct NeedleCalibrationDraft {
+    pub point_a: Option<CalibrationPoint> = .None
+    pub point_b: Option<CalibrationPoint> = .None
+    pub calibrated: Option<NeedleCalibration> = .None
+    pub separation_mm: f64 = NEEDLE_DEFAULT_CALIBRATION_SEPARATION_MM
+    pub direction: CalibrationDirection = CalibrationDirection.AToBExtends
+}
+
+pub fn NeedleCalibrationDraft.new() -> NeedleCalibrationDraft {
+    NeedleCalibrationDraft {
+        point_a: Option<CalibrationPoint>.None
+        point_b: Option<CalibrationPoint>.None
+        calibrated: Option<NeedleCalibration>.None
+        separation_mm: NEEDLE_DEFAULT_CALIBRATION_SEPARATION_MM
+        direction: CalibrationDirection.AToBExtends
+    }
+}
+
+priv fn needle_calibration_draft_clear_measurements(mut draft: NeedleCalibrationDraft) {
+    draft.point_a = Option<CalibrationPoint>.None
+    draft.point_b = Option<CalibrationPoint>.None
+    draft.calibrated = Option<NeedleCalibration>.None
+}
+
+pub fn NeedleCalibrationDraft.set_separation_mm(mut draft: NeedleCalibrationDraft, separation_mm: f64) -> Result<(), NeedleLvdtError> {
+    let validated: Result<(), NeedleLvdtError> = try {
+        validate_calibration_separation_mm(separation_mm)?
+        .Ok(())
+    } catch {
+        err => .Err(NeedleLvdtError.Calibration { source: err })
+    }
+    match validated {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error),
+    }
+    if draft.separation_mm != separation_mm {
+        draft.separation_mm = separation_mm
+        needle_calibration_draft_clear_measurements(mut draft)
+    }
+    .Ok(())
+}
+
+pub fn NeedleCalibrationDraft.set_direction(mut draft: NeedleCalibrationDraft, direction: CalibrationDirection) -> Result<(), NeedleLvdtError> {
+    if draft.direction != direction {
+        draft.direction = direction
+        needle_calibration_draft_clear_measurements(mut draft)
+    }
+    .Ok(())
+}
+
+pub fn NeedleCalibrationDraft.clear(mut draft: NeedleCalibrationDraft) {
+    needle_calibration_draft_clear_measurements(mut draft)
+}
+
+pub fn NeedleCalibrationDraft.capture_point_a(
+    mut draft: NeedleCalibrationDraft,
+    voltage_v: f64,
+    measured_unix_ms: u64,
+) -> Result<CalibrationPoint, NeedleLvdtError> {
+    if !std.f64.is_finite(voltage_v) {
+        return .Err(NeedleLvdtError.Calibration { source: NeedleCalibrationError.LvdtVoltageNotFinite })
+    }
+    let positions_result: Result<(f64, f64), NeedleLvdtError> = try {
+        .Ok(CalibrationDirection.positions_mm(draft.direction, draft.separation_mm)?)
+    } catch {
+        err => .Err(NeedleLvdtError.Calibration { source: err })
+    }
+    let positions = match positions_result {
+        .Ok(value) => value
+        .Err(error) => return .Err(error),
+    }
+    let point = CalibrationPoint {
+        position_mm: positions.0
+        voltage_v: voltage_v
+        captured_unix_ms: measured_unix_ms
+    }
+    draft.point_a = .Some(point)
+    draft.calibrated = Option<NeedleCalibration>.None
+    .Ok(point)
+}
+
+pub fn NeedleCalibrationDraft.capture_point_b(
+    mut draft: NeedleCalibrationDraft,
+    voltage_v: f64,
+    measured_unix_ms: u64,
+) -> Result<CalibrationPoint, NeedleLvdtError> {
+    if !std.f64.is_finite(voltage_v) {
+        return .Err(NeedleLvdtError.Calibration { source: NeedleCalibrationError.LvdtVoltageNotFinite })
+    }
+    let positions_result: Result<(f64, f64), NeedleLvdtError> = try {
+        .Ok(CalibrationDirection.positions_mm(draft.direction, draft.separation_mm)?)
+    } catch {
+        err => .Err(NeedleLvdtError.Calibration { source: err })
+    }
+    let positions = match positions_result {
+        .Ok(value) => value
+        .Err(error) => return .Err(error),
+    }
+    let point = CalibrationPoint {
+        position_mm: positions.1
+        voltage_v: voltage_v
+        captured_unix_ms: measured_unix_ms
+    }
+    draft.point_b = .Some(point)
+    draft.calibrated = Option<NeedleCalibration>.None
+    .Ok(point)
+}
+
+pub fn NeedleCalibrationDraft.fit_calibration(
+    mut draft: NeedleCalibrationDraft,
+    calibrated_unix_ms: u64,
+) -> Result<NeedleCalibration, NeedleLvdtError> {
+    let point_a = match draft.point_a {
+        .Some(point) => point
+        .None => return .Err(NeedleLvdtError.CalibrationPointsIncomplete),
+    }
+    let point_b = match draft.point_b {
+        .Some(point) => point
+        .None => return .Err(NeedleLvdtError.CalibrationPointsIncomplete),
+    }
+    let calibration_result: Result<NeedleCalibration, NeedleLvdtError> = try {
+        .Ok(calibration_from_points(point_a, point_b, calibrated_unix_ms)?)
+    } catch {
+        err => .Err(NeedleLvdtError.Calibration { source: err })
+    }
+    let calibration = match calibration_result {
+        .Ok(value) => value
+        .Err(error) => return .Err(error),
+    }
+    draft.calibrated = .Some(calibration.clone())
+    .Ok(calibration)
+}
+
+pub fn NeedleCalibrationDraft.point_count(draft: NeedleCalibrationDraft) -> u64 {
+    let count: u64 = 0u64
+    if draft.point_a is .Some(_) {
+        count += 1u64
+    }
+    if draft.point_b is .Some(_) {
+        count += 1u64
+    }
+    count
+}
+
+pub fn NeedleCalibrationDraft.summary(draft: NeedleCalibrationDraft) -> str {
+    match draft.calibrated.clone() {
+        .Some(calibration) => {
+            "Calibrated at ${calibration.calibrated_unix_ms} ms: zero ${needle_fmt(calibration.zero_voltage_v, 4u64)} V, slope ${needle_fmt(calibration.volts_per_mm, 4u64)} V/mm"
+        }
+        .None => {
+            let has_a: bool = draft.point_a is .Some(_)
+            let has_b: bool = draft.point_b is .Some(_)
+            if has_a && has_b {
+                "Points A and B captured; fit pending"
+            } else if has_a {
+                "Point A captured; point B missing"
+            } else if has_b {
+                "Point B captured; point A missing"
+            } else {
+                "Calibration not set"
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NeedleTarget {
+    Unknown
+    At { position_mm: f64 }
+}
+
+pub fn NeedleTarget.position_mm(target: NeedleTarget) -> Option<f64> {
+    match target {
+        NeedleTarget.Unknown => .None
+        NeedleTarget.At { position_mm } => .Some(position_mm)
+    }
+}
+
+priv fn needle_limits_valid(limits: NeedleSoftLimits) -> bool {
+    std.f64.is_finite(limits.min_mm)
+        && std.f64.is_finite(limits.max_mm)
+        && limits.min_mm < 0.0f64
+        && limits.max_mm > 0.0f64
+        && limits.min_mm < limits.max_mm
+}
+
+pub struct NeedleTargetModel {
+    pub soft_limits: NeedleSoftLimits = NeedleSoftLimits.new()
+    pub target: NeedleTarget = NeedleTarget.At { position_mm: 0.0f64 }
+    pub envelope: StrokeEnvelope = StrokeEnvelope.empty()
+}
+
+pub fn NeedleTargetModel.new() -> NeedleTargetModel {
+    NeedleTargetModel {
+        soft_limits: NeedleSoftLimits.new()
+        target: NeedleTarget.At { position_mm: 0.0f64 }
+        envelope: StrokeEnvelope.empty()
+    }
+}
+
+pub fn NeedleTargetModel.set_soft_limits(mut model: NeedleTargetModel, limits: NeedleSoftLimits) -> Result<(), NeedleLvdtError> {
+    if !needle_limits_valid(limits) {
+        return .Err(NeedleLvdtError.InvalidSoftLimits)
+    }
+    let low: f64 = limits.min_mm
+    let high: f64 = limits.max_mm
+    model.soft_limits = limits.clone()
+    match model.target {
+        NeedleTarget.At { position_mm } => {
+            let clamped: f64 = if position_mm < low {
+                low
+            } else if position_mm > high {
+                high
+            } else {
+                position_mm
+            }
+            model.target = NeedleTarget.At { position_mm: clamped }
+        }
+        NeedleTarget.Unknown => {}
+    }
+    .Ok(())
+}
+
+pub fn NeedleTargetModel.set_target_mm(mut model: NeedleTargetModel, position_mm: f64) -> Result<NeedleTarget, NeedleLvdtError> {
+    if !needle_limits_valid(model.soft_limits) {
+        return .Err(NeedleLvdtError.InvalidSoftLimits)
+    }
+    if !std.f64.is_finite(position_mm) {
+        return .Err(NeedleLvdtError.InvalidDisplacement { value: position_mm })
+    }
+    let clamped: f64 = if position_mm < model.soft_limits.min_mm {
+        model.soft_limits.min_mm
+    } else if position_mm > model.soft_limits.max_mm {
+        model.soft_limits.max_mm
+    } else {
+        position_mm
+    }
+    model.target = NeedleTarget.At { position_mm: clamped }
+    .Ok(model.target)
+}
+
+priv fn needle_travel_range(
+    calibration: Option<NeedleCalibration>,
+    scale_v_per_div: f64,
+    soft_limits: NeedleSoftLimits,
+) -> NeedleTravelRange {
+    let half_travel: Option<f64> = match calibration.clone() {
+        .Some(value) => needle_scope_half_travel_mm(value, scale_v_per_div)
+        .None => Option<f64>.None
+    }
+    NeedleTravelRange.derive(calibration, half_travel, soft_limits)
+}
+
+pub fn NeedleTargetModel.drag_target_fraction(
+    mut model: NeedleTargetModel,
+    fraction: f64,
+    calibration: Option<NeedleCalibration>,
+    scale_v_per_div: f64,
+) -> Result<NeedleTarget, NeedleLvdtError> {
+    if !needle_limits_valid(model.soft_limits) {
+        return .Err(NeedleLvdtError.InvalidSoftLimits)
+    }
+    if !std.f64.is_finite(fraction) {
+        return .Err(NeedleLvdtError.InvalidFraction { fraction: fraction })
+    }
+    let clamped_fraction: f64 = if fraction < -1.0f64 {
+        -1.0f64
+    } else if fraction > 1.0f64 {
+        1.0f64
+    } else {
+        fraction
+    }
+    let range = needle_travel_range(calibration, scale_v_per_div, model.soft_limits)
+    if !(range.min_mm <= 0.0f64 && range.max_mm >= 0.0f64) || !(range.min_mm < range.max_mm) {
+        return .Err(NeedleLvdtError.InvalidSoftLimits)
+    }
+    let raw_position: f64 = if clamped_fraction >= 0.0f64 {
+        clamped_fraction * range.max_mm
+    } else {
+        clamped_fraction * (-range.min_mm)
+    }
+    let position_mm: f64 = range.clamp_mm(raw_position)
+    model.target = NeedleTarget.At { position_mm: position_mm }
+    .Ok(model.target)
+}
+
+pub fn NeedleTargetModel.nudge_target(
+    mut model: NeedleTargetModel,
+    direction: NeedleNudgeDirection,
+    _calibration: Option<NeedleCalibration>,
+    _scale_v_per_div: f64,
+) -> Result<NeedleTarget, NeedleLvdtError> {
+    let current: f64 = match model.target {
+        NeedleTarget.At { position_mm } => position_mm
+        NeedleTarget.Unknown => 0.0f64
+    }
+    let raw_next: f64 = match direction {
+        NeedleNudgeDirection.Negative => current - NEEDLE_TARGET_NUDGE_STEP_MM
+        NeedleNudgeDirection.Positive => current + NEEDLE_TARGET_NUDGE_STEP_MM
+    }
+    model.set_target_mm(raw_next)
+}
+
+pub fn NeedleTargetModel.observe_envelope(
+    mut model: NeedleTargetModel,
+    center_mm: f64,
+    peak_to_peak_mm: Option<f64>,
+) -> Result<(), NeedleLvdtError> {
+    if !std.f64.is_finite(center_mm) {
+        return .Err(NeedleLvdtError.InvalidDisplacement { value: center_mm })
+    }
+    match peak_to_peak_mm {
+        .Some(value) => {
+            if !std.f64.is_finite(value) || value < 0.0f64 {
+                return .Err(NeedleLvdtError.InvalidDisplacement { value: value })
+            }
+        }
+        .None => {}
+    }
+    StrokeEnvelope.observe(mut model.envelope, center_mm, peak_to_peak_mm)
+    .Ok(())
+}
+
+pub fn NeedleTargetModel.clear_envelope(mut model: NeedleTargetModel) {
+    StrokeEnvelope.reset(mut model.envelope)
+}
+
+pub fn NeedleTargetModel.proximity(model: NeedleTargetModel) -> LimitProximity {
+    let target_proximity: LimitProximity = match model.target {
+        NeedleTarget.At { position_mm } => limit_proximity(position_mm, model.soft_limits)
+        NeedleTarget.Unknown => LimitProximity.Unknown
+    }
+    let envelope_proximity: LimitProximity = model.envelope.proximity(model.soft_limits)
+    target_proximity.more_severe(envelope_proximity)
+}
+
+pub fn NeedleTargetModel.target_label(model: NeedleTargetModel) -> str {
+    match model.target {
+        NeedleTarget.Unknown => "Unknown".clone()
+        NeedleTarget.At { position_mm } => {
+            let proximity: LimitProximity = limit_proximity(position_mm, model.soft_limits)
+            "${needle_fmt(position_mm, 3u64)} mm · ${proximity.label()}"
+        }
+    }
+}
+
+pub fn NeedleTargetModel.envelope_label(model: NeedleTargetModel) -> str {
+    match (model.envelope.peak_extension_mm(), model.envelope.peak_retraction_mm()) {
+        (.Some(extension), .Some(retraction)) => {
+            "Envelope +${needle_fmt(extension, 3u64)} mm to ${needle_fmt(retraction, 3u64)} mm"
+        }
+        _ => "Envelope not measured",
+    }
+}
+
+pub fn NeedleTargetModel.soft_limits_label(model: NeedleTargetModel) -> str {
+    if !needle_limits_valid(model.soft_limits) {
+        "Soft limits Unknown"
+    } else {
+        "Soft limits ${needle_fmt(model.soft_limits.min_mm, 2u64)} to ${needle_fmt(model.soft_limits.max_mm, 2u64)} mm"
+    }
+}
+
+pub fn NeedleTargetModel.axis_fraction(
+    model: NeedleTargetModel,
+    calibration: Option<NeedleCalibration>,
+    scale_v_per_div: f64,
+) -> Option<f64> {
+    match model.target {
+        NeedleTarget.Unknown => .None
+        NeedleTarget.At { position_mm } => {
+            if !needle_limits_valid(model.soft_limits) {
+                return .None
+            }
+            let range = needle_travel_range(calibration, scale_v_per_div, model.soft_limits)
+            .Some(range.axis_fraction_for_mm(position_mm))
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NeedleAmplifierFault {
+    LinkLostWhileEnergized
+    ReadbackMismatch
+    CommandRejected
+}
+
+pub fn NeedleAmplifierFault.label(fault: NeedleAmplifierFault) -> str {
+    match fault {
+        NeedleAmplifierFault.LinkLostWhileEnergized => "Link lost while energized"
+        NeedleAmplifierFault.ReadbackMismatch => "Readback mismatch"
+        NeedleAmplifierFault.CommandRejected => "Command rejected"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NeedleAmplifierState {
+    Unknown
+    ConfirmedOff
+    ConfirmedOn
+    RequestPending { target_on: bool, generation: u64 }
+    Faulted { reason: NeedleAmplifierFault }
+}
+
+pub fn NeedleAmplifierState.label(state: NeedleAmplifierState) -> str {
+    match state {
+        NeedleAmplifierState.Unknown => "Unknown — verify amplifier physically"
+        NeedleAmplifierState.ConfirmedOff => "Off"
+        NeedleAmplifierState.ConfirmedOn => "On — shaker energized"
+        NeedleAmplifierState.RequestPending { target_on: true, .. } => "Turning on — waiting for confirmation"
+        NeedleAmplifierState.RequestPending { target_on: false, .. } => "Turning off — waiting for confirmation"
+        NeedleAmplifierState.Faulted { reason } => {
+            "Fault — verify amplifier physically (${reason.label()})"
+        }
+    }
+}
+
+pub fn NeedleAmplifierState.is_truthfully_off(state: NeedleAmplifierState) -> bool {
+    state is NeedleAmplifierState.ConfirmedOff
+}
+
+pub fn NeedleAmplifierState.is_energized(state: NeedleAmplifierState) -> bool {
+    state is NeedleAmplifierState.ConfirmedOn
+}
+
+pub fn NeedleAmplifierState.toggle_label(state: NeedleAmplifierState) -> str {
+    match state {
+        NeedleAmplifierState.ConfirmedOn => "Request amplifier off"
+        NeedleAmplifierState.ConfirmedOff | NeedleAmplifierState.Unknown => "Request amplifier on"
+        NeedleAmplifierState.RequestPending { target_on: true, .. } => "Amplifier on pending"
+        NeedleAmplifierState.RequestPending { target_on: false, .. } => "Amplifier off pending"
+        NeedleAmplifierState.Faulted { .. } => "Resolve amplifier fault"
+    }
+}
+
+pub struct NeedleAmplifierModel {
+    pub state: NeedleAmplifierState = NeedleAmplifierState.Unknown
+    pub generation: u64 = 0u64
+}
+
+pub fn NeedleAmplifierModel.new() -> NeedleAmplifierModel {
+    NeedleAmplifierModel {
+        state: NeedleAmplifierState.Unknown
+        generation: 0u64
+    }
+}
+
+pub fn NeedleAmplifierModel.toggle(
+    mut model: NeedleAmplifierModel,
+    safety_clear: bool,
+    gate: NeedleHardwareGate,
+) -> Result<NeedleHardwareAction, NeedleLvdtError> {
+    match model.state {
+        NeedleAmplifierState.RequestPending { .. } => .Err(NeedleLvdtError.AmplifierBusy),
+        NeedleAmplifierState.Faulted { .. } => .Err(NeedleLvdtError.AmplifierFaulted),
+        NeedleAmplifierState.ConfirmedOn => {
+            match gate.supervisor_ready() {
+                .Err(reason) => return .Err(NeedleLvdtError.HardwareBlocked { reason: reason }),
+                .Ok(()) => {}
+            }
+            let generation: u64 = needle_next_generation(model.generation)
+            model.generation = generation
+            model.state = NeedleAmplifierState.RequestPending { target_on: false, generation: generation }
+            .Ok(NeedleHardwareAction.DisableAmplifier { generation: generation })
+        }
+        NeedleAmplifierState.ConfirmedOff | NeedleAmplifierState.Unknown => {
+            match gate.wavegen_ready() {
+                .Err(reason) => return .Err(NeedleLvdtError.HardwareBlocked { reason: reason }),
+                .Ok(()) => {}
+            }
+            if !safety_clear {
+                return .Err(NeedleLvdtError.HardwareBlocked {
+                    reason: NeedleHardwareBlock.SafetyNotConfirmed
+                })
+            }
+            let generation: u64 = needle_next_generation(model.generation)
+            model.generation = generation
+            model.state = NeedleAmplifierState.RequestPending { target_on: true, generation: generation }
+            .Ok(NeedleHardwareAction.EnableAmplifier { generation: generation })
+        }
+    }
+}
+
+pub fn NeedleAmplifierModel.confirm(
+    mut model: NeedleAmplifierModel,
+    generation: u64,
+    observed_on: bool,
+) -> Result<(), NeedleLvdtError> {
+    let pending = match model.state {
+        NeedleAmplifierState.RequestPending { target_on, generation: pending_generation } => {
+            (target_on, pending_generation)
+        }
+        _ => return .Err(NeedleLvdtError.InvalidAmplifierTransition),
+    }
+    if pending.1 != generation {
+        return .Err(NeedleLvdtError.StaleAmplifierGeneration {
+            expected: pending.1
+            received: generation
+        })
+    }
+    if pending.0 != observed_on {
+        model.state = NeedleAmplifierState.Faulted { reason: NeedleAmplifierFault.ReadbackMismatch }
+        return .Err(NeedleLvdtError.InvalidAmplifierTransition)
+    }
+    model.state = if observed_on {
+        NeedleAmplifierState.ConfirmedOn
+    } else {
+        NeedleAmplifierState.ConfirmedOff
+    }
+    .Ok(())
+}
+
+pub fn NeedleAmplifierModel.link_lost(mut model: NeedleAmplifierModel) {
+    match model.state {
+        NeedleAmplifierState.ConfirmedOn | NeedleAmplifierState.RequestPending { .. } => {
+            model.state = NeedleAmplifierState.Faulted { reason: NeedleAmplifierFault.LinkLostWhileEnergized }
+        }
+        NeedleAmplifierState.ConfirmedOff | NeedleAmplifierState.Unknown => {
+            model.state = NeedleAmplifierState.Unknown
+        }
+        NeedleAmplifierState.Faulted { .. } => {}
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NeedleDisplacementReading {
+    Unknown
+    Pending
+    Unavailable
+    Failed
+    UncalibratedVoltage { mean_voltage_v: f64, freshness: ReadingFreshness }
+    Measured { position_mm: f64, freshness: ReadingFreshness, raw_mean_voltage_v: f64 }
+    ReplayMeasured { position_mm: f64, freshness: ReadingFreshness, raw_mean_voltage_v: f64 }
+    Estimated { position_mm: f64, amplitude_mm: f64, source: NeedleMotionSource }
+    RelativePiezo { normalized: f64, counts: f64 }
+}
+
+pub fn NeedleDisplacementReading.is_measured_mm(reading: NeedleDisplacementReading) -> bool {
+    match reading {
+        NeedleDisplacementReading.Measured { .. } | NeedleDisplacementReading.ReplayMeasured { .. } => true
+        _ => false
+    }
+}
+
+pub fn NeedleDisplacementReading.is_estimated(reading: NeedleDisplacementReading) -> bool {
+    reading is NeedleDisplacementReading.Estimated { .. }
+}
+
+pub fn NeedleDisplacementReading.label(reading: NeedleDisplacementReading) -> str {
+    match reading {
+        NeedleDisplacementReading.Unknown => "Unknown".clone()
+        NeedleDisplacementReading.Pending => "Readback pending (not measured)".clone()
+        NeedleDisplacementReading.Unavailable => "Unavailable".clone()
+        NeedleDisplacementReading.Failed => "Failed".clone()
+        NeedleDisplacementReading.UncalibratedVoltage { mean_voltage_v, freshness } => {
+            if !std.f64.is_finite(mean_voltage_v) {
+                return "Unknown".clone()
+            }
+            "Uncalibrated LVDT ${needle_fmt(mean_voltage_v, 4u64)} V (${freshness.label()})"
+        }
+        NeedleDisplacementReading.Measured { position_mm, freshness, .. } => {
+            if !std.f64.is_finite(position_mm) {
+                return "Unknown".clone()
+            }
+            "Measured LVDT ${needle_fmt(position_mm, 3u64)} mm (${freshness.label()})"
+        }
+        NeedleDisplacementReading.ReplayMeasured { position_mm, freshness, .. } => {
+            if !std.f64.is_finite(position_mm) {
+                return "Unknown".clone()
+            }
+            "Replay measured LVDT ${needle_fmt(position_mm, 3u64)} mm (${freshness.label()})"
+        }
+        NeedleDisplacementReading.Estimated { position_mm, .. } => {
+            if !std.f64.is_finite(position_mm) {
+                return "Unknown".clone()
+            }
+            "Estimated ${needle_fmt(position_mm, 3u64)} mm from applied waveform (not measured)"
+        }
+        NeedleDisplacementReading.RelativePiezo { normalized, counts } => {
+            if !std.f64.is_finite(normalized) || !std.f64.is_finite(counts) {
+                return "Unknown".clone()
+            }
+            "Relative piezo approximation ${needle_fmt(normalized, 3u64)} (${needle_fmt(counts, 1u64)} counts); no calibrated millimetres"
+        }
+    }
+}
+
+pub fn needle_displacement_reading(
+    motion: NeedleMotion,
+    waveform: AppliedWaveform,
+    progress_cycles: f64,
+) -> NeedleDisplacementReading {
+    match motion {
+        NeedleMotion.MeasuredLvdt { center_mm, amplitude_mm, freshness, raw_mean_voltage_v, .. } => {
+            let position_mm: f64 = if std.f64.is_finite(progress_cycles) && amplitude_mm > 0.0f64 {
+                needle_position_mm(motion, waveform, progress_cycles)
+            } else {
+                center_mm
+            }
+            NeedleDisplacementReading.Measured {
+                position_mm: position_mm
+                freshness: freshness
+                raw_mean_voltage_v: raw_mean_voltage_v
+            }
+        }
+        NeedleMotion.ReplayMeasuredLvdt { position_mm, raw_mean_voltage_v, freshness } => {
+            NeedleDisplacementReading.ReplayMeasured {
+                position_mm: position_mm
+                freshness: freshness
+                raw_mean_voltage_v: raw_mean_voltage_v
+            }
+        }
+        NeedleMotion.Uncalibrated { reading } => match reading {
+            NeedleRawReading.Measured { freshness, mean_voltage_v, .. } => {
+                NeedleDisplacementReading.UncalibratedVoltage {
+                    mean_voltage_v: mean_voltage_v
+                    freshness: freshness
+                }
+            }
+            NeedleRawReading.Unavailable => NeedleDisplacementReading.Unavailable,
+            NeedleRawReading.Failed => NeedleDisplacementReading.Failed,
+        },
+        NeedleMotion.AppliedWaveformEstimate { amplitude_mm } => {
+            let position_mm: f64 = needle_position_mm(motion, waveform, progress_cycles)
+            NeedleDisplacementReading.Estimated {
+                position_mm: position_mm
+                amplitude_mm: amplitude_mm
+                source: NeedleMotionSource.AppliedWaveformEstimate
+            }
+        }
+        NeedleMotion.RelativePiezoApproximation { normalized, counts, .. } => {
+            NeedleDisplacementReading.RelativePiezo { normalized: normalized, counts: counts }
+        }
+        NeedleMotion.Failed => NeedleDisplacementReading.Failed,
+        NeedleMotion.Unavailable => NeedleDisplacementReading.Unavailable,
+    }
+}
+
+pub fn NeedleDisplacementReading.provenance_label(reading: NeedleDisplacementReading) -> str {
+    match reading {
+        NeedleDisplacementReading.Unknown => "Unknown"
+        NeedleDisplacementReading.Pending => "Requested (waiting for confirmation)"
+        NeedleDisplacementReading.Unavailable => "Unavailable"
+        NeedleDisplacementReading.Failed => "Failed"
+        NeedleDisplacementReading.UncalibratedVoltage { .. } => "Uncalibrated LVDT voltage"
+        NeedleDisplacementReading.Measured { .. } => "Measured LVDT"
+        NeedleDisplacementReading.ReplayMeasured { .. } => "Replay measured LVDT"
+        NeedleDisplacementReading.Estimated { .. } => "Applied waveform estimate (not measured)"
+        NeedleDisplacementReading.RelativePiezo { .. } => "Relative piezo approximation"
+    }
+}
+
+pub enum NeedleLvdtMsg {
+    SetHardware(NeedleHardwareGate)
+    SelectChannel(ScopeChannel)
+    RequestReadback
+    ConfirmReadback {
+        channel: ScopeChannel
+        generation: u64
+        reading: NeedleReading
+        now_unix_ms: u64
+    }
+    FailReadback { channel: ScopeChannel, generation: u64, reason: NeedleReadbackFailure }
+    MarkReadbackUnavailable { reason: NeedleHardwareBlock }
+    SetCh4Scale(f64)
+    SetTimebase(f64)
+    SetSeparationMm(f64)
+    SetCalibrationDirection(CalibrationDirection)
+    CaptureCalibrationA { voltage_v: f64, measured_unix_ms: u64 }
+    CaptureCalibrationB { voltage_v: f64, measured_unix_ms: u64 }
+    FitCalibration { calibrated_unix_ms: u64 }
+    ClearCalibration
+    SetTargetMm(f64)
+    DragTarget { fraction: f64 }
+    NudgeTarget(NeedleNudgeDirection)
+    ObserveEnvelope { center_mm: f64, peak_to_peak_mm: Option<f64> }
+    ClearEnvelope
+    SetSoftLimits(NeedleSoftLimits)
+    SetWaveform(AppliedWaveform)
+    SetWaveformProgress(f64)
+    ToggleAmplifier { safety_clear: bool }
+    ConfirmAmplifier { generation: u64, on: bool }
+    AmplifierLinkLost
+}
+
+@derive(Copy, Eq)
+pub enum NeedleLvdtEffect {
+    None
+    ReadbackChanged
+    TargetChanged
+    EnvelopeChanged
+    CalibrationChanged
+    ScopeSettingsChanged
+    WaveformChanged
+    AmplifierChanged
+    HardwareRequested { action: NeedleHardwareAction }
+}
+
+pub struct NeedleLvdtView {
+    pub hardware: NeedleHardwareGate = NeedleHardwareGate {}
+    pub readback: LvdtReadbackModel = LvdtReadbackModel {}
+    pub scope: NeedleScopeSettings = NeedleScopeSettings.default()
+    pub calibration: NeedleCalibrationDraft = NeedleCalibrationDraft.new()
+    pub target: NeedleTargetModel = NeedleTargetModel.new()
+    pub amplifier: NeedleAmplifierModel = NeedleAmplifierModel.new()
+    pub waveform: AppliedWaveform = AppliedWaveform.default()
+    pub progress_cycles: f64 = 0.0f64
+}
+
+pub fn NeedleLvdtView.new() -> NeedleLvdtView {
+    NeedleLvdtView {}
+}
+
+pub fn needle_lvdt_update(
+    mut view: NeedleLvdtView,
+    move msg: NeedleLvdtMsg,
+) -> Result<NeedleLvdtEffect, NeedleLvdtError> {
+    match msg {
+        NeedleLvdtMsg.SetHardware(gate) => {
+            view.hardware = gate
+            .Ok(NeedleLvdtEffect.None)
+        }
+        NeedleLvdtMsg.SelectChannel(channel) => {
+            if view.readback.select_channel(channel) {
+                .Ok(NeedleLvdtEffect.ReadbackChanged)
+            } else {
+                .Ok(NeedleLvdtEffect.None)
+            }
+        }
+        NeedleLvdtMsg.RequestReadback => {
+            let action = view.readback.request_readback(view.hardware)?
+            .Ok(NeedleLvdtEffect.HardwareRequested { action: action })
+        }
+        NeedleLvdtMsg.ConfirmReadback { channel, generation, reading, now_unix_ms } => {
+            let calibration: Option<NeedleCalibration> = view.calibration.calibrated.clone()
+            let soft_limits: NeedleSoftLimits = view.target.soft_limits.clone()
+            view.readback.confirm_readback(
+                channel,
+                generation,
+                reading,
+                calibration,
+                soft_limits,
+                view.waveform,
+                now_unix_ms,
+            )?
+            .Ok(NeedleLvdtEffect.ReadbackChanged)
+        }
+        NeedleLvdtMsg.FailReadback { channel, generation, reason } => {
+            view.readback.fail_readback(channel, generation, reason)?
+            .Ok(NeedleLvdtEffect.ReadbackChanged)
+        }
+        NeedleLvdtMsg.MarkReadbackUnavailable { reason } => {
+            view.readback.mark_unavailable(reason)
+            .Ok(NeedleLvdtEffect.ReadbackChanged)
+        }
+        NeedleLvdtMsg.SetCh4Scale(value) => {
+            let action = view.scope.ch4_scale(view.readback.channel, value, view.hardware)?
+            .Ok(NeedleLvdtEffect.HardwareRequested { action: action })
+        }
+        NeedleLvdtMsg.SetTimebase(value) => {
+            let action = view.scope.timebase(view.readback.channel, value, view.hardware)?
+            .Ok(NeedleLvdtEffect.HardwareRequested { action: action })
+        }
+        NeedleLvdtMsg.SetSeparationMm(value) => {
+            view.calibration.set_separation_mm(value)?
+            .Ok(NeedleLvdtEffect.CalibrationChanged)
+        }
+        NeedleLvdtMsg.SetCalibrationDirection(direction) => {
+            view.calibration.set_direction(direction)?
+            .Ok(NeedleLvdtEffect.CalibrationChanged)
+        }
+        NeedleLvdtMsg.CaptureCalibrationA { voltage_v, measured_unix_ms } => {
+            let _ = view.calibration.capture_point_a(voltage_v, measured_unix_ms)?
+            .Ok(NeedleLvdtEffect.CalibrationChanged)
+        }
+        NeedleLvdtMsg.CaptureCalibrationB { voltage_v, measured_unix_ms } => {
+            let _ = view.calibration.capture_point_b(voltage_v, measured_unix_ms)?
+            .Ok(NeedleLvdtEffect.CalibrationChanged)
+        }
+        NeedleLvdtMsg.FitCalibration { calibrated_unix_ms } => {
+            let _ = view.calibration.fit_calibration(calibrated_unix_ms)?
+            .Ok(NeedleLvdtEffect.CalibrationChanged)
+        }
+        NeedleLvdtMsg.ClearCalibration => {
+            view.calibration.clear()
+            .Ok(NeedleLvdtEffect.CalibrationChanged)
+        }
+        NeedleLvdtMsg.SetTargetMm(value) => {
+            let _ = view.target.set_target_mm(value)?
+            .Ok(NeedleLvdtEffect.TargetChanged)
+        }
+        NeedleLvdtMsg.DragTarget { fraction } => {
+            let calibration: Option<NeedleCalibration> = view.calibration.calibrated.clone()
+            let _ = view.target.drag_target_fraction(
+                fraction,
+                calibration,
+                view.scope.ch4_scale_v_per_div,
+            )?
+            .Ok(NeedleLvdtEffect.TargetChanged)
+        }
+        NeedleLvdtMsg.NudgeTarget(direction) => {
+            let calibration: Option<NeedleCalibration> = view.calibration.calibrated.clone()
+            let _ = view.target.nudge_target(
+                direction,
+                calibration,
+                view.scope.ch4_scale_v_per_div,
+            )?
+            .Ok(NeedleLvdtEffect.TargetChanged)
+        }
+        NeedleLvdtMsg.ObserveEnvelope { center_mm, peak_to_peak_mm } => {
+            view.target.observe_envelope(center_mm, peak_to_peak_mm)?
+            .Ok(NeedleLvdtEffect.EnvelopeChanged)
+        }
+        NeedleLvdtMsg.ClearEnvelope => {
+            view.target.clear_envelope()
+            .Ok(NeedleLvdtEffect.EnvelopeChanged)
+        }
+        NeedleLvdtMsg.SetSoftLimits(limits) => {
+            view.target.set_soft_limits(limits)?
+            .Ok(NeedleLvdtEffect.TargetChanged)
+        }
+        NeedleLvdtMsg.SetWaveform(waveform) => {
+            view.waveform = waveform
+            .Ok(NeedleLvdtEffect.WaveformChanged)
+        }
+        NeedleLvdtMsg.SetWaveformProgress(progress_cycles) => {
+            if !std.f64.is_finite(progress_cycles) {
+                return .Err(NeedleLvdtError.InvalidWaveformProgress { progress_cycles: progress_cycles })
+            }
+            view.progress_cycles = progress_cycles
+            .Ok(NeedleLvdtEffect.WaveformChanged)
+        }
+        NeedleLvdtMsg.ToggleAmplifier { safety_clear } => {
+            let action = view.amplifier.toggle(safety_clear, view.hardware)?
+            .Ok(NeedleLvdtEffect.HardwareRequested { action: action })
+        }
+        NeedleLvdtMsg.ConfirmAmplifier { generation, on } => {
+            view.amplifier.confirm(generation, on)?
+            .Ok(NeedleLvdtEffect.AmplifierChanged)
+        }
+        NeedleLvdtMsg.AmplifierLinkLost => {
+            view.amplifier.link_lost()
+            .Ok(NeedleLvdtEffect.AmplifierChanged)
+        }
+    }
+}
+
+pub fn NeedleLvdtView.displacement_reading(view: NeedleLvdtView) -> NeedleDisplacementReading {
+    match view.readback.state.motion() {
+        .Some(motion) => needle_displacement_reading(motion, view.waveform, view.progress_cycles)
+        .None => match view.readback.state {
+            NeedleReadbackState.Unknown => NeedleDisplacementReading.Unknown
+            NeedleReadbackState.Unavailable { .. } => NeedleDisplacementReading.Unavailable
+            NeedleReadbackState.Pending { .. } => NeedleDisplacementReading.Pending
+            NeedleReadbackState.Failed { .. } => NeedleDisplacementReading.Failed
+            NeedleReadbackState.Reading { .. } => NeedleDisplacementReading.Unknown
+        },
+    }
+}
+
+pub fn NeedleLvdtView.displacement_label(view: NeedleLvdtView) -> str {
+    view.displacement_reading().label()
+}
+
+pub fn NeedleLvdtView.readback_provenance_label(view: NeedleLvdtView) -> str {
+    view.displacement_reading().provenance_label()
+}
+
+pub fn NeedleLvdtView.waveform_label(view: NeedleLvdtView) -> str {
+    let waveform = view.waveform.sanitized()
+    let window_s: f64 = view.scope.window_seconds(waveform)
+    let function_label: str = waveform.function.label()
+    "Derived drive waveform: ${function_label} ${needle_fmt(waveform.frequency_hz, 3u64)} Hz · ${needle_fmt(waveform.amplitude_vpp, 3u64)} Vpp · ${needle_fmt(waveform.offset_v, 3u64)} V offset · ${needle_fmt(window_s, 3u64)} s window (estimate)"
+}
+
+pub fn NeedleLvdtView.waveform_amplitude_estimate_mm(view: NeedleLvdtView) -> f64 {
+    estimate_needle_waveform_amplitude_mm(view.target.soft_limits, view.waveform)
+}
+
+pub fn NeedleLvdtView.target_label(view: NeedleLvdtView) -> str {
+    view.target.target_label()
+}
+
+pub fn NeedleLvdtView.envelope_label(view: NeedleLvdtView) -> str {
+    view.target.envelope_label()
+}
+
+pub fn NeedleLvdtView.proximity_label(view: NeedleLvdtView) -> str {
+    view.target.proximity().label()
+}
+
+pub fn NeedleLvdtView.amplifier_label(view: NeedleLvdtView) -> str {
+    view.amplifier.state.label()
+}
+
+pub fn NeedleLvdtView.amplifier_toggle_label(view: NeedleLvdtView) -> str {
+    view.amplifier.state.toggle_label()
+}
+
+pub fn NeedleLvdtView.calibration_label(view: NeedleLvdtView) -> str {
+    view.calibration.summary()
+}
+
+pub fn NeedleLvdtView.scope_label(view: NeedleLvdtView) -> str {
+    view.scope.label()
+}
+
+pub fn NeedleLvdtView.readback_label(view: NeedleLvdtView) -> str {
+    view.readback.label()
+}
+
+pub fn NeedleLvdtView.accessible_label(view: NeedleLvdtView) -> str {
+    "Needle LVDT ${view.readback.channel.label()}; readback ${view.readback_label()}; ${view.displacement_label()} (${view.readback_provenance_label()}); target ${view.target_label()}; envelope ${view.envelope_label()}; ${view.scope_label()}; amplifier ${view.amplifier_label()}; ${view.calibration_label()}; ${view.waveform_label()}"
+}
+
+pub fn needle_channel_tab_key(channel: ScopeChannel) -> str {
+    "needle-channel-${channel.number()}"
+}
+
+pub fn needle_channel_tab_descriptor(channel: ScopeChannel, selected: bool) -> NeedleChannelTabDescriptor {
+    let label: str = channel.label()
+    NeedleChannelTabDescriptor {
+        channel: channel
+        label: label
+        key: needle_channel_tab_key(channel)
+        selected: selected
+        flags: if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+        accessible_label: if selected {
+            "${label} LVDT channel, selected"
+        } else {
+            "${label} LVDT channel"
+        }
+    }
+}
+
+@derive(Eq)
+pub struct NeedleChannelTabDescriptor {
+    pub channel: ScopeChannel
+    pub label: str
+    pub key: str
+    pub selected: bool
+    pub flags: u8
+    pub accessible_label: str
+}
+
+pub struct NeedleLvdtDescriptor {
+    pub channel: ScopeChannel
+    pub channel_label: str
+    pub channel_tabs: Vec<NeedleChannelTabDescriptor>
+    pub readback_label: str
+    pub displacement_label: str
+    pub readback_provenance_label: str
+    pub target_label: str
+    pub travel_fraction: Option<f64>
+    pub soft_limits_label: str
+    pub envelope_label: str
+    pub proximity_label: str
+    pub amplifier_label: str
+    pub amplifier_toggle_label: str
+    pub scope_label: str
+    pub waveform_label: str
+    pub calibration_label: str
+    pub accessible_label: str
+}
+
+pub fn NeedleLvdtView.descriptor(view: NeedleLvdtView) -> NeedleLvdtDescriptor {
+    let tabs: Vec<NeedleChannelTabDescriptor> = Vec.with_capacity<NeedleChannelTabDescriptor>(4u64)
+    for channel in [ScopeChannel.One, ScopeChannel.Two, ScopeChannel.Three, ScopeChannel.Four] {
+        tabs.push(needle_channel_tab_descriptor(channel, view.readback.channel == channel))
+    }
+    let calibration: Option<NeedleCalibration> = view.calibration.calibrated.clone()
+    let travel_fraction: Option<f64> = view.target.axis_fraction(calibration, view.scope.ch4_scale_v_per_div)
+    let channel_label: str = view.readback.channel.label()
+    let readback_label: str = view.readback_label()
+    let displacement_label: str = view.displacement_label()
+    let provenance_label: str = view.readback_provenance_label()
+    let target_label: str = view.target_label()
+    let soft_limits_label: str = view.target.soft_limits_label()
+    let envelope_label: str = view.envelope_label()
+    let proximity_label: str = view.proximity_label()
+    let amplifier_label: str = view.amplifier_label()
+    let amplifier_toggle: str = view.amplifier_toggle_label()
+    let scope_label: str = view.scope_label()
+    let waveform_label: str = view.waveform_label()
+    let calibration_label: str = view.calibration_label()
+    let accessible: str = view.accessible_label()
+    NeedleLvdtDescriptor {
+        channel: view.readback.channel
+        channel_label: channel_label
+        channel_tabs: move tabs
+        readback_label: readback_label
+        displacement_label: displacement_label
+        readback_provenance_label: provenance_label
+        target_label: target_label
+        travel_fraction: travel_fraction
+        soft_limits_label: soft_limits_label
+        envelope_label: envelope_label
+        proximity_label: proximity_label
+        amplifier_label: amplifier_label
+        amplifier_toggle_label: amplifier_toggle
+        scope_label: scope_label
+        waveform_label: waveform_label
+        calibration_label: calibration_label
+        accessible_label: accessible
+    }
+}

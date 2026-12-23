@@ -1,0 +1,1305 @@
+namespace prophesee_capture
+
+pub const REPLAY_EXPORT_DEFAULT_BATCH_EVENTS: u64 = 65_536u64
+pub const REPLAY_EXPORT_MAX_BATCH_EVENTS: u64 = 65_536u64
+
+pub enum ReplayExportError {
+    EmptyDestination
+    InvalidRange { start_us: u64, end_us_inclusive: u64 }
+    RangeOutsideRecording { start_us: u64, end_us_inclusive: u64, first_us: u64, last_us: u64 }
+    EmptyRecording
+    EmptyClip
+    EmptyFilteredClip
+    Source { source: McapError }
+    SourceDecode { chunk_ordinal: u64, stream: SensorKind, source: RecordingError }
+    SourceEncode { stream: SensorKind, source: RecordingError }
+    Filter { source: EventFilterError }
+    TimestampRegression { stream: SensorKind, previous_us: u64, timestamp_us: u64 }
+    DeclaredEventMismatch { declared: u64, decoded: u64 }
+    DeclaredTriggerMismatch { declared: u64, decoded: u64 }
+    SequenceExhausted
+    BatchEmpty
+    ChunkOutOfRange { ordinal: u64 }
+    FilterUnavailable
+    SourceIo { path: str, source: std.sys.IoError }
+    Io { destination: str, source: std.sys.IoError }
+    Cancelled
+    AlreadyFailed
+}
+
+pub fn ReplayExportError.message(error: ReplayExportError) -> str {
+    match error {
+        .EmptyDestination => "Choose an export destination path."
+        .InvalidRange { start_us, end_us_inclusive } => "Export range ${start_us}..=${end_us_inclusive} is invalid."
+        .RangeOutsideRecording { start_us, end_us_inclusive, first_us, last_us } => "Export range ${start_us}..=${end_us_inclusive} is outside the recording ${first_us}..=${last_us}."
+        .EmptyRecording => "Export source contains no sensor records."
+        .EmptyClip => "Selected range contains no events or triggers to export."
+        .EmptyFilteredClip => "Filtered export retained no events for the selected range."
+        .Source { source } => "Export source MCAP is invalid: ${source.message()}"
+        .SourceDecode { chunk_ordinal, stream, source } => "Export source chunk ${chunk_ordinal} ${stream.label()} decode failed: ${replay_export_recording_error_text(source)}"
+        .SourceEncode { stream, source } => "Export ${stream.label()} encoding failed: ${replay_export_recording_error_text(source)}"
+        .Filter { source } => "Export filter chain failed with ${replay_export_filter_error_text(source)}."
+        .TimestampRegression { stream, previous_us, timestamp_us } => "Export ${stream.label()} timestamps regress from ${previous_us} to ${timestamp_us}."
+        .DeclaredEventMismatch { declared, decoded } => "Export source declared ${declared} events but decoded ${decoded}."
+        .DeclaredTriggerMismatch { declared, decoded } => "Export source declared ${declared} triggers but decoded ${decoded}."
+        .SequenceExhausted => "Export message sequence is exhausted."
+        .BatchEmpty => "Export batch contains no records."
+        .ChunkOutOfRange { ordinal } => "Export source chunk ${ordinal} is unavailable."
+        .FilterUnavailable => "Export filter pipeline is unavailable."
+        .SourceIo { path, source } => "Export could not read source ${path}: ${source.kind.message()}"
+        .Io { destination, source } => "Export could not write ${destination}: ${source.kind.message()}"
+        .Cancelled => "Export was cancelled before finalizing."
+        .AlreadyFailed => "Export already failed."
+    }
+}
+
+priv fn replay_export_recording_error_text(error: RecordingError) -> str {
+    match error {
+        .EmptyBatch => "empty batch"
+        .BatchTooLarge { count } => "batch too large (${count})"
+        .InvalidRecordCount { count } => "invalid record count (${count})"
+        .InvalidGeometry { width, height } => "invalid geometry ${width}x${height}"
+        .GeometryEdgeExceeded { width, height } => "geometry edge exceeded ${width}x${height}"
+        .GeometryPixelsExceeded { width, height } => "geometry pixels exceeded ${width}x${height}"
+        .EventCoordinateOutsideGeometry { x, y } => "event coordinate (${x}, ${y}) outside geometry"
+        .EventTimestampsRegress => "event timestamps regress"
+        .EventDeltaOutOfRange { delta_us } => "event delta ${delta_us} exceeds uint32"
+        .BaseDeltaNotZero { delta_us } => "base delta ${delta_us} is nonzero"
+        .TriggerTimestampsRegress => "trigger timestamps regress"
+        .InvalidMagic => "invalid recording magic"
+        .InvalidPolarity { value } => "invalid polarity ${value}"
+        .InvalidPadding { value } => "invalid padding ${value}"
+        .InvalidRising { value } => "invalid rising flag ${value}"
+        .PayloadLengthMismatch { expected, actual } => "payload has ${actual} bytes; expected ${expected}"
+        .TruncatedPayload => "truncated recording payload"
+        .TimestampOverflow => "timestamp overflow"
+        .MessageSequenceOverflow => "message sequence overflow"
+    }
+}
+
+priv fn replay_export_filter_error_text(error: EventFilterError) -> str {
+    match error {
+        .SensorGeometryOverflow => "sensor geometry overflow"
+        .SensorGeometryOutOfBounds => "sensor geometry out of bounds"
+        .FilterCountExceeded => "filter count exceeded"
+        .DuplicateFilterKind { kind } => "duplicate filter kind ${replay_export_filter_kind_label(kind)}"
+        .SensorStateLimitExceeded => "sensor state limit exceeded"
+        .FilterStateByteBudgetExceeded => "filter state byte budget exceeded"
+        .InvalidTemporalRange => "invalid temporal range"
+        .TemporalRangeOutsideReplay => "temporal range outside replay"
+        .InvalidSpatialRoi => "invalid spatial ROI"
+        .SpatialRoiOutsideGeometry => "spatial ROI outside geometry"
+        .ZeroRefractory => "zero refractory interval"
+        .ZeroNeighborWindow => "zero neighbor window"
+        .InvalidNeighborRadius => "invalid neighbor radius"
+        .InvalidNeighborCount { maximum } => "invalid neighbor count (maximum ${maximum})"
+        .EventCoordinateOutsideGeometry { x, y } => "event coordinate (${x}, ${y}) outside geometry"
+        .TemporalStateNotConfigured => "temporal filter state is not configured"
+    }
+}
+
+priv fn replay_export_filter_kind_label(kind: EventFilterKind) -> str {
+    match kind {
+        .TemporalRange => "temporal range"
+        .SpatialRoi => "spatial ROI"
+        .Polarity => "polarity"
+        .PerPixelRefractory => "per-pixel refractory"
+        .SpatiotemporalNeighbor => "spatiotemporal neighbor"
+    }
+}
+
+pub struct ReplayExportRequest {
+    pub destination: str
+    pub start_us: u64
+    pub end_us_inclusive: u64
+    pub mode: ReplayUiExportMode
+    pub filters: Vec<EventFilterSpec> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayExportPhase {
+    Reading
+    Writing
+    Finalizing
+    Completed
+    Cancelled
+    Failed
+}
+
+pub fn ReplayExportPhase.label(phase: ReplayExportPhase) -> str {
+    match phase {
+        .Reading => "Reading"
+        .Writing => "Writing"
+        .Finalizing => "Finalizing"
+        .Completed => "Completed"
+        .Cancelled => "Cancelled"
+        .Failed => "Failed"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ReplayExportProgress {
+    pub phase: ReplayExportPhase
+    pub chunks_read: u64
+    pub total_chunks: u64
+    pub source_events_seen: u64
+    pub selected_events_in_range: u64
+    pub selected_triggers_in_range: u64
+    pub retained_events: u64
+    pub events_encoded: u64
+    pub triggers_encoded: u64
+    pub chunks_written: u64
+    pub encoded_bytes: u64
+    pub total_bytes: Option<u64>
+}
+
+pub fn ReplayExportProgress.is_active(progress: ReplayExportProgress) -> bool {
+    match progress.phase {
+        .Reading | .Writing | .Finalizing => true
+        .Completed | .Cancelled | .Failed => false
+    }
+}
+
+pub fn ReplayExportProgress.percent(progress: ReplayExportProgress) -> Option<u64> {
+    match progress.total_bytes {
+        .Some(total) => {
+            if total == 0u64 {
+                return .None
+            }
+            let raw = std.u64.saturating_mul(progress.encoded_bytes, 100u64) / total
+            if raw > 100u64 {
+                .Some(100u64)
+            } else {
+                .Some(raw)
+            }
+        }
+        .None => .None
+    }
+}
+
+pub struct ReplayExportReport {
+    pub destination: str
+    pub mode: ReplayUiExportMode
+    pub start_us: u64
+    pub end_us_inclusive: u64
+    pub source_event_count: u64
+    pub output_event_count: u64
+    pub output_trigger_count: u64
+    pub filtered_out_event_count: u64
+    pub filter_input_count: u64
+    pub filter_retained_count: u64
+    pub filter_counts: Option<EventFilterChainCounts>
+    pub total_bytes: u64
+    pub chunks_written: u64
+}
+
+pub enum ReplayExportStep {
+    InProgress { progress: ReplayExportProgress }
+    Completed { report: ReplayExportReport }
+    Cancelled { progress: ReplayExportProgress }
+}
+
+priv struct ReplayExportChunkData {
+    events: Vec<RecordingEvent>
+    triggers: Vec<RecordingTrigger>
+}
+
+pub struct ReplayExportJob {
+    request: ReplayExportRequest
+    source: Vec<u8>
+    scan: McapScan
+    geometry: RecordingGeometry
+    filter_geometry: EventFilterGeometry
+    filter_entries: Vec<EventFilterChainEntry>
+    filter_pipeline: Option<EventFilterPipeline>
+    filter_stage_totals: Vec<EventFilterStageCounts>
+    filter_input_total: u64
+    filter_retained_total: u64
+    next_chunk: u64
+    phase: ReplayExportPhase
+    progress: ReplayExportProgress
+    events: Vec<RecordingEvent>
+    triggers: Vec<RecordingTrigger>
+    events_written: u64
+    triggers_written: u64
+    body_chunks: std.bytes.Bytes
+    cancel_requested: bool
+    source_first_us: Option<u64>
+    source_last_us: Option<u64>
+    last_source_event_us: Option<u64>
+    last_source_trigger_us: Option<u64>
+    source_total_events: u64
+    source_total_triggers: u64
+    message_sequence: u32
+    total_bytes: u64
+}
+
+pub fn ReplayExportJob.new(source: [u8], request: ReplayExportRequest) -> ReplayExportJob fails { ReplayExportError } {
+    if request.destination.len() == 0u64 {
+        fail ReplayExportError.EmptyDestination
+    }
+    if request.end_us_inclusive < request.start_us {
+        fail ReplayExportError.InvalidRange {
+            start_us: request.start_us
+            end_us_inclusive: request.end_us_inclusive
+        }
+    }
+    let source_copy: Vec<u8> = std.slice.to_vec(source)
+    let scan: McapScan = try {
+        scan_mcap(source)?
+    } catch {
+        error => fail ReplayExportError.Source { source: error }
+    }
+    let geometry: RecordingGeometry = RecordingGeometry {
+        width: scan.geometry.width
+        height: scan.geometry.height
+    }
+    let filter_geometry: EventFilterGeometry = match EventFilterGeometry.new(scan.geometry.width, scan.geometry.height) {
+        .Ok(value) => value
+        .Err(error) => fail ReplayExportError.Filter { source: error }
+    }
+    let filter_entries: Vec<EventFilterChainEntry> = Vec.with_capacity<EventFilterChainEntry>(request.filters.len())
+    let filter_pipeline: Option<EventFilterPipeline> = .None
+    let filter_stage_totals: Vec<EventFilterStageCounts> = Vec.with_capacity<EventFilterStageCounts>(request.filters.len())
+    if request.mode is .FilteredDerived {
+        match validate_event_filter_chain(request.filters.clone(), filter_geometry, .None) {
+            .Ok(_requirements) => {}
+            .Err(error) => fail ReplayExportError.Filter { source: error }
+        }
+        let index = 0u64
+        while index < request.filters.len() {
+            match request.filters.get_cloned(index) {
+                .Some(spec) => {
+                    filter_entries.push(EventFilterChainEntry { spec: spec, enabled: true })
+                    filter_stage_totals.push(EventFilterStageCounts {
+                        kind: spec.kind()
+                        input_count: 0u64
+                        retained_count: 0u64
+                    })
+                }
+                .None => {}
+            }
+            index += 1u64
+        }
+        let pipeline = match EventFilterPipeline.new(scan.geometry.width, scan.geometry.height, request.filters.clone()) {
+            .Ok(value) => value
+            .Err(error) => fail ReplayExportError.Filter { source: error }
+        }
+        filter_pipeline = .Some(pipeline)
+    }
+    let chunks = scan.chunks.len()
+    let progress = ReplayExportProgress {
+        phase: ReplayExportPhase.Reading
+        chunks_read: 0u64
+        total_chunks: chunks
+        source_events_seen: 0u64
+        selected_events_in_range: 0u64
+        selected_triggers_in_range: 0u64
+        retained_events: 0u64
+        events_encoded: 0u64
+        triggers_encoded: 0u64
+        chunks_written: 0u64
+        encoded_bytes: 0u64
+        total_bytes: .None
+    }
+    ReplayExportJob {
+        request: request.clone()
+        source: move source_copy
+        scan: move scan
+        geometry: move geometry
+        filter_geometry: move filter_geometry
+        filter_entries: move filter_entries
+        filter_pipeline: move filter_pipeline
+        filter_stage_totals: move filter_stage_totals
+        filter_input_total: 0u64
+        filter_retained_total: 0u64
+        next_chunk: 0u64
+        phase: .Reading
+        progress: progress
+        events: Vec.new<RecordingEvent>()
+        triggers: Vec.new<RecordingTrigger>()
+        events_written: 0u64
+        triggers_written: 0u64
+        body_chunks: std.bytes.Bytes.with_capacity(1024u64)
+        cancel_requested: false
+        source_first_us: .None
+        source_last_us: .None
+        last_source_event_us: .None
+        last_source_trigger_us: .None
+        source_total_events: 0u64
+        source_total_triggers: 0u64
+        message_sequence: 0u32
+        total_bytes: 0u64
+    }
+}
+
+pub fn ReplayExportJob.phase(job: ReplayExportJob) -> ReplayExportPhase {
+    job.phase
+}
+
+pub fn ReplayExportJob.progress(job: ReplayExportJob) -> ReplayExportProgress {
+    job.progress
+}
+
+pub fn ReplayExportJob.cancel(mut job: ReplayExportJob) -> bool {
+    match job.phase {
+        .Reading | .Writing | .Finalizing => {
+            job.cancel_requested = true
+            true
+        }
+        .Completed | .Cancelled | .Failed => false
+    }
+}
+
+pub fn ReplayExportJob.destination(job: ReplayExportJob) -> str {
+    job.request.destination.clone()
+}
+
+pub fn ReplayExportJob.is_cancelled(job: ReplayExportJob) -> bool {
+    job.phase is .Cancelled
+}
+
+priv fn replay_export_update_source_range(mut job: ReplayExportJob, sensor_time_us: u64) {
+    match job.source_first_us {
+        .Some(current) => if sensor_time_us < current {
+            job.source_first_us = .Some(sensor_time_us)
+        }
+        .None => job.source_first_us = .Some(sensor_time_us)
+    }
+    match job.source_last_us {
+        .Some(current) => if sensor_time_us > current {
+            job.source_last_us = .Some(sensor_time_us)
+        }
+        .None => job.source_last_us = .Some(sensor_time_us)
+    }
+}
+
+priv fn replay_export_apply_filter_chunk(
+    mut job: ReplayExportJob,
+    chunk_events: Vec<RecordingEvent>,
+) fails { ReplayExportError } {
+    let pipeline_events: Vec<PipelineEvent> = Vec.with_capacity<PipelineEvent>(chunk_events.len())
+    for event in chunk_events {
+        pipeline_events.push(PipelineEvent {
+            t_us: event.t_us
+            x: event.x
+            y: event.y
+            on: event.on
+        })
+    }
+    let existing: Option<EventFilterPipeline> = std.mem.replace(mut job.filter_pipeline, Option<EventFilterPipeline>.None)
+    let pipeline: EventFilterPipeline = match move existing {
+        .Some(value) => value
+        .None => fail ReplayExportError.FilterUnavailable
+    }
+    let applied_result = pipeline.apply(pipeline_events, 1u64, false)
+    job.filter_pipeline = .Some(pipeline)
+    let applied: EventFilterApplyResult = match applied_result {
+        .Ok(value) => value
+        .Err(error) => fail ReplayExportError.Filter { source: error }
+    }
+    job.filter_input_total = std.u64.saturating_add(job.filter_input_total, applied.counts.input_count)
+    job.filter_retained_total = std.u64.saturating_add(job.filter_retained_total, applied.counts.retained_count)
+    let stage_index = 0u64
+    while stage_index < applied.counts.stages.len() && stage_index < job.filter_stage_totals.len() {
+        match applied.counts.stages.get_cloned(stage_index) {
+            .Some(stage) => match job.filter_stage_totals.get_cloned(stage_index) {
+                .Some(existing_total) => {
+                    job.filter_stage_totals.items.set(stage_index, EventFilterStageCounts {
+                        kind: existing_total.kind
+                        input_count: std.u64.saturating_add(existing_total.input_count, stage.input_count)
+                        retained_count: std.u64.saturating_add(existing_total.retained_count, stage.retained_count)
+                    })
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        stage_index += 1u64
+    }
+    for event in applied.events {
+        job.events.push(RecordingEvent {
+            t_us: event.t_us
+            x: event.x
+            y: event.y
+            on: event.on
+        })
+    }
+}
+
+priv fn replay_export_read_chunk_step(mut job: ReplayExportJob) fails { ReplayExportError } {
+    let chunk_ordinal = job.next_chunk
+    let chunk: McapChunk = match job.scan.chunks.get_cloned(chunk_ordinal) {
+        .Some(value) => value
+        .None => fail ReplayExportError.ChunkOutOfRange { ordinal: chunk_ordinal }
+    }
+    let decoded: ReplayExportChunkData = replay_export_decode_chunk(job.source.view_of(), job.scan, chunk)?
+    job.next_chunk = chunk_ordinal + 1u64
+    job.progress.chunks_read = job.next_chunk
+    let range_events: Vec<RecordingEvent> = Vec.with_capacity<RecordingEvent>(decoded.events.len())
+    for event in decoded.events {
+        match job.last_source_event_us {
+            .Some(previous) => if event.t_us < previous {
+                fail ReplayExportError.TimestampRegression {
+                    stream: SensorKind.Event
+                    previous_us: previous
+                    timestamp_us: event.t_us
+                }
+            }
+            .None => {}
+        }
+        job.last_source_event_us = .Some(event.t_us)
+        job.source_total_events = job.source_total_events.saturating_add(1u64)
+        job.progress.source_events_seen = job.source_total_events
+        replay_export_update_source_range(mut job, event.t_us)
+        if event.t_us >= job.request.start_us && event.t_us <= job.request.end_us_inclusive {
+            job.progress.selected_events_in_range = job.progress.selected_events_in_range.saturating_add(1u64)
+            if job.request.mode is .FilteredDerived {
+                range_events.push(event)
+            } else {
+                job.events.push(event)
+                job.progress.retained_events = job.progress.retained_events.saturating_add(1u64)
+            }
+        }
+    }
+    if job.request.mode is .FilteredDerived {
+        if range_events.len() > 0u64 {
+            let before = job.events.len()
+            replay_export_apply_filter_chunk(mut job, range_events)?
+            let added = std.u64.saturating_sub(job.events.len(), before)
+            job.progress.retained_events = job.progress.retained_events.saturating_add(added)
+        }
+    }
+    for trigger in decoded.triggers {
+        match job.last_source_trigger_us {
+            .Some(previous) => if trigger.t_us < previous {
+                fail ReplayExportError.TimestampRegression {
+                    stream: SensorKind.Trigger
+                    previous_us: previous
+                    timestamp_us: trigger.t_us
+                }
+            }
+            .None => {}
+        }
+        job.last_source_trigger_us = .Some(trigger.t_us)
+        job.source_total_triggers = job.source_total_triggers.saturating_add(1u64)
+        replay_export_update_source_range(mut job, trigger.t_us)
+        if trigger.t_us >= job.request.start_us && trigger.t_us <= job.request.end_us_inclusive {
+            job.progress.selected_triggers_in_range = job.progress.selected_triggers_in_range.saturating_add(1u64)
+            job.triggers.push(trigger)
+        }
+    }
+}
+
+priv fn replay_export_finish_reading(mut job: ReplayExportJob) fails { ReplayExportError } {
+    let first_us: u64 = match job.source_first_us {
+        .Some(value) => value
+        .None => fail ReplayExportError.EmptyRecording
+    }
+    let last_us: u64 = match job.source_last_us {
+        .Some(value) => value
+        .None => fail ReplayExportError.EmptyRecording
+    }
+    if job.request.start_us < first_us || job.request.end_us_inclusive > last_us {
+        fail ReplayExportError.RangeOutsideRecording {
+            start_us: job.request.start_us
+            end_us_inclusive: job.request.end_us_inclusive
+            first_us: first_us
+            last_us: last_us
+        }
+    }
+    match job.scan.declared_event_count {
+        .Some(declared) => if declared != job.source_total_events {
+            fail ReplayExportError.DeclaredEventMismatch {
+                declared: declared
+                decoded: job.source_total_events
+            }
+        }
+        .None => {}
+    }
+    match job.scan.declared_trigger_count {
+        .Some(declared) => if declared != job.source_total_triggers {
+            fail ReplayExportError.DeclaredTriggerMismatch {
+                declared: declared
+                decoded: job.source_total_triggers
+            }
+        }
+        .None => {}
+    }
+    if job.request.mode is .FilteredDerived && job.request.filters.len() > 0u64 {
+        let end_exclusive: Option<u64> = if last_us < std.u64.MAX { .Some(last_us + 1u64) } else { .None }
+        let replay_bounds = EventFilterTimeRange {
+            start_us: first_us
+            end_us_exclusive: end_exclusive
+        }
+        match validate_event_filter_chain(job.request.filters.clone(), job.filter_geometry, .Some(replay_bounds)) {
+            .Ok(_requirements) => {}
+            .Err(error) => fail ReplayExportError.Filter { source: error }
+        }
+    }
+    if job.progress.selected_events_in_range == 0u64 && job.progress.selected_triggers_in_range == 0u64 {
+        fail ReplayExportError.EmptyClip
+    }
+    if job.request.mode is .FilteredDerived && job.events.len() == 0u64 && job.triggers.len() == 0u64 {
+        fail ReplayExportError.EmptyFilteredClip
+    }
+    job.phase = .Writing
+    job.progress.phase = .Writing
+}
+
+priv fn replay_export_batch_limit(max_events: u64) -> u64 {
+    if max_events == 0u64 {
+        REPLAY_EXPORT_DEFAULT_BATCH_EVENTS
+    } else if max_events > REPLAY_EXPORT_MAX_BATCH_EVENTS {
+        REPLAY_EXPORT_MAX_BATCH_EVENTS
+    } else {
+        max_events
+    }
+}
+
+priv fn replay_export_next_sequence(mut job: ReplayExportJob) -> u32 fails { ReplayExportError } {
+    if job.message_sequence == std.u32.MAX {
+        fail ReplayExportError.SequenceExhausted
+    }
+    let current = job.message_sequence
+    job.message_sequence += 1u32
+    current
+}
+
+priv fn replay_export_write_event_batch(mut job: ReplayExportJob, batch_limit: u64) fails { ReplayExportError } {
+    let start_index = job.events_written
+    let count = job.events.len()
+    let base_event: RecordingEvent = match job.events.get_cloned(start_index) {
+        .Some(value) => value
+        .None => fail ReplayExportError.BatchEmpty
+    }
+    let base_us = base_event.t_us
+    let batch: Vec<RecordingEvent> = Vec.with_capacity<RecordingEvent>(
+        if batch_limit < count - start_index { batch_limit } else { count - start_index },
+    )
+    let index = start_index
+    while index < count && batch.len() < batch_limit {
+        let event: RecordingEvent = match job.events.get_cloned(index) {
+            .Some(value) => value
+            .None => fail ReplayExportError.BatchEmpty
+        }
+        if event.t_us < base_us {
+            fail ReplayExportError.TimestampRegression {
+                stream: SensorKind.Event
+                previous_us: base_us
+                timestamp_us: event.t_us
+            }
+        }
+        if batch.len() > 0u64 {
+            let previous = match batch.get_cloned(batch.len() - 1u64) {
+                .Some(value) => value
+                .None => base_event
+            }
+            if event.t_us < previous.t_us {
+                fail ReplayExportError.TimestampRegression {
+                    stream: SensorKind.Event
+                    previous_us: previous.t_us
+                    timestamp_us: event.t_us
+                }
+            }
+        }
+        if batch.len() > 0u64 && event.t_us - base_us > std.u32.MAX.to_u64() {
+            break
+        }
+        batch.push(event)
+        index += 1u64
+    }
+    if batch.len() == 0u64 {
+        fail ReplayExportError.BatchEmpty
+    }
+    let payload: std.bytes.Bytes = try {
+        encode_recording_events(batch.view_of(), job.geometry)?
+    } catch {
+        error => fail ReplayExportError.SourceEncode { stream: SensorKind.Event, source: error }
+    }
+    let log_time_ns = base_us.saturating_mul(1000u64)
+    let sequence = replay_export_next_sequence(mut job)?
+    let inner: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len().saturating_add(64u64))
+    replay_export_append_message(
+        mut inner,
+        RECORDING_EVENT_CHANNEL_ID,
+        sequence,
+        log_time_ns,
+        log_time_ns,
+        payload.view_of(),
+    )
+    replay_export_append_chunk(mut job.body_chunks, inner, log_time_ns, log_time_ns)
+    job.events_written = index
+    job.progress.events_encoded = std.u64.saturating_add(job.progress.events_encoded, batch.len())
+    job.progress.chunks_written = job.progress.chunks_written.saturating_add(1u64)
+    job.progress.encoded_bytes = job.body_chunks.len()
+}
+
+priv fn replay_export_write_trigger_batch(mut job: ReplayExportJob, batch_limit: u64) fails { ReplayExportError } {
+    let start_index = job.triggers_written
+    let count = job.triggers.len()
+    let first_trigger: RecordingTrigger = match job.triggers.get_cloned(start_index) {
+        .Some(value) => value
+        .None => fail ReplayExportError.BatchEmpty
+    }
+    let batch: Vec<RecordingTrigger> = Vec.with_capacity<RecordingTrigger>(
+        if batch_limit < count - start_index { batch_limit } else { count - start_index },
+    )
+    let index = start_index
+    while index < count && batch.len() < batch_limit {
+        let trigger: RecordingTrigger = match job.triggers.get_cloned(index) {
+            .Some(value) => value
+            .None => fail ReplayExportError.BatchEmpty
+        }
+        if batch.len() > 0u64 {
+            let previous = match batch.get_cloned(batch.len() - 1u64) {
+                .Some(value) => value
+                .None => first_trigger
+            }
+            if trigger.t_us < previous.t_us {
+                fail ReplayExportError.TimestampRegression {
+                    stream: SensorKind.Trigger
+                    previous_us: previous.t_us
+                    timestamp_us: trigger.t_us
+                }
+            }
+        }
+        batch.push(trigger)
+        index += 1u64
+    }
+    if batch.len() == 0u64 {
+        fail ReplayExportError.BatchEmpty
+    }
+    let payload: std.bytes.Bytes = try {
+        encode_recording_triggers(batch.view_of())?
+    } catch {
+        error => fail ReplayExportError.SourceEncode { stream: SensorKind.Trigger, source: error }
+    }
+    let log_time_ns = first_trigger.t_us.saturating_mul(1000u64)
+    let sequence = replay_export_next_sequence(mut job)?
+    let inner: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len().saturating_add(64u64))
+    replay_export_append_message(
+        mut inner,
+        RECORDING_TRIGGER_CHANNEL_ID,
+        sequence,
+        log_time_ns,
+        log_time_ns,
+        payload.view_of(),
+    )
+    replay_export_append_chunk(mut job.body_chunks, inner, log_time_ns, log_time_ns)
+    job.triggers_written = index
+    job.progress.triggers_encoded = std.u64.saturating_add(job.progress.triggers_encoded, batch.len())
+    job.progress.chunks_written = job.progress.chunks_written.saturating_add(1u64)
+    job.progress.encoded_bytes = job.body_chunks.len()
+}
+
+pub fn ReplayExportJob.step(mut job: ReplayExportJob, max_events: u64) -> ReplayExportStep needs { std.sys.Fs } fails { ReplayExportError } {
+    if job.cancel_requested && job.progress.is_active() {
+        job.phase = .Cancelled
+        job.progress.phase = .Cancelled
+        job.cancel_requested = false
+        return ReplayExportStep.Cancelled { progress: job.progress }
+    }
+    match job.phase {
+        .Completed => {
+            let report = replay_export_build_report(job)
+            return ReplayExportStep.Completed { report: move report }
+        }
+        .Cancelled => return ReplayExportStep.Cancelled { progress: job.progress }
+        .Failed => fail ReplayExportError.AlreadyFailed
+        .Reading => {
+            if job.next_chunk < job.scan.chunks.len() {
+                let step_error: Option<ReplayExportError> = try {
+                    replay_export_read_chunk_step(mut job)?
+                    Option<ReplayExportError>.None
+                } catch {
+                    error => .Some(error)
+                }
+                match step_error {
+                    .Some(error) => {
+                        job.phase = .Failed
+                        job.progress.phase = .Failed
+                        fail error
+                    }
+                    .None => {}
+                }
+                return ReplayExportStep.InProgress { progress: job.progress }
+            }
+            let finish_error: Option<ReplayExportError> = try {
+                replay_export_finish_reading(mut job)?
+                Option<ReplayExportError>.None
+            } catch {
+                error => .Some(error)
+            }
+            match finish_error {
+                .Some(error) => {
+                    job.phase = .Failed
+                    job.progress.phase = .Failed
+                    fail error
+                }
+                .None => {}
+            }
+            return ReplayExportStep.InProgress { progress: job.progress }
+        }
+        .Writing => {
+            let batch_limit = replay_export_batch_limit(max_events)
+            if job.events_written < job.events.len() {
+                let event_error: Option<ReplayExportError> = try {
+                    replay_export_write_event_batch(mut job, batch_limit)?
+                    Option<ReplayExportError>.None
+                } catch {
+                    error => .Some(error)
+                }
+                match event_error {
+                    .Some(error) => {
+                        job.phase = .Failed
+                        job.progress.phase = .Failed
+                        fail error
+                    }
+                    .None => {}
+                }
+                return ReplayExportStep.InProgress { progress: job.progress }
+            }
+            if job.triggers_written < job.triggers.len() {
+                let trigger_error: Option<ReplayExportError> = try {
+                    replay_export_write_trigger_batch(mut job, batch_limit)?
+                    Option<ReplayExportError>.None
+                } catch {
+                    error => .Some(error)
+                }
+                match trigger_error {
+                    .Some(error) => {
+                        job.phase = .Failed
+                        job.progress.phase = .Failed
+                        fail error
+                    }
+                    .None => {}
+                }
+                return ReplayExportStep.InProgress { progress: job.progress }
+            }
+            job.phase = .Finalizing
+            job.progress.phase = .Finalizing
+            return ReplayExportStep.InProgress { progress: job.progress }
+        }
+        .Finalizing => {
+            let bytes: std.bytes.Bytes = replay_export_finalize_mcap(
+                job.body_chunks.view_of(),
+                job.geometry.width,
+                job.geometry.height,
+                job.events.len(),
+                job.triggers.len(),
+            )
+            let byte_count = bytes.len()
+            let write_error: Option<std.sys.IoError> = try {
+                std.sys.Fs.write_atomic(job.request.destination.clone(), bytes)?
+                Option<std.sys.IoError>.None
+            } catch {
+                error => .Some(error)
+            }
+            match write_error {
+                .Some(error) => {
+                    job.phase = .Failed
+                    job.progress.phase = .Failed
+                    fail ReplayExportError.Io {
+                        destination: job.request.destination.clone()
+                        source: error
+                    }
+                }
+                .None => {}
+            }
+            job.phase = .Completed
+            job.progress.phase = .Completed
+            job.progress.encoded_bytes = byte_count
+            job.progress.total_bytes = .Some(byte_count)
+            job.total_bytes = byte_count
+            let report = replay_export_build_report(job)
+            ReplayExportStep.Completed { report: move report }
+        }
+    }
+}
+
+pub fn export_replay_clip(
+    source: [u8],
+    request: ReplayExportRequest,
+) -> ReplayExportReport needs { std.sys.Fs } fails { ReplayExportError } {
+    let job = ReplayExportJob.new(source, request)?
+    let finished = false
+    let report: Option<ReplayExportReport> = .None
+    while !finished {
+        match job.step(0u64)? {
+            .InProgress { .. } => {}
+            .Completed { report: final_report } => {
+                report = .Some(final_report)
+                finished = true
+            }
+            .Cancelled { .. } => fail ReplayExportError.Cancelled
+        }
+    }
+    match report {
+        .Some(value) => value
+        .None => fail ReplayExportError.BatchEmpty
+    }
+}
+
+pub fn export_replay_clip_from_path(
+    source_path: str,
+    request: ReplayExportRequest,
+) -> ReplayExportReport needs { std.sys.Fs } fails { ReplayExportError } {
+    let source: Vec<u8> = try {
+        std.sys.Fs.read(source_path.clone())?
+    } catch {
+        error => fail ReplayExportError.SourceIo { path: source_path.clone(), source: error }
+    }
+    export_replay_clip(source.view_of(), request)?
+}
+
+priv fn replay_export_build_report(job: ReplayExportJob) -> ReplayExportReport {
+    let filter_counts: Option<EventFilterChainCounts> = .None
+    if job.request.mode is .FilteredDerived {
+        filter_counts = .Some(event_filter_chain_counts_from_parts(
+            job.filter_entries.clone(),
+            false,
+            job.filter_input_total,
+            job.filter_retained_total,
+            job.filter_stage_totals.clone(),
+        ))
+    }
+    let output_event_count = job.events.len()
+    let selected_event_count = job.progress.selected_events_in_range
+    let filtered_out: u64 = if job.request.mode is .FilteredDerived {
+        std.u64.saturating_sub(selected_event_count, output_event_count)
+    } else {
+        0u64
+    }
+    ReplayExportReport {
+        destination: job.request.destination.clone()
+        mode: job.request.mode
+        start_us: job.request.start_us
+        end_us_inclusive: job.request.end_us_inclusive
+        source_event_count: selected_event_count
+        output_event_count: output_event_count
+        output_trigger_count: job.triggers.len()
+        filtered_out_event_count: filtered_out
+        filter_input_count: job.filter_input_total
+        filter_retained_count: job.filter_retained_total
+        filter_counts: move filter_counts
+        total_bytes: job.total_bytes
+        chunks_written: job.progress.chunks_written
+    }
+}
+
+priv fn replay_export_decode_chunk(
+    source: [u8],
+    scan: McapScan,
+    chunk: McapChunk,
+) -> ReplayExportChunkData fails { ReplayExportError } {
+    let start = chunk.compressed_offset
+    let size = chunk.compressed_size
+    let length = source.len()
+    if start > length || size > length - start {
+        fail ReplayExportError.Source {
+            source: McapError.ChunkPayloadBounds {
+                ordinal: chunk.ordinal
+                compressed_size: size
+                available: length.saturating_sub(start)
+            }
+        }
+    }
+    let reader = std.bytes.Reader.new(source)
+    match reader.seek(start) {
+        .Some(_) => {}
+        .None => fail ReplayExportError.Source {
+            source: McapError.ChunkPayloadBounds {
+                ordinal: chunk.ordinal
+                compressed_size: size
+                available: length.saturating_sub(start)
+            }
+        }
+    }
+    let compressed: [u8] = match reader.take(size) {
+        .Some(value) => value
+        .None => fail ReplayExportError.Source {
+            source: McapError.ChunkPayloadBounds {
+                ordinal: chunk.ordinal
+                compressed_size: size
+                available: length.saturating_sub(start)
+            }
+        }
+    }
+    match chunk.compression {
+        .None => {
+            if size != chunk.uncompressed_size {
+                fail ReplayExportError.Source {
+                    source: McapError.ChunkSizeMismatch {
+                        ordinal: chunk.ordinal
+                        expected: chunk.uncompressed_size
+                        actual: size
+                    }
+                }
+            }
+            replay_export_parse_chunk_records(compressed, chunk, scan)?
+        }
+        .Zstd => {
+            let decompressed: Vec<u8> = try {
+                std.compress.zstd.decompress(compressed, chunk.uncompressed_size)?
+            } catch {
+                error => fail ReplayExportError.Source {
+                    source: McapError.DecompressFailed { ordinal: chunk.ordinal, source: error }
+                }
+            }
+            let actual = decompressed.len()
+            if actual != chunk.uncompressed_size {
+                fail ReplayExportError.Source {
+                    source: McapError.ChunkSizeMismatch {
+                        ordinal: chunk.ordinal
+                        expected: chunk.uncompressed_size
+                        actual: actual
+                    }
+                }
+            }
+            replay_export_parse_chunk_records(decompressed.view_of(), chunk, scan)?
+        }
+    }
+}
+
+priv fn replay_export_read_u8(mut r: std.bytes.Reader) -> u8 fails { ReplayExportError } {
+    match r.u8() {
+        .Some(value) => value
+        .None => fail ReplayExportError.Source {
+            source: McapError.FieldTruncated { offset: r.pos(), need: 1u64 }
+        }
+    }
+}
+
+priv fn replay_export_read_u16(mut r: std.bytes.Reader) -> u16 fails { ReplayExportError } {
+    match r.u16_le() {
+        .Some(value) => value
+        .None => fail ReplayExportError.Source {
+            source: McapError.FieldTruncated { offset: r.pos(), need: 2u64 }
+        }
+    }
+}
+
+priv fn replay_export_read_u32(mut r: std.bytes.Reader) -> u32 fails { ReplayExportError } {
+    match r.u32_le() {
+        .Some(value) => value
+        .None => fail ReplayExportError.Source {
+            source: McapError.FieldTruncated { offset: r.pos(), need: 4u64 }
+        }
+    }
+}
+
+priv fn replay_export_read_u64(mut r: std.bytes.Reader) -> u64 fails { ReplayExportError } {
+    match r.u64_le() {
+        .Some(value) => value
+        .None => fail ReplayExportError.Source {
+            source: McapError.FieldTruncated { offset: r.pos(), need: 8u64 }
+        }
+    }
+}
+
+priv fn replay_export_channel_known(ids: [u16], channel_id: u16) -> bool {
+    for id in ids {
+        if id == channel_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn replay_export_parse_chunk_records(
+    data: [u8],
+    chunk: McapChunk,
+    scan: McapScan,
+) -> ReplayExportChunkData fails { ReplayExportError } {
+    let geometry = RecordingGeometry { width: scan.geometry.width, height: scan.geometry.height }
+    let events: Vec<RecordingEvent> = Vec.new<RecordingEvent>()
+    let triggers: Vec<RecordingTrigger> = Vec.new<RecordingTrigger>()
+    let reader = std.bytes.Reader.new(data)
+    let message_count = 0u64
+    let log_start: Option<u64> = .None
+    let log_end: Option<u64> = .None
+    while !reader.is_empty() {
+        let record_offset = reader.pos()
+        let opcode = replay_export_read_u8(mut reader)?
+        let length = replay_export_read_u64(mut reader)?
+        let available = reader.remaining()
+        if length > available {
+            fail ReplayExportError.Source {
+                source: McapError.RecordBounds { offset: record_offset, length: length, limit: data.len() }
+            }
+        }
+        let payload: [u8] = match reader.take(length) {
+            .Some(value) => value
+            .None => fail ReplayExportError.Source {
+                source: McapError.RecordBounds { offset: record_offset, length: length, limit: data.len() }
+            }
+        }
+        if opcode == 5u8 {
+            let message_reader = std.bytes.Reader.new(payload)
+            let channel_id = replay_export_read_u16(mut message_reader)?
+            let _sequence = replay_export_read_u32(mut message_reader)?
+            let log_time = replay_export_read_u64(mut message_reader)?
+            let _publish_time = replay_export_read_u64(mut message_reader)?
+            let payload_len = message_reader.remaining()
+            let message_data: [u8] = match message_reader.take(payload_len) {
+                .Some(value) => value
+                .None => fail ReplayExportError.Source {
+                    source: McapError.FieldTruncated { offset: message_reader.pos(), need: payload_len }
+                }
+            }
+            message_count += 1u64
+            match log_start {
+                .Some(current) => if log_time < current {
+                    log_start = .Some(log_time)
+                }
+                .None => log_start = .Some(log_time)
+            }
+            match log_end {
+                .Some(current) => if log_time > current {
+                    log_end = .Some(log_time)
+                }
+                .None => log_end = .Some(log_time)
+            }
+            if channel_id == scan.event_channel_id {
+                let decoded: Vec<RecordingEvent> = try {
+                    decode_recording_events(message_data, geometry)?
+                } catch {
+                    error => fail ReplayExportError.SourceDecode {
+                        chunk_ordinal: chunk.ordinal
+                        stream: SensorKind.Event
+                        source: error
+                    }
+                }
+                for event in decoded {
+                    events.push(event)
+                }
+            } else if channel_id == scan.trigger_channel_id {
+                let decoded: Vec<RecordingTrigger> = try {
+                    decode_recording_triggers(message_data)?
+                } catch {
+                    error => fail ReplayExportError.SourceDecode {
+                        chunk_ordinal: chunk.ordinal
+                        stream: SensorKind.Trigger
+                        source: error
+                    }
+                }
+                for trigger in decoded {
+                    triggers.push(trigger)
+                }
+            } else if !replay_export_channel_known(scan.channel_ids.view_of(), channel_id) {
+                fail ReplayExportError.Source {
+                    source: McapError.UnknownChannel { channel_id: channel_id, chunk_ordinal: chunk.ordinal }
+                }
+            }
+        } else if opcode != 3u8 && opcode != 4u8 {
+            fail ReplayExportError.Source {
+                source: McapError.UnsupportedRecord { opcode: opcode, chunk_ordinal: chunk.ordinal }
+            }
+        }
+    }
+    if message_count > 0u64 {
+        let observed_start: u64 = match log_start {
+            .Some(value) => value
+            .None => 0u64
+        }
+        let observed_end: u64 = match log_end {
+            .Some(value) => value
+            .None => 0u64
+        }
+        if observed_start != chunk.message_start_time || observed_end != chunk.message_end_time {
+            fail ReplayExportError.Source {
+                source: McapError.ChunkLogBoundsMismatch {
+                    ordinal: chunk.ordinal
+                    observed_start: observed_start
+                    observed_end: observed_end
+                    header_start: chunk.message_start_time
+                    header_end: chunk.message_end_time
+                }
+            }
+        }
+    }
+    ReplayExportChunkData { events: move events, triggers: move triggers }
+}
+
+priv fn replay_export_push_string(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+priv fn replay_export_push_record(mut out: std.bytes.Bytes, opcode: u8, body: [u8]) {
+    out.push_byte(opcode)
+    out.push_u64_le(body.len())
+    out.push_bytes(body)
+}
+
+priv fn replay_export_append_header(mut out: std.bytes.Bytes) {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    replay_export_push_string(mut body, "")
+    replay_export_push_string(mut body, "Prophesee Capture")
+    replay_export_push_record(mut out, 1u8, body.view_of())
+}
+
+priv fn replay_export_append_schema(
+    mut out: std.bytes.Bytes,
+    schema_id: u16,
+    name: str,
+    encoding: str,
+    schema: str,
+) {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    body.push_u16_le(schema_id)
+    replay_export_push_string(mut body, name)
+    replay_export_push_string(mut body, encoding)
+    body.push_u32_le(schema.len().to_u32())
+    body.push_str(schema)
+    replay_export_push_record(mut out, 3u8, body.view_of())
+}
+
+priv fn replay_export_append_channel(
+    mut out: std.bytes.Bytes,
+    channel_id: u16,
+    schema_id: u16,
+    topic: str,
+    encoding: str,
+) {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    body.push_u16_le(channel_id)
+    body.push_u16_le(schema_id)
+    replay_export_push_string(mut body, topic)
+    replay_export_push_string(mut body, encoding)
+    body.push_u32_le(0u32)
+    replay_export_push_record(mut out, 4u8, body.view_of())
+}
+
+priv fn replay_export_append_metadata_entry(
+    mut map: std.bytes.Bytes,
+    key: str,
+    value: str,
+) {
+    replay_export_push_string(mut map, key)
+    replay_export_push_string(mut map, value)
+}
+
+priv fn replay_export_append_run_stats(
+    mut out: std.bytes.Bytes,
+    width: u32,
+    height: u32,
+    events_total: u64,
+    triggers_total: u64,
+) {
+    let width_value = "${width}"
+    let height_value = "${height}"
+    let events_value = "${events_total}"
+    let triggers_value = "${triggers_total}"
+    let map: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    replay_export_append_metadata_entry(mut map, "sensor_width", width_value)
+    replay_export_append_metadata_entry(mut map, "sensor_height", height_value)
+    replay_export_append_metadata_entry(mut map, "events_total", events_value)
+    replay_export_append_metadata_entry(mut map, "triggers_total", triggers_value)
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+    replay_export_push_string(mut body, "run_stats")
+    body.push_u32_le(map.len().to_u32())
+    body.push_bytes(map.view_of())
+    replay_export_push_record(mut out, 12u8, body.view_of())
+}
+
+priv fn replay_export_append_message(
+    mut out: std.bytes.Bytes,
+    channel_id: u16,
+    sequence: u32,
+    log_time: u64,
+    publish_time: u64,
+    payload: [u8],
+) {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len().saturating_add(32u64))
+    body.push_u16_le(channel_id)
+    body.push_u32_le(sequence)
+    body.push_u64_le(log_time)
+    body.push_u64_le(publish_time)
+    body.push_bytes(payload)
+    replay_export_push_record(mut out, 5u8, body.view_of())
+}
+
+priv fn replay_export_append_chunk(
+    mut out: std.bytes.Bytes,
+    inner: std.bytes.Bytes,
+    log_start: u64,
+    log_end: u64,
+) {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inner.len().saturating_add(48u64))
+    body.push_u64_le(log_start)
+    body.push_u64_le(log_end)
+    body.push_u64_le(inner.len())
+    body.push_u32_le(0u32)
+    replay_export_push_string(mut body, "")
+    body.push_u64_le(inner.len())
+    body.push_bytes(inner.view_of())
+    replay_export_push_record(mut out, 6u8, body.view_of())
+}
+
+priv fn replay_export_append_data_end(mut out: std.bytes.Bytes) {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    body.push_u32_le(0u32)
+    replay_export_push_record(mut out, 15u8, body.view_of())
+}
+
+priv fn replay_export_append_footer(mut out: std.bytes.Bytes) {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    body.push_u64_le(0u64)
+    body.push_u64_le(0u64)
+    body.push_u32_le(0u32)
+    replay_export_push_record(mut out, 2u8, body.view_of())
+}
+
+priv fn replay_export_finalize_mcap(
+    body_chunks: [u8],
+    width: u32,
+    height: u32,
+    event_count: u64,
+    trigger_count: u64,
+) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_chunks.len().saturating_add(1024u64))
+    out.push_bytes(MCAP_FILE_MAGIC)
+    replay_export_append_header(mut out)
+    replay_export_append_schema(
+        mut out,
+        RECORDING_EVENT_SCHEMA_ID,
+        RecordingTopic.Event.schema_name(),
+        RecordingTopic.Event.encoding(),
+        RecordingTopic.Event.schema_text(),
+    )
+    replay_export_append_schema(
+        mut out,
+        RECORDING_TRIGGER_SCHEMA_ID,
+        RecordingTopic.Trigger.schema_name(),
+        RecordingTopic.Trigger.encoding(),
+        RecordingTopic.Trigger.schema_text(),
+    )
+    replay_export_append_channel(
+        mut out,
+        RECORDING_EVENT_CHANNEL_ID,
+        RECORDING_EVENT_SCHEMA_ID,
+        RecordingTopic.Event.topic(),
+        RecordingTopic.Event.encoding(),
+    )
+    replay_export_append_channel(
+        mut out,
+        RECORDING_TRIGGER_CHANNEL_ID,
+        RECORDING_TRIGGER_SCHEMA_ID,
+        RecordingTopic.Trigger.topic(),
+        RecordingTopic.Trigger.encoding(),
+    )
+    replay_export_append_run_stats(
+        mut out,
+        width,
+        height,
+        event_count,
+        trigger_count,
+    )
+    out.push_bytes(body_chunks)
+    replay_export_append_data_end(mut out)
+    replay_export_append_footer(mut out)
+    out.push_bytes(MCAP_FILE_MAGIC)
+    out
+}

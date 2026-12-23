@@ -1,0 +1,863 @@
+namespace prophesee_capture
+
+priv fn rd_test_recent(count: u64) -> Vec<RecordingFileEntry> {
+    let entries: Vec<RecordingFileEntry> = []
+    for index in 0u64..count {
+        let name = "recording-${index}.mcap"
+        entries.push(RecordingFileEntry {
+            name: name.clone()
+            path: "/recordings/${name}"
+            size_bytes: index + 1u64
+        })
+    }
+    entries
+}
+
+priv fn rd_test_io(kind: std.sys.IoKind, path: str) -> std.sys.IoError {
+    std.sys.IoError { kind, path: path.clone() }
+}
+
+test "recording drop entry validation accepts one mcap or raw evt3 and rejects typed cases" {
+    let empty_entries: Vec<RecordingDropEntry> = []
+    match recording_drop_validate_entries(empty_entries) {
+        RecordingDropOutcome.Rejected { reason } => {
+            assert reason is RecordingDropRejection.Empty
+            assert RecordingDropRejection.message(reason.clone()).contains("Drop one")
+        }
+        _ => assert false,
+    }
+    let folder_entries: Vec<RecordingDropEntry> = [
+        RecordingDropEntry.Folder { path: "/recordings/package" },
+    ]
+    match recording_drop_validate_entries(folder_entries) {
+        RecordingDropOutcome.Rejected { reason } => match reason {
+            RecordingDropRejection.Folders { count, first_path } => {
+                assert count == 1u64
+                assert first_path == "/recordings/package"
+                let copy = RecordingDropRejection.message(RecordingDropRejection.Folders { count, first_path })
+                assert copy.contains("not a folder")
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let multiple_entries: Vec<RecordingDropEntry> = [
+        RecordingDropEntry.File { path: "/recordings/a.mcap", kind: RecordingPathKind.Mcap },
+        RecordingDropEntry.File { path: "/recordings/b.mcap", kind: RecordingPathKind.Mcap },
+    ]
+    match recording_drop_validate_entries(multiple_entries) {
+        RecordingDropOutcome.Rejected { reason } => match reason {
+            RecordingDropRejection.MultipleFiles { count } => {
+                assert count == 2u64
+                assert RecordingDropRejection.message(RecordingDropRejection.MultipleFiles { count }).contains("one recording at a time")
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let folder_and_file: Vec<RecordingDropEntry> = [
+        RecordingDropEntry.File { path: "/recordings/a.mcap", kind: RecordingPathKind.Mcap },
+        RecordingDropEntry.Folder { path: "/recordings/folder" },
+    ]
+    match recording_drop_validate_entries(folder_and_file) {
+        RecordingDropOutcome.Rejected { reason } => match reason {
+            RecordingDropRejection.Folders { count, .. } => assert count == 1u64,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let unsupported_entries: Vec<RecordingDropEntry> = [
+        RecordingDropEntry.UnsupportedFormat { path: "/recordings/notes.txt" },
+    ]
+    match recording_drop_validate_entries(unsupported_entries) {
+        RecordingDropOutcome.Rejected { reason } => match reason {
+            RecordingDropRejection.UnsupportedFormat { path } => {
+                assert path == "/recordings/notes.txt"
+                assert RecordingDropRejection.message(RecordingDropRejection.UnsupportedFormat { path }).contains(".mcap")
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let missing_source = rd_test_io(std.sys.IoKind.NotFound, "/recordings/missing.mcap")
+    let missing_entries: Vec<RecordingDropEntry> = [
+        RecordingDropEntry.Missing { path: "/recordings/missing.mcap", source: missing_source },
+    ]
+    match recording_drop_validate_entries(missing_entries) {
+        RecordingDropOutcome.Rejected { reason } => match reason {
+            RecordingDropRejection.Missing { path, source } => {
+                assert path == "/recordings/missing.mcap"
+                match source {
+                    std.sys.IoError { kind, .. } => assert kind is std.sys.IoKind.NotFound,
+                }
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let denied_source = rd_test_io(std.sys.IoKind.Denied, "/recordings/denied.mcap")
+    let denied_entries: Vec<RecordingDropEntry> = [
+        RecordingDropEntry.PermissionDenied { path: "/recordings/denied.mcap", source: denied_source },
+    ]
+    match recording_drop_validate_entries(denied_entries) {
+        RecordingDropOutcome.Rejected { reason } => match reason {
+            RecordingDropRejection.PermissionDenied { source, .. } => match source {
+                std.sys.IoError { kind, .. } => assert kind is std.sys.IoKind.Denied,
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let unreadable_source = rd_test_io(std.sys.IoKind.Denied, "/recordings/unreadable.mcap")
+    let unreadable_entries: Vec<RecordingDropEntry> = [
+        RecordingDropEntry.Unreadable { path: "/recordings/unreadable.mcap", source: unreadable_source },
+    ]
+    match recording_drop_validate_entries(unreadable_entries) {
+        RecordingDropOutcome.Rejected { reason } => match reason {
+            RecordingDropRejection.Unreadable { path, .. } => assert path == "/recordings/unreadable.mcap",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let invalid_entries: Vec<RecordingDropEntry> = [
+        RecordingDropEntry.InvalidPath {
+            input: ""
+            source: AppServicesError.PathInvalid {
+                input: ""
+                defect: RecordingPathDefect.Invalid { source: PathDefect.Empty }
+            }
+        },
+    ]
+    match recording_drop_validate_entries(invalid_entries) {
+        RecordingDropOutcome.Rejected { reason } => match reason {
+            RecordingDropRejection.InvalidPath { input, source } => {
+                assert input == ""
+                match source {
+                    AppServicesError.PathInvalid { defect, .. } => assert defect is RecordingPathDefect.Invalid { source: PathDefect.Empty },
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let mcap_entries: Vec<RecordingDropEntry> = [
+        RecordingDropEntry.File { path: "/recordings/trial.mcap", kind: RecordingPathKind.Mcap },
+    ]
+    match recording_drop_validate_entries(mcap_entries) {
+        RecordingDropOutcome.Accepted { target } => {
+            assert target.path == "/recordings/trial.mcap"
+            assert target.kind is RecordingPathKind.Mcap
+            match recording_drop_open_action(target) {
+                RecordingDropOpenAction.OpenMcap { input } => assert input == "/recordings/trial.mcap",
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    let raw_entries: Vec<RecordingDropEntry> = [
+        RecordingDropEntry.File { path: "/recordings/trial.evt3", kind: RecordingPathKind.RawEvt3 },
+    ]
+    match recording_drop_validate_entries(raw_entries) {
+        RecordingDropOutcome.Accepted { target } => {
+            assert target.kind is RecordingPathKind.RawEvt3
+            assert recording_drop_open_action(target.clone()) is RecordingDropOpenAction.RefuseRawEvt3 { .. }
+            match recording_drop_open_action(target) {
+                RecordingDropOpenAction.RefuseRawEvt3 { refusal } => {
+                    assert refusal.reason is RawEvt3ReplayRefusalReason.DerivationUnavailable
+                    let copy = refusal.message()
+                    assert copy.contains("no derived MCAP path")
+                    assert copy.contains("/recordings/trial.evt3")
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    let rejected_entries: Vec<RecordingDropEntry> = [
+        RecordingDropEntry.Folder { path: "/recordings/folder" },
+    ]
+    let rejected = recording_drop_validate_entries(rejected_entries)
+    assert rejected.open_action() is .None
+    let accepted_entries: Vec<RecordingDropEntry> = [
+        RecordingDropEntry.File { path: "/recordings/trial.mcap", kind: RecordingPathKind.Mcap },
+    ]
+    let accepted = recording_drop_validate_entries(accepted_entries)
+    assert accepted.open_action() is .Some(_)
+}
+
+test "recording drop payload validates filesystem paths folders formats and unreadable files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("recording_drop_fs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let folder = std.path.join(base, "folder")
+        std.sys.Fs.make_dir_all(folder.clone())?
+        let mcap_path = std.path.join(base, "trial.mcap")
+        let raw_path = std.path.join(base, "trial.evt3")
+        let notes_path = std.path.join(base, "notes.txt")
+        std.sys.Fs.write(mcap_path.clone(), std.bytes.of_str("mcap"))?
+        std.sys.Fs.write(raw_path.clone(), std.bytes.of_str("raw"))?
+        std.sys.Fs.write(notes_path.clone(), std.bytes.of_str("notes"))?
+        let one_mcap: Vec<str> = [mcap_path.clone()]
+        match recording_drop_validate_payload(one_mcap) {
+            RecordingDropOutcome.Accepted { target } => {
+                assert target.kind is RecordingPathKind.Mcap
+                assert target.path == std.path.normalize(mcap_path.clone())
+            }
+            _ => assert false,
+        }
+        let one_raw: Vec<str> = [raw_path.clone()]
+        match recording_drop_validate_paths(one_raw) {
+            RecordingDropOutcome.Accepted { target } => {
+                assert target.kind is RecordingPathKind.RawEvt3
+                assert target.path == std.path.normalize(raw_path.clone())
+            }
+            _ => assert false,
+        }
+        let folder_paths: Vec<str> = [folder.clone()]
+        match recording_drop_validate_payload(folder_paths) {
+            RecordingDropOutcome.Rejected { reason } => match reason {
+                RecordingDropRejection.Folders { count, first_path } => {
+                    assert count == 1u64
+                    assert first_path == std.path.normalize(folder.clone())
+                }
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        let multiple_paths: Vec<str> = [mcap_path.clone(), raw_path.clone()]
+        match recording_drop_validate_payload(multiple_paths) {
+            RecordingDropOutcome.Rejected { reason } => match reason {
+                RecordingDropRejection.MultipleFiles { count } => assert count == 2u64,
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        let unsupported_paths: Vec<str> = [notes_path.clone()]
+        match recording_drop_validate_payload(unsupported_paths) {
+            RecordingDropOutcome.Rejected { reason } => match reason {
+                RecordingDropRejection.UnsupportedFormat { path } => {
+                    assert path == std.path.normalize(notes_path.clone())
+                }
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        let missing_path = std.path.join(base, "missing.mcap")
+        let missing_paths: Vec<str> = [missing_path.clone()]
+        match recording_drop_validate_payload(missing_paths) {
+            RecordingDropOutcome.Rejected { reason } => match reason {
+                RecordingDropRejection.Missing { path, source } => {
+                    assert path == std.path.normalize(missing_path.clone())
+                    match source {
+                        std.sys.IoError { kind, .. } => assert kind is std.sys.IoKind.NotFound,
+                    }
+                }
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        let invalid_paths: Vec<str> = [""]
+        match recording_drop_validate_payload(invalid_paths) {
+            RecordingDropOutcome.Rejected { reason } => match reason {
+                RecordingDropRejection.InvalidPath { source, .. } => match source {
+                    AppServicesError.PathInvalid { defect, .. } => assert defect is RecordingPathDefect.Invalid { source: PathDefect.Empty },
+                    _ => assert false,
+                },
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        let restricted_path = std.path.join(base, "restricted.mcap")
+        std.sys.Fs.write(restricted_path.clone(), std.bytes.of_str("restricted"))?
+        let restricted_fd = std.sys.Fs.open(restricted_path.clone(), std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move restricted_fd)
+        std.sys.set_file_mode(restricted_fd, 0u32)?
+        let readable_as_root = try {
+            let _ = std.sys.Fs.read(restricted_path.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !readable_as_root {
+            let denied_paths: Vec<str> = [restricted_path.clone()]
+            match recording_drop_validate_payload(denied_paths) {
+                RecordingDropOutcome.Rejected { reason } => match reason {
+                    RecordingDropRejection.PermissionDenied { path, source } => {
+                        assert path == std.path.normalize(restricted_path.clone())
+                        match source {
+                            std.sys.IoError { kind, .. } => assert kind is std.sys.IoKind.Denied,
+                        }
+                    }
+                    _ => assert false,
+                },
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "recording drop overlay tracks drag drop rejection raw evt3 refusal and keyboard dismissal" {
+    let hidden = RecordingDropOverlayState.Hidden
+    assert !hidden.visible()
+    assert recording_drop_overlay_descriptor(RecordingDropOverlayState.Hidden) is .None
+    let entered = recording_drop_overlay_on_drag_entered(RecordingDropOverlayState.Hidden)
+    assert entered.state is RecordingDropOverlayState.Dragging
+    assert entered.state.visible()
+    assert entered.action is RecordingDropOverlayAction.None
+    let dragging_copy = recording_drop_overlay_descriptor(entered.state.clone())
+    match dragging_copy {
+        .Some(descriptor) => {
+            assert descriptor.title.contains("Drop recording")
+            assert descriptor.detail.contains("exactly one")
+            assert descriptor.key_hint.contains("Esc")
+        }
+        .None => assert false,
+    }
+    let dismissed = recording_drop_overlay_on_key(entered.state, ui.KeyIn.Escape)
+    assert dismissed.state is RecordingDropOverlayState.Hidden
+    assert dismissed.action is RecordingDropOverlayAction.Dismissed
+    let exited = recording_drop_overlay_on_drag_exited(RecordingDropOverlayState.Dragging)
+    assert exited.state is RecordingDropOverlayState.Hidden
+    assert exited.action is RecordingDropOverlayAction.Dismissed
+    let rejected_outcome = RecordingDropOutcome.Rejected {
+        reason: RecordingDropRejection.Folders { count: 1u64, first_path: "/recordings/folder" }
+    }
+    let rejected = recording_drop_overlay_on_drop(RecordingDropOverlayState.Dragging, rejected_outcome)
+    match rejected.state {
+        RecordingDropOverlayState.Rejected { reason } => {
+            assert reason is RecordingDropRejection.Folders { .. }
+            let descriptor = recording_drop_overlay_descriptor(RecordingDropOverlayState.Rejected { reason })
+            match descriptor {
+                .Some(copy) => {
+                    assert copy.title.contains("Can't open")
+                    assert copy.detail.contains("not a folder")
+                }
+                .None => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    let retry = recording_drop_overlay_on_key(RecordingDropOverlayState.Rejected {
+        reason: RecordingDropRejection.Empty
+    }, ui.KeyIn.Enter)
+    assert retry.state is RecordingDropOverlayState.Hidden
+    assert retry.action is RecordingDropOverlayAction.OpenRecordingPicker
+    let space_retry = recording_drop_overlay_on_key(RecordingDropOverlayState.Dragging, ui.KeyIn.Space)
+    assert space_retry.action is RecordingDropOverlayAction.OpenRecordingPicker
+    let ignore = recording_drop_overlay_on_key(RecordingDropOverlayState.Dragging, ui.KeyIn.Down)
+    assert ignore.state is RecordingDropOverlayState.Dragging
+    assert ignore.action is RecordingDropOverlayAction.None
+    let mcap_outcome = RecordingDropOutcome.Accepted {
+        target: RecordingDropTarget { path: "/recordings/trial.mcap", kind: RecordingPathKind.Mcap }
+    }
+    let accepted = recording_drop_overlay_on_drop(RecordingDropOverlayState.Dragging, mcap_outcome)
+    assert accepted.state is RecordingDropOverlayState.Hidden
+    match accepted.action {
+        RecordingDropOverlayAction.OpenMcap { input } => assert input == "/recordings/trial.mcap",
+        _ => assert false,
+    }
+    let raw_outcome = RecordingDropOutcome.Accepted {
+        target: RecordingDropTarget { path: "/recordings/trial.evt3", kind: RecordingPathKind.RawEvt3 }
+    }
+    let raw = recording_drop_overlay_on_drop(RecordingDropOverlayState.Dragging, raw_outcome)
+    assert raw.action is RecordingDropOverlayAction.RefuseRawEvt3 { .. }
+    match raw.state {
+        RecordingDropOverlayState.RawEvt3Refused { refusal } => {
+            assert refusal.reason is RawEvt3ReplayRefusalReason.DerivationUnavailable
+            let descriptor = recording_drop_overlay_descriptor(RecordingDropOverlayState.RawEvt3Refused { refusal })
+            match descriptor {
+                .Some(copy) => {
+                    assert copy.title.contains("Raw EVT3")
+                    assert copy.detail.contains("derived .mcap")
+                }
+                .None => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    let raw_dismiss = recording_drop_overlay_on_key(RecordingDropOverlayState.RawEvt3Refused {
+        refusal: raw_evt3_replay_refusal("/recordings/trial.evt3")
+    }, ui.KeyIn.Escape)
+    assert raw_dismiss.state is RecordingDropOverlayState.Hidden
+    assert raw_dismiss.action is RecordingDropOverlayAction.Dismissed
+    let rejected_exit = recording_drop_overlay_on_drag_exited(RecordingDropOverlayState.Rejected {
+        reason: RecordingDropRejection.Empty
+    })
+    assert rejected_exit.state is RecordingDropOverlayState.Rejected { .. }
+    assert rejected_exit.action is RecordingDropOverlayAction.None
+}
+
+test "recording picker scrolls selected rows handles page keys focus direct path and retry copy" {
+    let recent = rd_test_recent(10u64)
+    let dialog = RecordingPickerDialog {}
+    dialog.visible_rows = 4u64
+    let _ = recording_picker_update(mut dialog, recent.clone(), RecordingPickerMsg.SelectTab(RecordingPickerTab.Recent))
+    assert dialog.tab is RecordingPickerTab.Recent
+    assert dialog.focus is RecordingPickerFocus.List
+    for _ in 0u64..5u64 {
+        let _ = recording_picker_update(mut dialog, recent.clone(), RecordingPickerMsg.Next)
+    }
+    assert dialog.selected == 5u64
+    assert dialog.scroll_top == 2u64
+    let plan = recording_picker_scroll_plan(dialog, recent.clone())
+    assert plan.selected == 5u64
+    assert plan.scroll_top_after == 2u64
+    assert plan.visible_start == 2u64
+    assert plan.visible_end == 6u64
+    assert plan.revealed()
+    assert plan.motion() is RecordingPickerScrollMotion.Stationary
+    assert recording_picker_auto_scroll_descriptor(dialog, recent.clone()) == "rows=2..6/10;selected=5;scroll=2->2"
+    let _ = recording_picker_update(mut dialog, recent.clone(), RecordingPickerMsg.PageDown)
+    assert dialog.selected == 9u64
+    assert dialog.scroll_top == 6u64
+    let page_plan = recording_picker_scroll_plan(dialog, recent.clone())
+    assert page_plan.revealed()
+    assert page_plan.visible_start == 6u64
+    assert page_plan.visible_end == 10u64
+    let _ = recording_picker_update(mut dialog, recent.clone(), RecordingPickerMsg.PageUp)
+    assert dialog.selected == 5u64
+    assert dialog.scroll_top == 5u64
+    assert recording_picker_scroll_plan(dialog, recent.clone()).revealed()
+    let _ = recording_picker_update(mut dialog, recent.clone(), RecordingPickerMsg.Last)
+    assert dialog.selected == 9u64
+    assert dialog.scroll_top == 6u64
+    let _ = recording_picker_update(mut dialog, recent.clone(), RecordingPickerMsg.First)
+    assert dialog.selected == 0u64
+    assert dialog.scroll_top == 0u64
+    let _ = recording_picker_update(mut dialog, recent.clone(), RecordingPickerMsg.FocusDirectPath)
+    assert dialog.focus is RecordingPickerFocus.DirectPath
+    dialog.direct_path.set("  typed-input.mcap  ")
+    let direct_update = recording_picker_update(mut dialog, recent.clone(), RecordingPickerMsg.ActivateSelected)
+    match direct_update.action {
+        RecordingPickerAction.OpenPath { input } => assert input == "typed-input.mcap",
+        _ => assert false,
+    }
+    assert dialog.last_open_input == "typed-input.mcap"
+    let _ = recording_picker_update(mut dialog, recent.clone(), RecordingPickerMsg.FocusList)
+    let _ = recording_picker_update(mut dialog, recent.clone(), RecordingPickerMsg.First)
+    let list_update = recording_picker_update(mut dialog, recent.clone(), RecordingPickerMsg.ActivateSelected)
+    match list_update.action {
+        RecordingPickerAction.OpenPath { input } => assert input == "/recordings/recording-0.mcap",
+        _ => assert false,
+    }
+    dialog.direct_path.set("   ")
+    let empty_submit = recording_picker_update(mut dialog, recent.clone(), RecordingPickerMsg.SubmitDirectPath)
+    assert empty_submit.action is RecordingPickerAction.None
+    assert dialog.selection_error.contains("Enter a recording path")
+    let dismiss = recording_picker_update(mut dialog, recent.clone(), RecordingPickerMsg.Dismiss)
+    assert dismiss.action is RecordingPickerAction.Close
+    let retry_dialog = RecordingPickerDialog {}
+    retry_dialog.last_open_input = "~/Movies/trial.mcap"
+    let open_error = ReplayOpenError.Path {
+        source: AppServicesError.PathInvalid {
+            input: "~/Movies/trial.mcap"
+            defect: RecordingPathDefect.NotMcap
+        }
+    }
+    let retry_dialog = recording_picker_record_open_error(mut retry_dialog, move open_error)
+    match retry_dialog.open_error.clone() {
+        .Some(error) => {
+            let copy = recording_picker_open_error_copy(error)
+            assert copy.message.contains("ending in .mcap")
+            assert copy.retry_label == "Retry opening"
+            assert copy.guidance.contains("Check the path")
+        }
+        .None => assert false,
+    }
+    let retry_update = recording_picker_update(mut retry_dialog, recent.clone(), RecordingPickerMsg.RetryOpen)
+    match retry_update.action {
+        RecordingPickerAction.OpenPath { input } => assert input == "~/Movies/trial.mcap",
+        _ => assert false,
+    }
+    assert retry_dialog.open_error is .None
+    let no_path_dialog = RecordingPickerDialog {}
+    let no_path_retry = recording_picker_update(mut no_path_dialog, recent.clone(), RecordingPickerMsg.RetryOpen)
+    assert no_path_retry.action is RecordingPickerAction.None
+    assert no_path_dialog.focus is RecordingPickerFocus.DirectPath
+    assert no_path_dialog.selection_error.contains("Enter a recording path and try again")
+    let folder_dialog = RecordingPickerDialog {}
+    assert recording_picker_dialog_directory_display(folder_dialog) == recording_picker_default_directory_display()
+    let _ = recording_picker_update(mut folder_dialog, recent.clone(), RecordingPickerMsg.BeginFolderChoice)
+    assert folder_dialog.focus is RecordingPickerFocus.FolderChooser
+    match folder_dialog.folder_chooser.clone() {
+        RecordingPickerFolderChooser.Choosing { draft, defect } => {
+            assert draft.value == APP_SERVICES_RECORDINGS_DIRECTORY_DEFAULT
+            assert defect is .None
+        }
+        _ => assert false,
+    }
+    let bad_draft = ui.TextField {}
+    bad_draft.set("   ")
+    folder_dialog.folder_chooser = RecordingPickerFolderChooser.Choosing { draft: bad_draft, defect: .None }
+    let bad_folder_submit = recording_picker_update(mut folder_dialog, recent.clone(), RecordingPickerMsg.SubmitFolderChoice)
+    assert bad_folder_submit.action is RecordingPickerAction.None
+    match folder_dialog.folder_chooser.clone() {
+        RecordingPickerFolderChooser.Choosing { defect, .. } => match defect {
+            .Some(defect) => assert defect is RecordingPickerFolderDefect.Empty,
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+    let selected_update = recording_picker_update(mut folder_dialog, recent.clone(), RecordingPickerMsg.ChooseFolder {
+        directory: "  ~/Movies/New Folder  "
+    })
+    assert selected_update.action is RecordingPickerAction.RequestDefaultListing
+    assert folder_dialog.tab is RecordingPickerTab.DefaultFolder
+    assert folder_dialog.listing is RecordingPickerListing.Pending
+    assert folder_dialog.focus is RecordingPickerFocus.List
+    assert recording_picker_dialog_directory_display(folder_dialog) == "~/Movies/New Folder"
+    match folder_dialog.folder {
+        RecordingPickerFolder.Selected { directory } => assert directory == "~/Movies/New Folder",
+        RecordingPickerFolder.Default => assert false,
+    }
+    let refresh = recording_picker_update(mut folder_dialog, recent.clone(), RecordingPickerMsg.Refresh)
+    assert refresh.action is RecordingPickerAction.RequestDefaultListing
+    match folder_dialog.folder {
+        RecordingPickerFolder.Selected { directory } => assert directory == "~/Movies/New Folder",
+        RecordingPickerFolder.Default => assert false,
+    }
+    let default_update = recording_picker_update(mut folder_dialog, recent, RecordingPickerMsg.ChooseDefaultFolder)
+    assert default_update.action is RecordingPickerAction.RequestDefaultListing
+    assert folder_dialog.folder is RecordingPickerFolder.Default
+    assert recording_picker_dialog_directory_display(folder_dialog) == recording_picker_default_directory_display()
+    let invalid_choice = recording_picker_choose_folder(folder_dialog.clone(), "bad\nfolder")
+    match invalid_choice {
+        RecordingPickerFolderSelectionResult.Rejected { defect, .. } => {
+            assert defect is RecordingPickerFolderDefect.ControlCharacter
+        }
+        _ => assert false,
+    }
+}
+
+test "recording picker loads selected folders refreshes and surfaces missing directory errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("recording_picker_folder")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let folder = std.path.join(base, "trials")
+        std.sys.Fs.make_dir_all(folder.clone())?
+        let trial_path = std.path.join(folder, "trial.mcap")
+        std.sys.Fs.write(trial_path.clone(), std.bytes.of_str("mcap"))?
+        let recent: Vec<RecordingFileEntry> = []
+        let dialog = RecordingPickerDialog {}
+        let selected = recording_picker_update(mut dialog, recent.clone(), RecordingPickerMsg.ChooseFolder {
+            directory: folder.clone()
+        })
+        assert selected.action is RecordingPickerAction.RequestDefaultListing
+        match recording_picker_load_selected(dialog) {
+            RecordingPickerListing.Loaded { directory, entries, truncated, skipped_unreadable } => {
+                assert directory == std.path.normalize(folder.clone())
+                assert entries.len() == 1u64
+                assert !truncated
+                assert skipped_unreadable == 0u64
+                match entries.get_cloned(0u64) {
+                    .Some(entry) => {
+                        assert entry.name == "trial.mcap"
+                        assert entry.path == std.path.normalize(trial_path.clone())
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        let missing = std.path.join(base, "missing")
+        let missing_dialog = RecordingPickerDialog {}
+        let _ = recording_picker_update(mut missing_dialog, recent.clone(), RecordingPickerMsg.ChooseFolder {
+            directory: missing.clone()
+        })
+        match recording_picker_load_selected(missing_dialog) {
+            RecordingPickerListing.Failed { directory, error } => {
+                assert directory == std.path.normalize(missing.clone())
+                match error {
+                    AppServicesError.DirectoryMissing { path, source } => {
+                        assert path == std.path.normalize(missing.clone())
+                        match source {
+                            std.sys.IoError { kind, .. } => assert kind is std.sys.IoKind.NotFound,
+                        }
+                    }
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        let failed_base = RecordingPickerDialog {}
+        let failed_dialog = recording_picker_update_listing(
+            mut failed_base,
+            RecordingPickerListing.Failed {
+                directory: "/recordings/missing"
+                error: AppServicesError.DirectoryMissing {
+                    path: "/recordings/missing"
+                    source: rd_test_io(std.sys.IoKind.NotFound, "/recordings/missing")
+                }
+            },
+            recent
+        )
+        assert recording_picker_dialog_directory_display(failed_dialog) == "/recordings/missing"
+        match failed_dialog.listing {
+            RecordingPickerListing.Failed { error, .. } => {
+                let copy = recording_picker_listing_error_copy(error)
+                assert copy.message.contains("Recordings folder not found")
+                assert copy.retry_label == "Retry listing"
+                assert copy.guidance.contains("Check the folder")
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "recording picker focus guarantees direct path folder chooser and selected list rows" {
+    let recent = rd_test_recent(3u64)
+    let path_dialog = RecordingPickerDialog {}
+    path_dialog.focus = RecordingPickerFocus.DirectPath
+    let path_state = AppState {}
+    path_state.recording_picker = RecordingPickerState.Open(path_dialog)
+    assert recording_picker_initial_focus(path_state) == recording_picker_path_input_id()
+    let folder_dialog = RecordingPickerDialog {}
+    folder_dialog.focus = RecordingPickerFocus.FolderChooser
+    let folder_state = AppState {}
+    folder_state.recording_picker = RecordingPickerState.Open(folder_dialog)
+    assert recording_picker_initial_focus(folder_state) == recording_picker_folder_input_id()
+    let list_dialog = RecordingPickerDialog {}
+    list_dialog.tab = RecordingPickerTab.Recent
+    list_dialog.focus = RecordingPickerFocus.List
+    list_dialog.selected = 2u64
+    let list_state = AppState {}
+    list_state.recording_picker = RecordingPickerState.Open(list_dialog)
+    list_state.recording_recent = recent
+    assert recording_picker_initial_focus(list_state) == recording_picker_row_id(2u64)
+    let empty_state = AppState {}
+    empty_state.recording_picker = recording_picker_open_default()
+    assert recording_picker_initial_focus(empty_state) == recording_picker_path_input_id()
+}
+
+test "loaded filename inline rename validates names preserves extension and updates state" {
+    match recording_rename_validate("   ", "/recordings/trial.mcap") {
+        RecordingRenameValidation.Invalid { defect } => assert defect is RecordingRenameDefect.Empty,
+        _ => assert false,
+    }
+    match recording_rename_validate("bad/name", "/recordings/trial.mcap") {
+        RecordingRenameValidation.Invalid { defect } => assert defect is RecordingRenameDefect.PathSeparator,
+        _ => assert false,
+    }
+    match recording_rename_validate("bad\nname", "/recordings/trial.mcap") {
+        RecordingRenameValidation.Invalid { defect } => assert defect is RecordingRenameDefect.ControlCharacter,
+        _ => assert false,
+    }
+    match recording_rename_validate(".", "/recordings/trial.mcap") {
+        RecordingRenameValidation.Invalid { defect } => assert defect is RecordingRenameDefect.ReservedName,
+        _ => assert false,
+    }
+    let long_name = std.text.repeat("a", RECORDING_PICKER_FILENAME_MAX_BYTES + 1u64)
+    match recording_rename_validate(long_name, "/recordings/trial.mcap") {
+        RecordingRenameValidation.Invalid { defect } => assert defect is RecordingRenameDefect.TooLong,
+        _ => assert false,
+    }
+    match recording_rename_validate("  renamed trial  ", "/recordings/trial.mcap") {
+        RecordingRenameValidation.Valid { plan } => {
+            assert plan.source_path == "/recordings/trial.mcap"
+            assert plan.source_filename == "trial.mcap"
+            assert plan.target_filename == "renamed trial.mcap"
+            assert plan.target_path == "/recordings/renamed trial.mcap"
+        }
+        _ => assert false,
+    }
+    match recording_rename_validate("renamed.MCAP", "/recordings/trial.mcap") {
+        RecordingRenameValidation.Valid { plan } => assert plan.target_filename == "renamed.MCAP",
+        _ => assert false,
+    }
+    match recording_rename_validate("renamed", "/recordings/raw.evt3") {
+        RecordingRenameValidation.Valid { plan } => assert plan.target_filename == "renamed.evt3",
+        _ => assert false,
+    }
+    let state = recording_rename_loaded("/recordings/trial.mcap")
+    match state {
+        RecordingRenameState.Viewing { source_path, filename } => {
+            assert source_path == "/recordings/trial.mcap"
+            assert filename == "trial.mcap"
+        }
+        _ => assert false,
+    }
+    let begin = recording_rename_update(recording_rename_loaded("/recordings/trial.mcap"), RecordingRenameMsg.Begin)
+    assert begin.action is RecordingRenameAction.None
+    match begin.state {
+        RecordingRenameState.Editing { original_filename, draft, defect, .. } => {
+            assert original_filename == "trial.mcap"
+            assert draft.value == "trial.mcap"
+            assert defect is .None
+        }
+        _ => assert false,
+    }
+    let edit_draft = ui.TextField {}
+    edit_draft.set("  renamed trial  ")
+    let editing = RecordingRenameState.Editing {
+        source_path: "/recordings/trial.mcap"
+        original_filename: "trial.mcap"
+        draft: edit_draft
+        defect: .None
+    }
+    let submit = recording_rename_update(editing, RecordingRenameMsg.Submit)
+    let pending_state = submit.state.clone()
+    match submit.action {
+        RecordingRenameAction.Confirm { source_path, old_filename, target_filename, target_path } => {
+            assert source_path == "/recordings/trial.mcap"
+            assert old_filename == "trial.mcap"
+            assert target_filename == "renamed trial.mcap"
+            assert target_path == "/recordings/renamed trial.mcap"
+        }
+        _ => assert false,
+    }
+    match pending_state.clone() {
+        RecordingRenameState.PendingConfirm { target_filename, target_path, .. } => {
+            assert target_filename == "renamed trial.mcap"
+            assert target_path == "/recordings/renamed trial.mcap"
+        }
+        _ => assert false,
+    }
+    let confirmed = recording_rename_confirmed(pending_state.clone())
+    match confirmed {
+        RecordingRenameState.Viewing { source_path, filename } => {
+            assert source_path == "/recordings/renamed trial.mcap"
+            assert filename == "renamed trial.mcap"
+        }
+        _ => assert false,
+    }
+    let cancelled = recording_rename_update(pending_state, RecordingRenameMsg.Cancel)
+    assert cancelled.action is RecordingRenameAction.Cancelled
+    match cancelled.state {
+        RecordingRenameState.Viewing { source_path, filename } => {
+            assert source_path == "/recordings/trial.mcap"
+            assert filename == "trial.mcap"
+        }
+        _ => assert false,
+    }
+    let bad_draft = ui.TextField {}
+    bad_draft.set("bad/name")
+    let invalid = recording_rename_update(RecordingRenameState.Editing {
+        source_path: "/recordings/trial.mcap"
+        original_filename: "trial.mcap"
+        draft: bad_draft
+        defect: .None
+    }, RecordingRenameMsg.Submit)
+    assert invalid.action is RecordingRenameAction.None
+    match invalid.state {
+        RecordingRenameState.Editing { defect, .. } => match defect {
+            .Some(defect) => assert defect is RecordingRenameDefect.PathSeparator,
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+    let cancelled_view = recording_rename_update(recording_rename_loaded("/recordings/trial.mcap"), RecordingRenameMsg.Cancel)
+    assert cancelled_view.action is RecordingRenameAction.Cancelled
+}
+
+test "replay open flow fences stale errors and retains current replay on reopen failure" {
+    let loading = replay_open_begin(ReplayOpenPhase.Unloaded, "/recordings/first.mcap", 1u64)
+    match loading.clone() {
+        ReplayOpenPhase.Loading { generation, request_input, preserved_path } => {
+            assert generation == 1u64
+            assert request_input == "/recordings/first.mcap"
+            assert preserved_path is .None
+        }
+        _ => assert false,
+    }
+    assert replay_open_current_path(loading.clone()) is .None
+    let stale_success = replay_open_succeeded(loading.clone(), 2u64, "/recordings/other.mcap")
+    match stale_success {
+        ReplayOpenPhase.Loading { generation, .. } => assert generation == 1u64,
+        _ => assert false,
+    }
+    let loaded = replay_open_succeeded(loading, 1u64, "/recordings/first.mcap")
+    match loaded.clone() {
+        ReplayOpenPhase.Loaded { generation, path } => {
+            assert generation == 1u64
+            assert path == "/recordings/first.mcap"
+        }
+        _ => assert false,
+    }
+    let reopen = replay_open_reopen(loaded, "/recordings/broken.mcap")
+    match reopen.clone() {
+        ReplayOpenPhase.Loading { generation, request_input, preserved_path } => {
+            assert generation == 2u64
+            assert request_input == "/recordings/broken.mcap"
+            match preserved_path {
+                .Some(path) => assert path == "/recordings/first.mcap",
+                .None => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    match replay_open_current_path(reopen.clone()) {
+        .Some(path) => assert path == "/recordings/first.mcap",
+        .None => assert false,
+    }
+    let stale_error = ReplayOpenError.Path {
+        source: AppServicesError.PathInvalid {
+            input: "/recordings/broken.mcap"
+            defect: RecordingPathDefect.NotMcap
+        }
+    }
+    let stale_failed = replay_open_failed(reopen.clone(), 1u64, move stale_error)
+    match stale_failed {
+        ReplayOpenPhase.Loading { generation, preserved_path, .. } => {
+            assert generation == 2u64
+            match preserved_path {
+                .Some(path) => assert path == "/recordings/first.mcap",
+                .None => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    let reopen_error = ReplayOpenError.Path {
+        source: AppServicesError.PathInvalid {
+            input: "/recordings/broken.mcap"
+            defect: RecordingPathDefect.NotMcap
+        }
+    }
+    let failed = replay_open_failed(reopen, 2u64, move reopen_error)
+    let failed_message = ReplayOpenPhase.message(failed.clone())
+    assert failed_message.contains("Couldn't open the replacement recording")
+    assert failed_message.contains("Keeping /recordings/first.mcap loaded")
+    match replay_open_current_path(failed.clone()) {
+        .Some(path) => assert path == "/recordings/first.mcap",
+        .None => assert false,
+    }
+    match failed {
+        ReplayOpenPhase.ReopenFailed { generation, request_input, preserved_path, error } => {
+            assert generation == 2u64
+            assert request_input == "/recordings/broken.mcap"
+            assert preserved_path == "/recordings/first.mcap"
+            match error {
+                ReplayOpenError.Path { source } => match source {
+                    AppServicesError.PathInvalid { input, defect } => {
+                        assert input == "/recordings/broken.mcap"
+                        assert defect is RecordingPathDefect.NotMcap
+                    }
+                    _ => assert false,
+                },
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    let fresh_loading = replay_open_begin(ReplayOpenPhase.Unloaded, "/recordings/only.mcap", 1u64)
+    let fresh_error = ReplayOpenError.Path {
+        source: AppServicesError.PathInvalid {
+            input: "/recordings/only.mcap"
+            defect: RecordingPathDefect.NotMcap
+        }
+    }
+    let fresh_failed = replay_open_failed(fresh_loading, 1u64, move fresh_error)
+    let fresh_message = ReplayOpenPhase.message(fresh_failed.clone())
+    assert fresh_message.contains("Couldn't open recording")
+    assert !fresh_message.contains("Keeping")
+    assert replay_open_current_path(fresh_failed.clone()) is .None
+    match fresh_failed {
+        ReplayOpenPhase.OpenFailed { generation, request_input, .. } => {
+            assert generation == 1u64
+            assert request_input == "/recordings/only.mcap"
+        }
+        _ => assert false,
+    }
+}

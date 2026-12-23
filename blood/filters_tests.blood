@@ -434,3 +434,318 @@ test "filters are deterministic across seeded runs and order sensitive" {
     assert seeded_applied_one.counts.input_count == 64u64
     assert seeded_applied_one.counts.retained_count < 64u64
 }
+
+priv fn event_filter_test_spec_ok(result: Result<EventFilterSpec, EventFilterError>) -> EventFilterSpec {
+    match result {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            EventFilterSpec.Polarity { include_on: false, include_off: false }
+        }
+    }
+}
+
+priv fn event_filter_test_chain(
+    width: u32,
+    height: u32,
+    bounds: Option<EventFilterTimeRange>,
+) -> Option<EventFilterChainState> {
+    match EventFilterChainState.new(width, height, bounds) {
+        .Ok(value) => .Some(value),
+        .Err(_) => {
+            assert false
+            .None
+        }
+    }
+}
+
+priv fn event_filter_test_chain_error(result: Result<(), EventFilterChainError>) -> Option<EventFilterChainError> {
+    match result {
+        .Ok(()) => .None
+        .Err(error) => .Some(error)
+    }
+}
+
+test "filter spec builders validate parameters before authoring" {
+    let temporal = event_filter_test_spec_ok(event_filter_temporal_range_spec(100u64, .Some(500u64)))
+    assert temporal == EventFilterSpec.TemporalRange { start_us: 100u64, end_us_exclusive: .Some(500u64) }
+    match event_filter_temporal_range_spec(200u64, .Some(200u64)) {
+        .Err(error) => assert error == EventFilterError.InvalidTemporalRange,
+        .Ok(_) => assert false,
+    }
+    let roi = event_filter_test_spec_ok(event_filter_spatial_roi_spec(0u32, 1u32, 3u32, 2u32))
+    assert roi == EventFilterSpec.SpatialRoi {
+        x_min: 0u32
+        y_min: 1u32
+        x_max_exclusive: 3u32
+        y_max_exclusive: 2u32
+    }
+    match event_filter_spatial_roi_spec(3u32, 0u32, 3u32, 2u32) {
+        .Err(error) => assert error == EventFilterError.InvalidSpatialRoi,
+        .Ok(_) => assert false,
+    }
+    assert event_filter_polarity_spec(true, false) == EventFilterSpec.Polarity {
+        include_on: true
+        include_off: false
+    }
+    let refractory = event_filter_test_spec_ok(event_filter_refractory_spec(25u64))
+    assert refractory == EventFilterSpec.PerPixelRefractory { refractory_us: 25u64 }
+    match event_filter_refractory_spec(0u64) {
+        .Err(error) => assert error == EventFilterError.ZeroRefractory,
+        .Ok(_) => assert false,
+    }
+    let neighbor = event_filter_test_spec_ok(event_filter_neighbor_spec(40u64, 2u8, 3u16))
+    assert neighbor == EventFilterSpec.SpatiotemporalNeighbor {
+        time_window_us: 40u64
+        radius_px: 2u8
+        min_neighbors: 3u16
+    }
+    match event_filter_neighbor_spec(40u64, 0u8, 3u16) {
+        .Err(error) => assert error == EventFilterError.InvalidNeighborRadius,
+        .Ok(_) => assert false,
+    }
+    match event_filter_neighbor_spec(40u64, 1u8, 9u16) {
+        .Err(error) => assert error == EventFilterError.InvalidNeighborCount { maximum: 8u32 },
+        .Ok(_) => assert false,
+    }
+}
+
+test "filter chain authoring preserves errors reorders toggles bypasses applies and resets" {
+    let bounds = EventFilterTimeRange { start_us: 0u64, end_us_exclusive: .Some(1_000u64) }
+    let .Some(chain) = event_filter_test_chain(4u32, 3u32, .Some(bounds)) else { assert false; return }
+    assert chain.geometry().width == 4u32 && chain.geometry().height == 3u32
+    assert chain.draft().len() == 0u64
+    assert chain.applied().len() == 0u64
+    assert chain.selected() is .None
+    assert chain.validation_error() is .None
+    let temporal = event_filter_test_spec_ok(event_filter_temporal_range_spec(100u64, .Some(500u64)))
+    let roi = event_filter_test_spec_ok(event_filter_spatial_roi_spec(0u32, 0u32, 4u32, 3u32))
+    let polarity = event_filter_polarity_spec(true, false)
+    match chain.add_filter(temporal) {
+        .Ok(index) => assert index == 0u64,
+        .Err(_) => assert false,
+    }
+    match chain.add_filter(roi) {
+        .Ok(index) => assert index == 1u64,
+        .Err(_) => assert false,
+    }
+    match chain.add_filter(polarity) {
+        .Ok(index) => assert index == 2u64,
+        .Err(_) => assert false,
+    }
+    assert chain.selected() == .Some(2u64)
+    let duplicate_polarity = event_filter_polarity_spec(false, true)
+    match chain.add_filter(duplicate_polarity) {
+        .Err(error) => assert error == EventFilterChainError.Filter {
+            source: EventFilterError.DuplicateFilterKind { kind: EventFilterKind.Polarity }
+        }
+        .Ok(_) => assert false,
+    }
+    assert chain.validation_error() == .Some(EventFilterError.DuplicateFilterKind { kind: EventFilterKind.Polarity })
+    assert chain.draft().len() == 3u64
+    match chain.edit_filter(1u64, EventFilterSpec.PerPixelRefractory { refractory_us: 0u64 }) {
+        .Err(error) => assert error == EventFilterChainError.Filter { source: EventFilterError.ZeroRefractory }
+        .Ok(()) => assert false,
+    }
+    assert chain.validation_error() == .Some(EventFilterError.ZeroRefractory)
+    let drafted = chain.draft()
+    let .Some(drafted_roi) = drafted.get_cloned(1u64) else { assert false; return }
+    assert drafted_roi.spec == roi
+    match chain.select_filter(1u64) {
+        .Ok(()) => assert chain.selected() == .Some(1u64),
+        .Err(_) => assert false,
+    }
+    assert chain.validation_error() == .Some(EventFilterError.ZeroRefractory)
+    match chain.reorder_filter(1u64, EventFilterReorderDirection.Up) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+    assert chain.selected() == .Some(0u64)
+    let reordered = chain.draft()
+    let .Some(first_reordered) = reordered.get_cloned(0u64) else { assert false; return }
+    let .Some(second_reordered) = reordered.get_cloned(1u64) else { assert false; return }
+    assert first_reordered.spec == roi
+    assert second_reordered.spec == temporal
+    match chain.reorder_filter(0u64, EventFilterReorderDirection.Up) {
+        .Err(error) => assert error == EventFilterChainError.CannotReorder {
+            index: 0u64
+            count: 3u64
+            direction: EventFilterReorderDirection.Up
+        }
+        .Ok(()) => assert false,
+    }
+    match chain.reorder_filter(2u64, EventFilterReorderDirection.Down) {
+        .Err(error) => assert error == EventFilterChainError.CannotReorder {
+            index: 2u64
+            count: 3u64
+            direction: EventFilterReorderDirection.Down
+        }
+        .Ok(()) => assert false,
+    }
+    match chain.reorder_filter(1u64, EventFilterReorderDirection.Down) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+    assert chain.selected() == .Some(2u64)
+    let after_down = chain.draft()
+    let .Some(third_after_down) = after_down.get_cloned(2u64) else { assert false; return }
+    assert third_after_down.spec == temporal
+    match chain.toggle_filter(2u64) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+    let disabled = chain.draft()
+    let .Some(disabled_temporal) = disabled.get_cloned(2u64) else { assert false; return }
+    assert !disabled_temporal.enabled
+    assert chain.validation_error() is .None
+    chain.set_bypassed(true)
+    assert chain.bypassed()
+    assert !chain.applied_bypassed()
+    assert chain.applied().len() == 0u64
+    match chain.apply() {
+        .Ok(specs) => assert specs.len() == 0u64,
+        .Err(_) => assert false,
+    }
+    assert chain.applied_bypassed()
+    assert chain.applied().len() == 3u64
+    assert chain.counts() is .None
+    match chain.apply_batch(event_filter_test_events(), 1u64, false) {
+        .Ok(applied) => {
+            assert applied.counts.input_count == 4u64
+            assert applied.counts.retained_count == 4u64
+            assert applied.counts.stages.len() == 0u64
+            assert applied.events.len() == 4u64
+        }
+        .Err(_) => assert false,
+    }
+    let bypass_counts = match chain.counts() {
+        .Some(value) => value
+        .None => {
+            assert false
+            event_filter_chain_counts_empty(true)
+        }
+    }
+    assert bypass_counts.bypassed
+    assert bypass_counts.input_count == 4u64 && bypass_counts.retained_count == 4u64
+    assert bypass_counts.stages.len() == 3u64
+    let .Some(bypass_stage_0) = bypass_counts.stages.get_cloned(0u64) else { assert false; return }
+    let .Some(bypass_stage_2) = bypass_counts.stages.get_cloned(2u64) else { assert false; return }
+    assert bypass_stage_0.entry_index == 0u64 && bypass_stage_0.kind is .SpatialRoi
+    assert bypass_stage_2.entry_index == 2u64 && !bypass_stage_2.enabled
+    assert bypass_stage_2.input_count == 4u64 && bypass_stage_2.retained_count == 4u64
+
+    chain.set_bypassed(false)
+    match chain.toggle_filter(2u64) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+    match chain.apply() {
+        .Ok(specs) => {
+            assert specs.len() == 3u64
+            assert specs.get_cloned(0u64) == .Some(roi)
+            assert specs.get_cloned(1u64) == .Some(polarity)
+            assert specs.get_cloned(2u64) == .Some(temporal)
+        }
+        .Err(_) => assert false,
+    }
+    assert !chain.applied_bypassed()
+    let events = event_filter_test_events()
+    match chain.apply_batch(events, 1u64, false) {
+        .Ok(applied) => {
+            assert applied.counts.input_count == 4u64
+            assert applied.counts.retained_count == 2u64
+            assert applied.events.len() == 2u64
+            let .Some(retained_first) = applied.events.get_cloned(0u64) else { assert false; return }
+            let .Some(retained_second) = applied.events.get_cloned(1u64) else { assert false; return }
+            assert retained_first.t_us == 100u64 && retained_first.x == 1u16
+            assert retained_second.t_us == 200u64 && retained_second.x == 2u16
+        }
+        .Err(_) => assert false,
+    }
+    let counts = match chain.counts() {
+        .Some(value) => value
+        .None => {
+            assert false
+            event_filter_chain_counts_empty(false)
+        }
+    }
+    assert !counts.bypassed
+    assert counts.input_count == 4u64 && counts.retained_count == 2u64
+    assert counts.rejected_count() == 2u64
+    assert counts.stages.len() == 3u64
+    let .Some(stage_0) = counts.stages.get_cloned(0u64) else { assert false; return }
+    let .Some(stage_1) = counts.stages.get_cloned(1u64) else { assert false; return }
+    let .Some(stage_2) = counts.stages.get_cloned(2u64) else { assert false; return }
+    assert stage_0.entry_index == 0u64 && stage_0.kind is .SpatialRoi && stage_0.enabled
+    assert stage_0.input_count == 4u64 && stage_0.retained_count == 4u64
+    assert stage_1.entry_index == 1u64 && stage_1.kind is .Polarity && stage_1.enabled
+    assert stage_1.input_count == 4u64 && stage_1.retained_count == 3u64
+    assert stage_2.entry_index == 2u64 && stage_2.kind is .TemporalRange && stage_2.enabled
+    assert stage_2.input_count == 3u64 && stage_2.retained_count == 2u64
+    assert stage_0.rejected_count() == 0u64 && stage_1.rejected_count() == 1u64
+    assert stage_2.rejected_count() == 1u64
+
+    match chain.edit_filter(1u64, event_filter_polarity_spec(false, true)) {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+    match chain.edit_filter(2u64, event_filter_test_spec_ok(event_filter_temporal_range_spec(900u64, .Some(1_001u64)))) {
+        .Err(error) => assert error == EventFilterChainError.Filter { source: EventFilterError.TemporalRangeOutsideReplay }
+        .Ok(()) => assert false,
+    }
+    assert chain.validation_error() == .Some(EventFilterError.TemporalRangeOutsideReplay)
+    assert chain.applied().len() == 3u64
+    let applied_before = chain.applied()
+    let .Some(applied_roi_before) = applied_before.get_cloned(0u64) else { assert false; return }
+    assert applied_roi_before.spec == roi
+    match chain.add_filter(polarity) {
+        .Err(error) => assert error == EventFilterChainError.Filter {
+            source: EventFilterError.DuplicateFilterKind { kind: EventFilterKind.Polarity }
+        }
+        .Ok(_) => assert false,
+    }
+    match chain.apply() {
+        .Ok(specs) => {
+            assert specs.len() == 3u64
+            assert specs.get_cloned(0u64) == .Some(roi)
+            assert specs.get_cloned(1u64) == .Some(event_filter_polarity_spec(false, true))
+            assert specs.get_cloned(2u64) == .Some(temporal)
+        }
+        .Err(_) => assert false,
+    }
+    assert chain.validation_error() is .None
+    assert chain.counts() is .None
+    assert !chain.applied_bypassed()
+    chain.reset()
+    assert chain.draft().len() == 0u64
+    assert chain.applied().len() == 0u64
+    assert chain.selected() is .None
+    assert !chain.bypassed() && !chain.applied_bypassed()
+    assert chain.validation_error() is .None
+    assert chain.counts() is .None
+    match chain.apply_batch(event_filter_test_events(), 1u64, false) {
+        .Ok(applied) => {
+            assert applied.events.len() == 4u64
+            assert applied.counts.stages.len() == 0u64
+        }
+        .Err(_) => assert false,
+    }
+    assert event_filter_test_chain_error(chain.select_filter(0u64)) == .Some(
+        EventFilterChainError.EntryOutOfBounds { index: 0u64, count: 0u64 },
+    )
+    assert event_filter_test_chain_error(chain.edit_filter(0u64, polarity)) == .Some(
+        EventFilterChainError.EntryOutOfBounds { index: 0u64, count: 0u64 },
+    )
+    assert event_filter_test_chain_error(chain.toggle_filter(0u64)) == .Some(
+        EventFilterChainError.EntryOutOfBounds { index: 0u64, count: 0u64 },
+    )
+}
+
+priv fn event_filter_test_events() -> Vec<PipelineEvent> {
+    let events: Vec<PipelineEvent> = []
+    events.push(event_filter_test_event(50u64, 0u16, 0u16, false))
+    events.push(event_filter_test_event(100u64, 1u16, 1u16, true))
+    events.push(event_filter_test_event(200u64, 2u16, 2u16, true))
+    events.push(event_filter_test_event(600u64, 1u16, 1u16, true))
+    events
+}

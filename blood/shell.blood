@@ -279,12 +279,32 @@ pub fn danger_button(mut v: ui.View<Msg>, key: str, label: str, theme: ui.Theme,
     v.describe(0u8, "")
 }
 
+pub const REPLAY_WORKSPACE_PREVIEW_HEIGHT_REM: f32 = 12.0
+pub const REPLAY_UPLOAD_FAILURE_NOTICE: str = "Replay frame upload failed. The frame will retry; preview unavailable."
+
 pub fn preview_accessible_label(s: AppState) -> str {
     if s.preview_image.is_none() {
-        "Event preview, ${s.preview_width} by ${s.preview_height}; no frame yet"
+        match (s.pending_replay_upload, s.replay_upload_failed_sequence) {
+            (.Some(pending), .Some(failed)) => if pending == failed {
+                "Event preview, ${s.preview_width} by ${s.preview_height}; upload failed; retrying"
+            } else {
+                "Event preview, ${s.preview_width} by ${s.preview_height}; no frame yet"
+            },
+            _ => "Event preview, ${s.preview_width} by ${s.preview_height}; no frame yet",
+        }
     } else {
         "Event preview, ${s.preview_width} by ${s.preview_height}; preview ready"
     }
+}
+
+priv fn replay_preview_empty_detail(s: AppState) -> str {
+    if s.replay_session.is_empty() {
+        return "This recording contains no sensor events."
+    }
+    if s.replay_session.is_loaded() {
+        return "Preparing an event preview from the current cursor."
+    }
+    return "Open a recording to preview its event frame."
 }
 
 priv fn draw_droplet(mut v: ui.View<Msg>, key: str, label: str, state: HardwareState, theme: ui.Theme, rem: f32) {
@@ -438,18 +458,35 @@ priv fn draw_left_rail(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f
     }
 }
 
-priv fn draw_preview(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, decision: ShellLayoutDecision, stacked: bool) {
+priv fn preview_empty_headline(s: AppState) -> str {
+    if s.preview_sequence == 0u64 {
+        return "No preview yet"
+    }
+    match (s.pending_replay_upload, s.replay_upload_failed_sequence) {
+        (.Some(pending), .Some(failed)) => if pending == failed { "Replay preview upload failed; retrying." } else { "Preparing preview…" },
+        _ => "Preparing preview…",
+    }
+}
+
+priv fn draw_preview_contents(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    theme: ui.Theme,
+    rem: f32,
+    image_size: ui.Size,
+    pane_h: ui.Sizing,
+    pane_min_h: f32,
+    viewport_h: ui.Sizing,
+    viewport_min_h: f32,
+    empty_detail: str,
+    show_footer: bool,
+) {
     let style = pane_style(mut v, theme, rem)
     let preview_style = v.style(ui.Style {
         bg: .Some(background_color(theme))
         radius: rem * CONTROL_RADIUS_REM
         clip_children: true
     })
-    let image_size: ui.Size = preview_image_size(decision.preview_viewport_width_pts, decision.preview_viewport_height_pts, rem)
-    let pane_h: ui.Sizing = if stacked { .Hug } else { .Fill }
-    let pane_min_h: f32 = if stacked { rem * PREVIEW_MIN_HEIGHT_REM } else { 0.0 }
-    let viewport_h: ui.Sizing = if stacked { .Fixed { pt: decision.preview_viewport_height_pts } } else { .Fill }
-    let viewport_min_h: f32 = if stacked { rem * PREVIEW_MIN_HEIGHT_REM } else { 0.0 }
     v.col("preview-pane", ui.Box { w: .Fill, h: pane_h, min_h: pane_min_h, style, gap: rem * PANE_GAP_REM }, |mut v| {
         v.row("preview-header", ui.Box { w: .Fill, h: .Hug, align: .Baseline }, |mut v| {
             heading_text(mut v, "preview-title", "Event preview", section_style(mut v, theme, rem))
@@ -460,9 +497,8 @@ priv fn draw_preview(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32
             v.describe(0u8, preview_accessible_label(s))
             if s.preview_image.is_none() {
                 v.col("preview-empty", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(background_color(theme)) }), align: .Center, justify: .Center, gap: rem * PANE_GAP_REM }, |mut v| {
-                    let headline = if s.preview_sequence == 0u64 { "No preview yet" } else { "Preparing preview…" }
-                    v.text("preview-status", headline, section_style(mut v, theme, rem))
-                    v.text_box("preview-detail", "Choose Camera, Test source, or Replay to see events.", .Fill, .Hug, body_style(mut v, theme, rem))
+                    v.text("preview-status", preview_empty_headline(s), section_style(mut v, theme, rem))
+                    v.text_box("preview-detail", empty_detail, .Fill, .Hug, body_style(mut v, theme, rem))
                 })
             } else {
                 v.col("preview-image-fit", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
@@ -470,7 +506,7 @@ priv fn draw_preview(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32
                 })
             }
         })
-        if !s.preview_image.is_none() {
+        if show_footer && !s.preview_image.is_none() {
             v.col("preview-footer", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
                 v.row("preview-controls", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
                     pane_button(mut v, "preview-pause", "Pause preview", theme, rem, Msg.Command(prophesee_capture.commands.CommandMessage.ActivateCommand { command: prophesee_capture.commands.CommandId.PreviewPause }))
@@ -479,6 +515,47 @@ priv fn draw_preview(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32
             })
         }
     })
+}
+
+priv fn draw_preview(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, decision: ShellLayoutDecision, stacked: bool) {
+    let image_size: ui.Size = preview_image_size(decision.preview_viewport_width_pts, decision.preview_viewport_height_pts, rem)
+    let pane_h: ui.Sizing = if stacked { .Hug } else { .Fill }
+    let pane_min_h: f32 = if stacked { rem * PREVIEW_MIN_HEIGHT_REM } else { 0.0 }
+    let viewport_h: ui.Sizing = if stacked { .Fixed { pt: decision.preview_viewport_height_pts } } else { .Fill }
+    let viewport_min_h: f32 = if stacked { rem * PREVIEW_MIN_HEIGHT_REM } else { 0.0 }
+    draw_preview_contents(
+        mut v,
+        s,
+        theme,
+        rem,
+        image_size,
+        pane_h,
+        pane_min_h,
+        viewport_h,
+        viewport_min_h,
+        "Choose Camera, Test source, or Replay to see events.",
+        true,
+    )
+}
+
+pub fn draw_replay_preview(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, available_width_pts: f32) {
+    let chrome = (2.0 * PANE_PAD_REM + 2.0 * BORDER_WIDTH_REM) * rem
+    let viewport_width = if std.f32.is_finite(available_width_pts) && available_width_pts > chrome { available_width_pts - chrome } else { 0.0 }
+    let viewport_height = rem * REPLAY_WORKSPACE_PREVIEW_HEIGHT_REM
+    let image_size: ui.Size = preview_image_size(viewport_width, viewport_height, rem)
+    draw_preview_contents(
+        mut v,
+        s,
+        theme,
+        rem,
+        image_size,
+        .Hug,
+        0.0,
+        .Fixed { pt: viewport_height },
+        0.0,
+        replay_preview_empty_detail(s),
+        false,
+    )
 }
 
 priv fn draw_right_rail_body(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, width_pts: f32) {
@@ -593,6 +670,7 @@ pub fn scroll_contained<Msg>(mut v: ui.View<Msg>, key: str, box: ui.Box, body: |
 priv fn register_configured_shortcuts(mut v: ui.View<Msg>, s: AppState) {
     let settings = s.settings.clone()
     let shortcuts = s.shortcuts.clone()
+    let input = s.shortcut_input_state()
     let bindings = try {
         prophesee_capture.commands.configured_key_bindings(settings.clone(), shortcuts.clone())?
     } catch {
@@ -604,25 +682,38 @@ priv fn register_configured_shortcuts(mut v: ui.View<Msg>, s: AppState) {
         } catch {
             _ => prophesee_capture.commands.ShortcutResolution.Unbound
         }
-        let enabled = true
         match resolution {
-            prophesee_capture.commands.ShortcutResolution.Bound(action) => match action {
-                prophesee_capture.commands.ShortcutAction.Playback(_) => {
-                    enabled = s.replay_ui.phase.is_interactive()
-                        && !s.replay_ui.timecode_mode.is_editing()
-                        && s.recording_picker is RecordingPickerState.Closed
+            prophesee_capture.commands.ShortcutResolution.Bound(action) => {
+                let decision = prophesee_capture.commands.shortcut_dispatch_decision(
+                    action,
+                    binding.chord,
+                    input,
+                )
+                if decision.is_allowed() {
+                    v.key(
+                        binding.key,
+                        binding.mods,
+                        Msg.Command(prophesee_capture.commands.CommandMessage.ShortcutChord { chord: binding.chord }),
+                    )
                 }
-                _ => {}
             }
             prophesee_capture.commands.ShortcutResolution.Unbound => {}
         }
-        if enabled {
-            v.key(
-                binding.key,
-                binding.mods,
-                Msg.Command(prophesee_capture.commands.CommandMessage.ShortcutChord { chord: binding.chord }),
-            )
-        }
+    }
+}
+
+pub fn record_replay_upload_failure(mut s: AppState, sequence: u64) -> bool {
+    let first_failure = match s.replay_upload_failed_sequence {
+        .Some(previous) => previous != sequence,
+        .None => true,
+    }
+    if first_failure {
+        s.replay_upload_failed_sequence = .Some(sequence)
+        s.preview_image = ui.ImageId.none()
+        s.show_message(REPLAY_UPLOAD_FAILURE_NOTICE)
+        true
+    } else {
+        false
     }
 }
 
@@ -633,6 +724,7 @@ pub fn upload_pending_replay_frame(mut s: AppState, mut sh: ui.Window) -> bool n
     }
     if sequence != s.preview_sequence || s.replay_rgba.len() == 0u64 {
         s.pending_replay_upload = .None
+        s.replay_upload_failed_sequence = .None
         return false
     }
     let slot = ui.ExternalSlot { raw: REPLAY_PREVIEW_SLOT_RAW }
@@ -646,14 +738,16 @@ pub fn upload_pending_replay_frame(mut s: AppState, mut sh: ui.Window) -> bool n
             ui.PixelOrder.Rgba8,
         )
     }
-    s.pending_replay_upload = .None
     if uploaded {
+        s.pending_replay_upload = .None
+        s.replay_upload_failed_sequence = .None
         s.preview_image = ui.ImageId.external(slot)
+        if s.show_notice && s.notice == REPLAY_UPLOAD_FAILURE_NOTICE {
+            s.show_notice = false
+        }
         true
     } else {
-        s.preview_image = ui.ImageId.none()
-        s.show_message("Replay frame upload failed; preview unavailable.")
-        true
+        record_replay_upload_failure(mut s, sequence)
     }
 }
 
@@ -674,6 +768,9 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
             v.key(.Char { ch: 116u32 }, ui.Mods { cmd: true }, .ToggleTheme)
             v.key(.Char { ch: COMMAND_PALETTE_SHORTCUT_CHAR }, ui.Mods { ctrl: true }, Msg.Command(prophesee_capture.commands.CommandMessage.TogglePalette))
             register_configured_shortcuts(mut v, s)
+            if s.focus_view && !s.show_notice && s.recording_picker is RecordingPickerState.Closed && s.commands.overlay is prophesee_capture.commands.CommandOverlay.None {
+                v.key(.Escape, ui.Mods {}, Msg.Command(prophesee_capture.commands.CommandMessage.Escape))
+            }
             if s.focus_view {
                 draw_focus_bar(mut v, s, theme, rem)
             } else {
@@ -749,11 +846,6 @@ priv fn replay_tick_token(msg: Msg) -> Option<u64> {
     }
 }
 
-priv fn bump_replay_tick_token(current: u64) -> u64 {
-    let next = current.wrapping_add(1u64)
-    if next == 0u64 { 1u64 } else { next }
-}
-
 pub fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     let was_notice_open: bool = s.show_notice
     let was_palette_open: bool = s.commands.overlay is prophesee_capture.commands.CommandOverlay.Palette
@@ -767,12 +859,14 @@ pub fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
     }
     if !stale_tick {
         s.on(move msg)
+        let replay_focus = s.pending_replay_focus
+        s.pending_replay_focus = ReplayUiFocusTarget.None
         let palette_open: bool = s.commands.overlay is prophesee_capture.commands.CommandOverlay.Palette
         let picker_open: bool = s.recording_picker.is_open()
         let playing: bool = s.replay_ui.phase is ReplayUiPhase.Playing
         if playing && (!was_playing || is_replay_tick) {
             if !was_playing {
-                s.replay_tick_token = bump_replay_tick_token(s.replay_tick_token)
+                s.replay_tick_token = next_replay_tick_token(s.replay_tick_token)
             }
             let interval_ms = replay_ui_tick_interval_ms(s.replay_ui.rate)
             cmds.after(std.time.millis(interval_ms.to_i64()), Msg.ReplayTick(s.replay_tick_token))
@@ -791,6 +885,11 @@ pub fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
             cmds.focus(disarm_shaker_id(s.focus_view))
         } else if !was_palette_open && palette_open {
             cmds.focus(command_palette_search_id())
+        } else if !s.show_notice && !picker_open && s.commands.overlay is prophesee_capture.commands.CommandOverlay.None {
+            match replay_ui_focus_id(replay_focus) {
+                .Some(id) => cmds.focus(id),
+                .None => {}
+            }
         }
     }
     move cmds

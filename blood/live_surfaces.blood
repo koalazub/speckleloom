@@ -1,0 +1,3399 @@
+namespace prophesee_capture
+
+pub const LIVE_REPLAY_FILE_NOTE: str = "Replay is read-only and never writes to recording files."
+pub const LIVE_UNKNOWN_SHAKER_NOTE: str = "Shaker output unknown — verify the amplifier physically."
+
+@derive(Copy, Eq)
+pub enum LiveSurfaceMode {
+    Live
+    Replay
+}
+
+pub fn LiveSurfaceMode.is_replay(mode: LiveSurfaceMode) -> bool {
+    match mode {
+        LiveSurfaceMode.Replay => true
+        LiveSurfaceMode.Live => false
+    }
+}
+
+pub fn LiveSurfaceMode.label(mode: LiveSurfaceMode) -> str {
+    match mode {
+        LiveSurfaceMode.Live => "Live"
+        LiveSurfaceMode.Replay => "Replay"
+    }
+}
+
+pub fn live_surface_mode(source: SourceSelection, replay_loaded: bool) -> LiveSurfaceMode {
+    if replay_loaded || source is SourceSelection.Replay {
+        LiveSurfaceMode.Replay
+    } else {
+        LiveSurfaceMode.Live
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LiveTone {
+    Neutral
+    Ok
+    Warning
+    Danger
+    Hazard
+}
+
+pub fn LiveTone.key(tone: LiveTone) -> str {
+    match tone {
+        LiveTone.Neutral => "neutral"
+        LiveTone.Ok => "ok"
+        LiveTone.Warning => "warning"
+        LiveTone.Danger => "danger"
+        LiveTone.Hazard => "hazard"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LiveVoiceUnavailableReason {
+    EngineUnavailable
+    MicrophoneDenied
+    ModelMissing
+    HostUnsupported
+}
+
+pub fn LiveVoiceUnavailableReason.label(reason: LiveVoiceUnavailableReason) -> str {
+    match reason {
+        LiveVoiceUnavailableReason.EngineUnavailable => "Voice engine is unavailable"
+        LiveVoiceUnavailableReason.MicrophoneDenied => "Microphone access was denied"
+        LiveVoiceUnavailableReason.ModelMissing => "Voice model is missing"
+        LiveVoiceUnavailableReason.HostUnsupported => "Voice control is unsupported on this host"
+    }
+}
+
+pub fn LiveVoiceUnavailableReason.remedy(reason: LiveVoiceUnavailableReason) -> str {
+    match reason {
+        LiveVoiceUnavailableReason.EngineUnavailable => "Reconnect the voice engine, then enable voice commands."
+        LiveVoiceUnavailableReason.MicrophoneDenied => "Allow microphone access for Prophesee Capture, then retry."
+        LiveVoiceUnavailableReason.ModelMissing => "Install the configured voice model, then retry."
+        LiveVoiceUnavailableReason.HostUnsupported => "Use typed controls or the command palette on this host."
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LiveDisabledReason {
+    Rail(RailReason)
+    Rejection(SetupBenchRejection)
+    Runtime(RuntimeError)
+    Filename(RecordingFilenameError)
+    FilenameEditPending
+    ReplayMode
+    LiveOnly
+    RecordingActive
+    RecordingPending
+    RecordingStopping
+    RecordingNotActive
+    RecordingNotRetryable { fault: RecordingFault }
+    NoCompletedRecording
+    PreparationNotActive
+    DestinationNotConfigured
+    NoPreview
+    NoPendingChanges
+    ContextApplying
+    NoInspection
+    InspectionActive
+    FileNotSelected
+    ReplayNotLoaded
+    ReplayEmpty
+    ReplayUnavailable
+    NoLoopRange
+    FiltersUnavailable
+    ExportBusy
+    ExportNeedsLoop
+    ExportUnavailable
+    RerunPending
+    RerunFaulted { fault: DerivedFault }
+    RerunUnavailable
+    VoiceUnavailable { reason: LiveVoiceUnavailableReason }
+    SafetyUnknown
+    SafetyPending { generation: u64, trigger: prophesee_capture.safety.DisarmTrigger }
+    SafetyFaulted { cause: prophesee_capture.safety.DisarmFault }
+    SafetyEnergized
+    SourceClosed
+    SourceNotReady
+    SourceReplay
+    CalibrationNeedsCamera
+    BenchPreset { error: BenchPresetError }
+    SupervisorUnavailable
+}
+
+pub fn LiveDisabledReason.label(reason: LiveDisabledReason) -> str {
+    match reason {
+        LiveDisabledReason.Rail(rail) => rail.label()
+        LiveDisabledReason.Rejection(rejection) => rejection.label()
+        LiveDisabledReason.Runtime(error) => runtime_error_message(error)
+        LiveDisabledReason.Filename(error) => error.label()
+        LiveDisabledReason.FilenameEditPending => "Finish editing the filename first"
+        LiveDisabledReason.ReplayMode => "Not available in Replay"
+        LiveDisabledReason.LiveOnly => "Available only in the live workspace"
+        LiveDisabledReason.RecordingActive => "Stop recording first"
+        LiveDisabledReason.RecordingPending => "Recording is starting"
+        LiveDisabledReason.RecordingStopping => "Wait for recording to stop"
+        LiveDisabledReason.RecordingNotActive => "No recording is active"
+        LiveDisabledReason.RecordingNotRetryable { .. } => "Recording failure is not retryable"
+        LiveDisabledReason.NoCompletedRecording => "No completed recording is available"
+        LiveDisabledReason.PreparationNotActive => "No preparation is active"
+        LiveDisabledReason.DestinationNotConfigured => "Destination folder is not set"
+        LiveDisabledReason.NoPreview => "No preview is available"
+        LiveDisabledReason.NoPendingChanges => "No pending changes"
+        LiveDisabledReason.ContextApplying => "Applying recording context"
+        LiveDisabledReason.NoInspection => "No inspection is active"
+        LiveDisabledReason.InspectionActive => "Inspection is already active"
+        LiveDisabledReason.FileNotSelected => "No recording file is selected"
+        LiveDisabledReason.ReplayNotLoaded => "No replay recording is loaded"
+        LiveDisabledReason.ReplayEmpty => "The recording contains no sensor messages"
+        LiveDisabledReason.ReplayUnavailable => "Replay is unavailable"
+        LiveDisabledReason.NoLoopRange => "Set a loop range first"
+        LiveDisabledReason.FiltersUnavailable => "Filters are unavailable"
+        LiveDisabledReason.ExportBusy => "Export is in progress"
+        LiveDisabledReason.ExportNeedsLoop => "Set a loop range to export"
+        LiveDisabledReason.ExportUnavailable => "Export is unavailable"
+        LiveDisabledReason.RerunPending => "Rerun connection is pending"
+        LiveDisabledReason.RerunFaulted { .. } => "Rerun connection failed"
+        LiveDisabledReason.RerunUnavailable => "Rerun is unavailable"
+        LiveDisabledReason.VoiceUnavailable { reason: voice_reason } => voice_reason.label()
+        LiveDisabledReason.SafetyUnknown => "Shaker output is unknown — verify the amplifier physically"
+        LiveDisabledReason.SafetyPending { .. } => "Shaker disarm is pending — verify the amplifier physically"
+        LiveDisabledReason.SafetyFaulted { .. } => "Shaker output fault — verify the amplifier physically"
+        LiveDisabledReason.SafetyEnergized => "Shaker output is on — disarm before continuing"
+        LiveDisabledReason.SourceClosed => "Open a camera or test source first"
+        LiveDisabledReason.SourceNotReady => "Source is not ready"
+        LiveDisabledReason.SourceReplay => "Recording is unavailable for the Replay source"
+        LiveDisabledReason.CalibrationNeedsCamera => "Hot-pixel calibration needs the camera source"
+        LiveDisabledReason.BenchPreset { error } => settings_bench_error_detail(error)
+        LiveDisabledReason.SupervisorUnavailable => "Device supervisor is unavailable"
+    }
+}
+
+pub fn LiveDisabledReason.remedy(reason: LiveDisabledReason) -> str {
+    match reason {
+        LiveDisabledReason.Rail(rail) => rail.remedy()
+        LiveDisabledReason.Rejection(rejection) => rejection.remedy()
+        LiveDisabledReason.Runtime(_) => "Resolve the capture issue, then retry."
+        LiveDisabledReason.Filename(error) => error.remedy()
+        LiveDisabledReason.FilenameEditPending => "Save or cancel the filename edit."
+        LiveDisabledReason.ReplayMode => "Switch to the live workspace to use this control."
+        LiveDisabledReason.LiveOnly => "Switch to a live source."
+        LiveDisabledReason.RecordingActive => "Stop and finalize the current recording."
+        LiveDisabledReason.RecordingPending => "Wait for recording preparation to finish."
+        LiveDisabledReason.RecordingStopping => "Wait for the recording file to finalize."
+        LiveDisabledReason.RecordingNotActive => "Start a recording before stopping."
+        LiveDisabledReason.RecordingNotRetryable { .. } => "Inspect diagnostics and restart capture before recording again."
+        LiveDisabledReason.NoCompletedRecording => "Finish a recording first."
+        LiveDisabledReason.PreparationNotActive => "Start preparation before cancelling it."
+        LiveDisabledReason.DestinationNotConfigured => "Choose a destination folder first."
+        LiveDisabledReason.NoPreview => "Open a source and start preview."
+        LiveDisabledReason.NoPendingChanges => "Edit the value first."
+        LiveDisabledReason.ContextApplying => "Wait for the recording context update to finish."
+        LiveDisabledReason.NoInspection => "Start an inspection first."
+        LiveDisabledReason.InspectionActive => "Cancel the active inspection before starting another."
+        LiveDisabledReason.FileNotSelected => "Choose a recording file first."
+        LiveDisabledReason.ReplayNotLoaded => "Open a recording in Replay."
+        LiveDisabledReason.ReplayEmpty => "Choose a recording that contains sensor events."
+        LiveDisabledReason.ReplayUnavailable => "Open or reload a valid recording."
+        LiveDisabledReason.NoLoopRange => "Set loop start and loop end."
+        LiveDisabledReason.FiltersUnavailable => "Load a recording with preview filters."
+        LiveDisabledReason.ExportBusy => "Wait for the current export to finish or cancel it."
+        LiveDisabledReason.ExportNeedsLoop => "Set a loop range before exporting."
+        LiveDisabledReason.ExportUnavailable => "Reload the recording and set a valid loop range."
+        LiveDisabledReason.RerunPending => "Wait for the Rerun connection attempt."
+        LiveDisabledReason.RerunFaulted { .. } => "Check the Rerun connection, then retry."
+        LiveDisabledReason.RerunUnavailable => "Rerun is unavailable in this workspace."
+        LiveDisabledReason.VoiceUnavailable { reason } => reason.remedy()
+        LiveDisabledReason.SafetyUnknown => "Turn off the power amplifier and waveform generator output, then verify the shaker physically."
+        LiveDisabledReason.SafetyPending => "Verify the amplifier physically and wait for confirmed readback."
+        LiveDisabledReason.SafetyFaulted { .. } => "Turn off the power amplifier and waveform generator output, verify the shaker physically, then reconnect."
+        LiveDisabledReason.SafetyEnergized => "Disarm the shaker and confirm output off before continuing."
+        LiveDisabledReason.SourceClosed => "Connect a camera or select the test source."
+        LiveDisabledReason.SourceNotReady => "Wait for the camera to become ready or reconnect it."
+        LiveDisabledReason.SourceReplay => "Switch to the live camera or test source."
+        LiveDisabledReason.CalibrationNeedsCamera => "Select the camera source and connect it before calibrating hot pixels."
+        LiveDisabledReason.BenchPreset { error } => settings_bench_error_detail(error)
+        LiveDisabledReason.SupervisorUnavailable => "Reconnect the device supervisor, then retry."
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LiveActionState {
+    Enabled
+    Disabled { reason: LiveDisabledReason }
+}
+
+pub fn live_enabled() -> LiveActionState {
+    LiveActionState.Enabled
+}
+
+pub fn live_disabled(reason: LiveDisabledReason) -> LiveActionState {
+    LiveActionState.Disabled { reason }
+}
+
+pub fn LiveActionState.is_enabled(state: LiveActionState) -> bool {
+    match state {
+        LiveActionState.Enabled => true
+        LiveActionState.Disabled { .. } => false
+    }
+}
+
+pub fn LiveActionState.reason(state: LiveActionState) -> Option<LiveDisabledReason> {
+    match state {
+        LiveActionState.Enabled => Option.None
+        LiveActionState.Disabled { reason } => Option.Some(reason)
+    }
+}
+
+pub fn LiveActionState.label(state: LiveActionState) -> str {
+    match state {
+        LiveActionState.Enabled => "Enabled"
+        LiveActionState.Disabled { reason } => reason.label()
+    }
+}
+
+pub fn LiveActionState.remedy(state: LiveActionState) -> str {
+    match state {
+        LiveActionState.Enabled => ""
+        LiveActionState.Disabled { reason } => reason.remedy()
+    }
+}
+
+@derive(Eq)
+pub struct LiveAction {
+    pub key: str
+    pub label: str
+    pub detail: str
+    pub state: LiveActionState
+}
+
+pub fn live_action(key: str, label: str, state: LiveActionState, detail: str) -> LiveAction {
+    LiveAction {
+        key: key.clone()
+        label: label.clone()
+        detail: detail.clone()
+        state
+    }
+}
+
+pub fn LiveAction.is_enabled(action: LiveAction) -> bool {
+    action.state.is_enabled()
+}
+
+pub fn LiveAction.state_text(action: LiveAction) -> str {
+    match action.state {
+        LiveActionState.Enabled => action.detail.clone()
+        LiveActionState.Disabled { reason } => reason.label()
+    }
+}
+
+pub fn LiveAction.detail_text(action: LiveAction) -> str {
+    match action.state {
+        LiveActionState.Enabled => action.detail.clone()
+        LiveActionState.Disabled { reason } => "${reason.label()}. ${reason.remedy()}"
+    }
+}
+
+@derive(Eq)
+pub struct LiveValueRow {
+    pub key: str
+    pub label: str
+    pub value: str
+    pub known: bool
+    pub tone: LiveTone
+}
+
+pub fn live_value_row(key: str, label: str, value: str, known: bool, tone: LiveTone) -> LiveValueRow {
+    LiveValueRow {
+        key: key.clone()
+        label: label.clone()
+        value: value.clone()
+        known
+        tone
+    }
+}
+
+@derive(Eq)
+pub struct LiveChoiceModel {
+    pub key: str
+    pub label: str
+    pub selected: bool
+    pub state: LiveActionState
+}
+
+pub fn live_choice(key: str, label: str, selected: bool, state: LiveActionState) -> LiveChoiceModel {
+    LiveChoiceModel {
+        key: key.clone()
+        label: label.clone()
+        selected
+        state
+    }
+}
+
+pub fn live_format_f64(value: f64) -> str {
+    if !std.f64.is_finite(value) {
+        return "Invalid".clone()
+    }
+    let out: str = ""
+    out.push_f64_shortest(value)
+    out
+}
+
+pub fn live_limit_text(limit: LimitValue, unit: str) -> str {
+    match limit {
+        LimitValue.Unknown => "Unknown".clone()
+        LimitValue.Known(value) => {
+            let text = live_format_f64(value)
+            if unit.len() > 0u64 {
+                let out = ""
+                out.push(text)
+                out.push(" ")
+                out.push(unit)
+                out
+            } else {
+                text
+            }
+        }
+    }
+}
+
+pub fn live_limit_known(limit: LimitValue) -> bool {
+    match limit {
+        LimitValue.Unknown => false
+        LimitValue.Known(value) => std.f64.is_finite(value)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LiveMetricReason {
+    NoPreview
+    PreviewStopped
+    PreviewFailed
+    NotMeasured
+    ReplayUnavailable
+}
+
+pub fn LiveMetricReason.label(reason: LiveMetricReason) -> str {
+    match reason {
+        LiveMetricReason.NoPreview => "No preview"
+        LiveMetricReason.PreviewStopped => "Preview stopped"
+        LiveMetricReason.PreviewFailed => "Preview failed"
+        LiveMetricReason.NotMeasured => "Not measured"
+        LiveMetricReason.ReplayUnavailable => "Unavailable"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LiveEventMetrics {
+    Unknown
+    Unavailable { reason: LiveMetricReason }
+    Empty { sequence: u64 }
+    Measured { sequence: u64, on: u64, off: u64, rate_hz: LimitValue }
+}
+
+pub fn live_event_metrics(
+    has_frame: bool,
+    sequence: u64,
+    positive: u64,
+    negative: u64,
+    rate_hz: LimitValue,
+    preview: PreviewLifecycle,
+) -> LiveEventMetrics {
+    if preview is PreviewLifecycle.Failed { .. } {
+        return LiveEventMetrics.Unavailable { reason: LiveMetricReason.PreviewFailed }
+    }
+    if sequence == 0u64 || !has_frame {
+        return LiveEventMetrics.Unknown
+    }
+    if positive == 0u64 && negative == 0u64 {
+        return LiveEventMetrics.Empty { sequence }
+    }
+    LiveEventMetrics.Measured {
+        sequence
+        on: positive
+        off: negative
+        rate_hz
+    }
+}
+
+pub fn LiveEventMetrics.summary(state: LiveEventMetrics) -> str {
+    match state {
+        LiveEventMetrics.Unknown => "Events: Unknown".clone()
+        LiveEventMetrics.Unavailable { reason } => "Events: ${reason.label()}"
+        LiveEventMetrics.Empty { .. } => "Events: None in window".clone()
+        LiveEventMetrics.Measured { on, off, .. } => {
+            let total = std.u64.saturating_add(on, off)
+            "Events: ${total} · ON ${on} · OFF ${off}"
+        }
+    }
+}
+
+pub fn LiveEventMetrics.detail(state: LiveEventMetrics) -> str {
+    match state {
+        LiveEventMetrics.Unknown => "Event metrics are not available yet.".clone()
+        LiveEventMetrics.Unavailable { reason } => "Event metrics unavailable: ${reason.label()}."
+        LiveEventMetrics.Empty { sequence } => "Frame ${sequence} contains no events in the current window."
+        LiveEventMetrics.Measured { sequence, on, off, rate_hz } => {
+            let rate = live_limit_text(rate_hz, "ev/s")
+            "Frame ${sequence} · ON ${on} · OFF ${off} · Rate ${rate}"
+        }
+    }
+}
+
+pub fn LiveEventMetrics.total_count(state: LiveEventMetrics) -> Option<u64> {
+    match state {
+        LiveEventMetrics.Measured { on, off, .. } => Option.Some(std.u64.saturating_add(on, off))
+        LiveEventMetrics.Empty { .. } => Option.Some(0u64)
+        LiveEventMetrics.Unknown | LiveEventMetrics.Unavailable { .. } => Option.None
+    }
+}
+
+pub fn LiveEventMetrics.tone(state: LiveEventMetrics) -> LiveTone {
+    match state {
+        LiveEventMetrics.Unknown => LiveTone.Neutral
+        LiveEventMetrics.Unavailable { .. } => LiveTone.Warning
+        LiveEventMetrics.Empty { .. } => LiveTone.Ok
+        LiveEventMetrics.Measured { .. } => LiveTone.Ok
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LivePiezoContact {
+    Unknown
+    Contact
+    NoContact
+}
+
+pub fn LivePiezoContact.label(contact: LivePiezoContact) -> str {
+    match contact {
+        LivePiezoContact.Unknown => "Unknown".clone()
+        LivePiezoContact.Contact => "Contact".clone()
+        LivePiezoContact.NoContact => "No contact".clone()
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LivePiezoMetrics {
+    Unknown
+    Unavailable { reason: RailReason }
+    Empty { sample_count: u64 }
+    Measured {
+        sample_count: u64
+        dropped_samples: u64
+        baseline_raw: LimitValue
+        peak_to_peak_raw: LimitValue
+        contact: LivePiezoContact
+    }
+}
+
+pub fn live_piezo_metrics(
+    device: DeviceCheck,
+    sample_count: Option<u64>,
+    dropped_samples: u64,
+    baseline_raw: LimitValue,
+    peak_to_peak_raw: LimitValue,
+    contact: LivePiezoContact,
+) -> LivePiezoMetrics {
+    match device {
+        DeviceCheck.Unknown => return LivePiezoMetrics.Unknown,
+        DeviceCheck.Unavailable { reason } => return LivePiezoMetrics.Unavailable { reason },
+        DeviceCheck.Ready => ()
+    }
+    match sample_count {
+        Option.None => LivePiezoMetrics.Unknown
+        Option.Some(count) => if count == 0u64 {
+            LivePiezoMetrics.Empty { sample_count: 0u64 }
+        } else {
+            LivePiezoMetrics.Measured {
+                sample_count: count
+                dropped_samples
+                baseline_raw
+                peak_to_peak_raw
+                contact
+            }
+        }
+    }
+}
+
+pub fn LivePiezoMetrics.summary(state: LivePiezoMetrics) -> str {
+    match state {
+        LivePiezoMetrics.Unknown => "Piezo: Unknown".clone()
+        LivePiezoMetrics.Unavailable { reason } => "Piezo: ${reason.label()}"
+        LivePiezoMetrics.Empty { .. } => "Piezo: No samples yet".clone()
+        LivePiezoMetrics.Measured { sample_count, dropped_samples, contact, .. } => {
+            if dropped_samples > 0u64 {
+                "Piezo: ${sample_count} samples · ${dropped_samples} dropped · ${contact.label()}"
+            } else {
+                "Piezo: ${sample_count} samples · ${contact.label()}"
+            }
+        }
+    }
+}
+
+pub fn LivePiezoMetrics.detail(state: LivePiezoMetrics) -> str {
+    match state {
+        LivePiezoMetrics.Unknown => "Piezo metrics are not available yet.".clone()
+        LivePiezoMetrics.Unavailable { reason } => "Piezo metrics unavailable: ${reason.label()}."
+        LivePiezoMetrics.Empty { .. } => "No piezo samples have arrived in this window.".clone()
+        LivePiezoMetrics.Measured { sample_count, dropped_samples, baseline_raw, peak_to_peak_raw, contact } => {
+            let baseline = live_limit_text(baseline_raw, "counts")
+            let peak = live_limit_text(peak_to_peak_raw, "counts")
+            "Samples ${sample_count} · Dropped ${dropped_samples} · Baseline ${baseline} · Peak-to-peak ${peak} · Contact ${contact.label()}"
+        }
+    }
+}
+
+pub fn LivePiezoMetrics.tone(state: LivePiezoMetrics) -> LiveTone {
+    match state {
+        LivePiezoMetrics.Unknown | LivePiezoMetrics.Empty { .. } => LiveTone.Neutral
+        LivePiezoMetrics.Unavailable { .. } => LiveTone.Warning
+        LivePiezoMetrics.Measured { dropped_samples, .. } => if dropped_samples > 0u64 { LiveTone.Warning } else { LiveTone.Ok }
+    }
+}
+
+pub fn live_derived_fault_label(fault: DerivedFault) -> str {
+    match fault {
+        DerivedFault.OutputWrite => "Derived output write failed"
+        DerivedFault.OutputFinalize => "Derived output finalize failed"
+        DerivedFault.OutputOverflow => "Derived output overflowed"
+        DerivedFault.RerunDisconnected => "Rerun disconnected"
+        DerivedFault.Protocol => "Visualization protocol error"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RerunToggleAction {
+    None
+    Enable
+    Disable
+    Retry
+}
+
+@derive(Copy, Eq)
+pub struct LiveRerunModel {
+    pub mode: LiveSurfaceMode
+    pub channel: RerunChannelLifecycle
+    pub supervisor_ready: bool
+}
+
+pub fn live_rerun_model(
+    mode: LiveSurfaceMode,
+    channel: RerunChannelLifecycle,
+    supervisor_ready: bool,
+) -> LiveRerunModel {
+    LiveRerunModel { mode, channel, supervisor_ready }
+}
+
+pub fn LiveRerunModel.status_label(model: LiveRerunModel) -> str {
+    if model.mode.is_replay() {
+        return "Rerun: Unavailable in Replay".clone()
+    }
+    match model.channel {
+        RerunChannelLifecycle.Disabled => "Rerun: Off".clone()
+        RerunChannelLifecycle.Connecting { .. } => "Rerun: Connecting…".clone()
+        RerunChannelLifecycle.Connected { .. } => "Rerun: On".clone()
+        RerunChannelLifecycle.Failed { fault, .. } => "Rerun: Faulted — ${live_derived_fault_label(fault)}"
+    }
+}
+
+pub fn LiveRerunModel.status_detail(model: LiveRerunModel) -> str {
+    if model.mode.is_replay() {
+        return "Rerun inspection is available only for a live stream.".clone()
+    }
+    match model.channel {
+        RerunChannelLifecycle.Disabled => "Rerun visualization is disconnected; capture is unaffected.".clone(),
+        RerunChannelLifecycle.Connecting { generation } => "Connecting visualization generation ${generation}…".clone(),
+        RerunChannelLifecycle.Connected { generation } => "Rerun visualization connected for generation ${generation}.".clone(),
+        RerunChannelLifecycle.Failed { fault, .. } => {
+            "Rerun visualization failed: ${live_derived_fault_label(fault)}. Raw capture continues independently."
+        }
+    }
+}
+
+pub fn LiveRerunModel.status_tone(model: LiveRerunModel) -> LiveTone {
+    if model.mode.is_replay() {
+        return LiveTone.Neutral
+    }
+    match model.channel {
+        RerunChannelLifecycle.Disabled => LiveTone.Neutral
+        RerunChannelLifecycle.Connecting { .. } => LiveTone.Warning
+        RerunChannelLifecycle.Connected { .. } => LiveTone.Ok
+        RerunChannelLifecycle.Failed { .. } => LiveTone.Danger
+    }
+}
+
+pub fn LiveRerunModel.checked(model: LiveRerunModel) -> bool {
+    match model.channel {
+        RerunChannelLifecycle.Connected { .. } => true
+        RerunChannelLifecycle.Disabled
+        | RerunChannelLifecycle.Connecting { .. }
+        | RerunChannelLifecycle.Failed { .. } => false
+    }
+}
+
+pub fn LiveRerunModel.toggle_state(model: LiveRerunModel) -> LiveActionState {
+    if model.mode.is_replay() {
+        return LiveActionState.Disabled { reason: LiveDisabledReason.ReplayMode }
+    }
+    match model.channel {
+        RerunChannelLifecycle.Disabled => if model.supervisor_ready {
+            LiveActionState.Enabled
+        } else {
+            LiveActionState.Disabled { reason: LiveDisabledReason.SupervisorUnavailable }
+        },
+        RerunChannelLifecycle.Connecting { .. } => {
+            LiveActionState.Disabled { reason: LiveDisabledReason.RerunPending }
+        }
+        RerunChannelLifecycle.Connected { .. } => LiveActionState.Enabled,
+        RerunChannelLifecycle.Failed { fault, .. } => if model.supervisor_ready {
+            LiveActionState.Enabled
+        } else {
+            LiveActionState.Disabled { reason: LiveDisabledReason.RerunFaulted { fault } }
+        }
+    }
+}
+
+pub fn LiveRerunModel.toggle_action(model: LiveRerunModel) -> RerunToggleAction {
+    if model.mode.is_replay() {
+        return RerunToggleAction.None
+    }
+    match model.channel {
+        RerunChannelLifecycle.Disabled => if model.supervisor_ready {
+            RerunToggleAction.Enable
+        } else {
+            RerunToggleAction.None
+        },
+        RerunChannelLifecycle.Connecting { .. } => RerunToggleAction.None,
+        RerunChannelLifecycle.Connected { .. } => RerunToggleAction.Disable,
+        RerunChannelLifecycle.Failed { .. } => if model.supervisor_ready {
+            RerunToggleAction.Retry
+        } else {
+            RerunToggleAction.None
+        }
+    }
+}
+
+pub fn LiveRerunModel.toggle_label(model: LiveRerunModel) -> str {
+    if model.checked() {
+        "Disconnect Rerun".clone()
+    } else {
+        "Connect Rerun".clone()
+    }
+}
+
+@derive(Eq)
+pub struct LiveDiagnosticsGroupModel {
+    pub group: DiagnosticGroup
+    pub key: str
+    pub title: str
+    pub count: u64
+    pub data_integrity_count: u64
+    pub summary: str
+}
+
+@derive(Eq)
+pub struct LiveDiagnosticsModel {
+    pub status: str
+    pub groups: Vec<LiveDiagnosticsGroupModel>
+    pub notice_count: u64
+    pub has_data_integrity: bool
+    pub primary: Option<DiagnosticCategory>
+}
+
+pub fn live_diagnostic_group_hook(group: DiagnosticGroup) -> LiveDiagnosticsGroupModel {
+    LiveDiagnosticsGroupModel {
+        group
+        key: live_diagnostics_group_key(group)
+        title: live_diagnostics_group_title(group)
+        count: 0u64
+        data_integrity_count: 0u64
+        summary: "No issues".clone()
+    }
+}
+
+pub fn live_diagnostics_group_key(group: DiagnosticGroup) -> str {
+    match group {
+        DiagnosticGroup.Device => "diagnostics-device".clone()
+        DiagnosticGroup.Acquisition => "diagnostics-acquisition".clone()
+        DiagnosticGroup.Recording => "diagnostics-recording".clone()
+        DiagnosticGroup.Preview => "diagnostics-preview".clone()
+        DiagnosticGroup.Visualization => "diagnostics-visualization".clone()
+    }
+}
+
+pub fn live_diagnostics_group_title(group: DiagnosticGroup) -> str {
+    match group {
+        DiagnosticGroup.Device => "Devices".clone()
+        DiagnosticGroup.Acquisition => "Acquisition".clone()
+        DiagnosticGroup.Recording => "Recording".clone()
+        DiagnosticGroup.Preview => "Preview".clone()
+        DiagnosticGroup.Visualization => "Visualization".clone()
+    }
+}
+
+pub fn live_diagnostics_groups() -> [DiagnosticGroup; 5] {
+    [
+        DiagnosticGroup.Device,
+        DiagnosticGroup.Acquisition,
+        DiagnosticGroup.Recording,
+        DiagnosticGroup.Preview,
+        DiagnosticGroup.Visualization,
+    ]
+}
+
+pub fn live_diagnostics_model(
+    entries: Vec<SessionDiagnostic>,
+    notices: Vec<NoticeRecord>,
+) -> LiveDiagnosticsModel {
+    let groups: Vec<LiveDiagnosticsGroupModel> = []
+    let has_data_integrity = false
+    let primary: Option<DiagnosticCategory> = Option.None
+    for group in live_diagnostics_groups() {
+        let count = 0u64
+        let integrity = 0u64
+        for index in 0..entries.len() {
+            match entries.get_view(index) {
+                Option.Some(entry) => {
+                    if entry.group == group {
+                        count += 1u64
+                        if entry.severity() is DiagnosticSeverity.DataIntegrity {
+                            integrity += 1u64
+                        }
+                        if primary is Option.None && entry.severity() is DiagnosticSeverity.DataIntegrity {
+                            primary = Option.Some(entry.category)
+                        }
+                    }
+                }
+                Option.None => ()
+            }
+        }
+        if integrity > 0u64 {
+            has_data_integrity = true
+        }
+        let summary = if count == 0u64 {
+            "No issues".clone()
+        } else if integrity > 0u64 {
+            "${count} issues · ${integrity} data integrity".clone()
+        } else {
+            "${count} issues".clone()
+        }
+        groups.push(LiveDiagnosticsGroupModel {
+            group
+            key: live_diagnostics_group_key(group)
+            title: live_diagnostics_group_title(group)
+            count
+            data_integrity_count: integrity
+            summary
+        })
+    }
+    if primary is Option.None && entries.len() > 0u64 {
+        match entries.get_view(0u64) {
+            Option.Some(entry) => primary = Option.Some(entry.category),
+            Option.None => ()
+        }
+    }
+    let notice_count = 0u64
+    for index in 0..notices.len() {
+        match notices.get_view(index) {
+            Option.Some(record) => {
+                if record.severity.is_problem() {
+                    notice_count += 1u64
+                }
+            }
+            Option.None => ()
+        }
+    }
+    let status = if entries.len() == 0u64 && notice_count == 0u64 {
+        "No diagnostics recorded".clone()
+    } else if has_data_integrity {
+        "${entries.len()} diagnostics · data integrity issue".clone()
+    } else {
+        "${entries.len()} diagnostics · ${notice_count} active notices".clone()
+    }
+    LiveDiagnosticsModel {
+        status
+        groups
+        notice_count
+        has_data_integrity
+        primary
+    }
+}
+
+pub fn LiveDiagnosticsModel.group(
+    model: LiveDiagnosticsModel,
+    group: DiagnosticGroup,
+) -> Option<LiveDiagnosticsGroupModel> {
+    for index in 0..model.groups.len() {
+        match model.groups.get_cloned(index) {
+            Option.Some(item) => {
+                if item.group == group {
+                    return Option.Some(item)
+                }
+            }
+            Option.None => ()
+        }
+    }
+    Option.None
+}
+
+@derive(Eq)
+pub struct LiveRailTabModel {
+    pub tab: BenchTab
+    pub key: str
+    pub label: str
+    pub selected: bool
+    pub state: LiveActionState
+    pub detail: str
+}
+
+pub fn live_rail_tab_key(tab: BenchTab) -> str {
+    match tab {
+        BenchTab.Source => "rail-tab-source".clone()
+        BenchTab.Setup => "rail-tab-setup".clone()
+        BenchTab.Bench => "rail-tab-bench".clone()
+    }
+}
+
+pub fn live_left_rail_model(
+    mode: LiveSurfaceMode,
+    active: BenchTab,
+    _setup: SetupSnapshot,
+) -> Vec<LiveRailTabModel> {
+    let tabs: Vec<LiveRailTabModel> = []
+    for tab in [BenchTab.Source, BenchTab.Setup, BenchTab.Bench] {
+        let state = if mode.is_replay() && !(tab is BenchTab.Source) {
+            LiveActionState.Disabled { reason: LiveDisabledReason.LiveOnly }
+        } else {
+            LiveActionState.Enabled
+        }
+        let detail = match tab {
+            BenchTab.Source => "Choose the live source or open a recording.".clone()
+            BenchTab.Setup => "Camera status, destination folder and recording context.".clone()
+            BenchTab.Bench => "Piezo, waveform generator, oscilloscope, needle and displays.".clone()
+        }
+        tabs.push(LiveRailTabModel {
+            tab
+            key: live_rail_tab_key(tab)
+            label: tab.label()
+            selected: active == tab
+            state
+            detail
+        })
+    }
+    tabs
+}
+
+@derive(Copy, Eq)
+pub enum LiveReplayGroupKind {
+    Clip
+    Filters
+    Export
+}
+
+pub fn live_replay_group_key(kind: LiveReplayGroupKind) -> str {
+    match kind {
+        LiveReplayGroupKind.Clip => "replay-group-clip".clone()
+        LiveReplayGroupKind.Filters => "replay-group-filters".clone()
+        LiveReplayGroupKind.Export => "replay-group-export".clone()
+    }
+}
+
+pub fn live_replay_group_title(kind: LiveReplayGroupKind) -> str {
+    match kind {
+        LiveReplayGroupKind.Clip => "Clip".clone()
+        LiveReplayGroupKind.Filters => "Filters".clone()
+        LiveReplayGroupKind.Export => "Export".clone()
+    }
+}
+
+@derive(Eq)
+pub struct LiveReplayGroupModel {
+    pub kind: LiveReplayGroupKind
+    pub key: str
+    pub title: str
+    pub summary: str
+    pub detail: str
+    pub state: LiveActionState
+}
+
+priv fn live_replay_phase_reason(phase: ReplayUiPhase) -> LiveDisabledReason {
+    match phase {
+        ReplayUiPhase.Unavailable => LiveDisabledReason.ReplayUnavailable
+        ReplayUiPhase.Loading => LiveDisabledReason.ReplayNotLoaded
+        ReplayUiPhase.Empty => LiveDisabledReason.ReplayEmpty
+        ReplayUiPhase.Failed { .. } => LiveDisabledReason.ReplayUnavailable
+        ReplayUiPhase.Ready
+        | ReplayUiPhase.Playing
+        | ReplayUiPhase.Paused
+        | ReplayUiPhase.Seeking { .. } => LiveDisabledReason.ReplayNotLoaded
+    }
+}
+
+priv fn live_replay_phase_state(phase: ReplayUiPhase) -> LiveActionState {
+    if phase.is_interactive() {
+        LiveActionState.Enabled
+    } else {
+        LiveActionState.Disabled { reason: live_replay_phase_reason(phase) }
+    }
+}
+
+priv fn live_replay_export_state(model: ReplayUiModel) -> LiveActionState {
+    if replay_ui_export_enabled(model) {
+        return LiveActionState.Enabled
+    }
+    if !model.phase.is_interactive() {
+        return LiveActionState.Disabled { reason: live_replay_phase_reason(model.phase) }
+    }
+    if model.export.is_busy() {
+        return LiveActionState.Disabled { reason: LiveDisabledReason.ExportBusy }
+    }
+    match model.range {
+        ReplayUiRangeSelection.Loop { .. } => {
+            LiveActionState.Disabled { reason: LiveDisabledReason.ExportUnavailable }
+        }
+        ReplayUiRangeSelection.None
+        | ReplayUiRangeSelection.InOnly { .. }
+        | ReplayUiRangeSelection.OutOnly { .. } => {
+            LiveActionState.Disabled { reason: LiveDisabledReason.ExportNeedsLoop }
+        }
+    }
+}
+
+pub fn live_replay_rail_model(model: ReplayUiModel) -> Vec<LiveReplayGroupModel> {
+    let groups: Vec<LiveReplayGroupModel> = []
+    let clip_state = if replay_ui_range_enabled(model) {
+        LiveActionState.Enabled
+    } else {
+        live_replay_phase_state(model.phase)
+    }
+    groups.push(LiveReplayGroupModel {
+        kind: LiveReplayGroupKind.Clip
+        key: live_replay_group_key(LiveReplayGroupKind.Clip)
+        title: live_replay_group_title(LiveReplayGroupKind.Clip)
+        summary: "${model.timecode_display()} / ${model.duration_label()}"
+        detail: "${model.primary_transport().accessible_label()} · Range ${model.range_label()}"
+        state: clip_state
+    })
+    let filters_state = if replay_ui_filter_toggle_enabled(model) {
+        LiveActionState.Enabled
+    } else if !model.phase.is_interactive() {
+        live_replay_phase_state(model.phase)
+    } else {
+        LiveActionState.Disabled { reason: LiveDisabledReason.FiltersUnavailable }
+    }
+    groups.push(LiveReplayGroupModel {
+        kind: LiveReplayGroupKind.Filters
+        key: live_replay_group_key(LiveReplayGroupKind.Filters)
+        title: live_replay_group_title(LiveReplayGroupKind.Filters)
+        summary: model.filter_summary()
+        detail: model.bypass_toggle_label()
+        state: filters_state
+    })
+    groups.push(LiveReplayGroupModel {
+        kind: LiveReplayGroupKind.Export
+        key: live_replay_group_key(LiveReplayGroupKind.Export)
+        title: live_replay_group_title(LiveReplayGroupKind.Export)
+        summary: model.export_label()
+        detail: model.export_detail()
+        state: live_replay_export_state(model)
+    })
+    groups
+}
+
+pub fn live_unit_value(value: f64, unit: str) -> str {
+    let formatted = live_format_f64(value)
+    if !std.f64.is_finite(value) {
+        return "Invalid".clone()
+    }
+    let out = ""
+    out.push(formatted)
+    if unit.len() > 0u64 {
+        out.push(" ")
+        out.push(unit)
+    }
+    out
+}
+
+pub fn live_recording_phase_label(phase: RecordingPhase) -> str {
+    match phase {
+        RecordingPhase.Idle => "Not recording".clone()
+        RecordingPhase.Starting => "Starting…".clone()
+        RecordingPhase.Recording => "Recording".clone()
+        RecordingPhase.Flushing => "Finishing…".clone()
+        RecordingPhase.Completed => "Saved".clone()
+        RecordingPhase.Failed => "Failed".clone()
+    }
+}
+
+pub fn live_recording_stage_label(stage: RecordingStage) -> str {
+    match stage {
+        RecordingStage.Preparing => "Preparing equipment".clone()
+        RecordingStage.Starting => "Starting acquisition".clone()
+        RecordingStage.Recording => "Recording".clone()
+        RecordingStage.Flushing => "Finalizing MCAP".clone()
+    }
+}
+
+pub fn live_recording_fault_label(fault: RecordingFault) -> str {
+    match fault {
+        RecordingFault.PreparationTimedOut => "Preparation timed out"
+        RecordingFault.PreparationFailed => "Preparation failed"
+        RecordingFault.SourceNotReady => "Source not ready"
+        RecordingFault.StartRejected => "Start was rejected"
+        RecordingFault.StartDeliveryFailed => "Start delivery failed"
+        RecordingFault.SubmitFailed => "Recording submit failed"
+        RecordingFault.Overflow => "Recording queue overflowed"
+        RecordingFault.FinishFailed => "Recording finalize failed"
+        RecordingFault.RawFinalizeFailed => "Raw evidence finalize failed"
+        RecordingFault.Aborted => "Recording aborted"
+        RecordingFault.Storage => "Recording storage failed"
+        RecordingFault.AcquisitionLost => "Acquisition was lost"
+        RecordingFault.WorkerExited => "Worker exited"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct LiveRecordingStatusModel {
+    pub phase: RecordingPhase
+    pub stage: Option<RecordingStage>
+    pub fault: Option<RecordingFault>
+}
+
+pub fn live_recording_status(lifecycle: RecordingLifecycle) -> LiveRecordingStatusModel {
+    match lifecycle {
+        RecordingLifecycle.Idle { .. } => LiveRecordingStatusModel {
+            phase: RecordingPhase.Idle
+            stage: Option.None
+            fault: Option.None
+        },
+        RecordingLifecycle.Preparing { stage, .. } => LiveRecordingStatusModel {
+            phase: RecordingPhase.Starting
+            stage: Option.Some(RecordingStage.Preparing)
+            fault: Option.None
+        },
+        RecordingLifecycle.Starting { .. } => LiveRecordingStatusModel {
+            phase: RecordingPhase.Starting
+            stage: Option.Some(RecordingStage.Starting)
+            fault: Option.None
+        },
+        RecordingLifecycle.Recording { .. } => LiveRecordingStatusModel {
+            phase: RecordingPhase.Recording
+            stage: Option.Some(RecordingStage.Recording)
+            fault: Option.None
+        },
+        RecordingLifecycle.Flushing { .. } => LiveRecordingStatusModel {
+            phase: RecordingPhase.Flushing
+            stage: Option.Some(RecordingStage.Flushing)
+            fault: Option.None
+        },
+        RecordingLifecycle.Completed { .. } => LiveRecordingStatusModel {
+            phase: RecordingPhase.Completed
+            stage: Option.None
+            fault: Option.None
+        },
+        RecordingLifecycle.Failed { stage, fault, .. } => LiveRecordingStatusModel {
+            phase: RecordingPhase.Failed
+            stage: Option.Some(stage)
+            fault: Option.Some(fault)
+        },
+    }
+}
+
+pub fn LiveRecordingStatusModel.label(model: LiveRecordingStatusModel) -> str {
+    live_recording_phase_label(model.phase)
+}
+
+pub fn LiveRecordingStatusModel.detail(model: LiveRecordingStatusModel) -> str {
+    match model.phase {
+        RecordingPhase.Idle => "Ready for a new recording.".clone()
+        RecordingPhase.Starting => match model.stage {
+            Option.Some(stage) => match stage {
+                RecordingStage.Preparing => "Preparing the camera and bench before recording.".clone()
+                RecordingStage.Starting => "Starting the recording writer.".clone()
+                RecordingStage.Recording => "Recording is active.".clone()
+                RecordingStage.Flushing => "Finalizing the recording file.".clone()
+            }
+            Option.None => "Starting the recording writer.".clone()
+        }
+        RecordingPhase.Recording => "Raw evidence and configured channels are being written.".clone()
+        RecordingPhase.Flushing => "Flushing, finalizing and syncing the MCAP file.".clone()
+        RecordingPhase.Completed => "The recording was flushed, finalized and synced.".clone()
+        RecordingPhase.Failed => match model.fault {
+            Option.Some(fault) => {
+                let retry = if fault.is_retryable() { "Retry is available." } else { "Restart capture before recording again." }
+                "${live_recording_fault_label(fault)}. ${retry}".clone()
+            }
+            Option.None => "Recording failed.".clone()
+        }
+    }
+}
+
+pub fn LiveRecordingStatusModel.tone(model: LiveRecordingStatusModel) -> LiveTone {
+    match model.phase {
+        RecordingPhase.Idle => LiveTone.Neutral
+        RecordingPhase.Starting | RecordingPhase.Flushing => LiveTone.Warning
+        RecordingPhase.Recording | RecordingPhase.Completed => LiveTone.Ok
+        RecordingPhase.Failed => LiveTone.Danger
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LiveRecordingControlAction {
+    Start
+    Stop
+    PlayAgain
+    CancelPreparation
+    CalibrateHotPixelsAndRecord
+    ReconnectAll
+}
+
+pub fn live_recording_control_key(action: LiveRecordingControlAction) -> str {
+    match action {
+        LiveRecordingControlAction.Start => "recording-start".clone()
+        LiveRecordingControlAction.Stop => "recording-stop".clone()
+        LiveRecordingControlAction.PlayAgain => "recording-play-again".clone()
+        LiveRecordingControlAction.CancelPreparation => "preparation-cancel".clone()
+        LiveRecordingControlAction.CalibrateHotPixelsAndRecord => "preparation-calibrate-record".clone()
+        LiveRecordingControlAction.ReconnectAll => "recording-reconnect-all".clone()
+    }
+}
+
+pub fn live_recording_control_label(action: LiveRecordingControlAction) -> str {
+    match action {
+        LiveRecordingControlAction.Start => "Start Recording".clone()
+        LiveRecordingControlAction.Stop => "Stop Recording".clone()
+        LiveRecordingControlAction.PlayAgain => "Play Again".clone()
+        LiveRecordingControlAction.CancelPreparation => "Cancel".clone()
+        LiveRecordingControlAction.CalibrateHotPixelsAndRecord => "Calibrate Hot Pixels + Record".clone()
+        LiveRecordingControlAction.ReconnectAll => "Reconnect All".clone()
+    }
+}
+
+pub fn live_recording_control_detail(action: LiveRecordingControlAction) -> str {
+    match action {
+        LiveRecordingControlAction.Start => "Start writing raw evidence and configured channels to MCAP.".clone()
+        LiveRecordingControlAction.Stop => "Flush, finalize and sync the MCAP file; preview keeps running.".clone()
+        LiveRecordingControlAction.PlayAgain => "Open the completed recording in read-only replay.".clone()
+        LiveRecordingControlAction.CancelPreparation => "Cancel the active calibration and preparation stage.".clone()
+        LiveRecordingControlAction.CalibrateHotPixelsAndRecord => "Run hot-pixel calibration, then start recording.".clone()
+        LiveRecordingControlAction.ReconnectAll => "Re-enumerate and reconnect all bench instruments.".clone()
+    }
+}
+
+pub struct LiveRecordingGate {
+    pub mode: LiveSurfaceMode = LiveSurfaceMode.Live
+    pub runtime: Runtime = Runtime.new()
+    pub setup: SetupSnapshot = SetupSnapshot {}
+    pub filename: RecordingFilenameState = RecordingFilenameState {}
+}
+
+priv fn live_control_block(control: DeviceCheck) -> Option<LiveDisabledReason> {
+    match control {
+        DeviceCheck.Ready => Option.None
+        DeviceCheck.Unknown => Option.Some(LiveDisabledReason.Rail(RailReason.SupervisorUnknown))
+        DeviceCheck.Unavailable { reason } => Option.Some(LiveDisabledReason.Rail(reason))
+    }
+}
+
+priv fn live_bench_control_block(control: DeviceCheck) -> Option<LiveDisabledReason> {
+    match control {
+        DeviceCheck.Ready => Option.None
+        DeviceCheck.Unknown => Option.Some(LiveDisabledReason.Rail(RailReason.SupervisorUnknown))
+        DeviceCheck.Unavailable { reason } => Option.Some(LiveDisabledReason.Rail(reason))
+    }
+}
+
+priv fn live_device_block(check: DeviceCheck, domain: HardwareDomain) -> Option<LiveDisabledReason> {
+    match check {
+        DeviceCheck.Ready => Option.None
+        DeviceCheck.Unknown => Option.Some(LiveDisabledReason.Rail(RailReason.DeviceUnknown(domain))),
+        DeviceCheck.Unavailable { reason } => Option.Some(LiveDisabledReason.Rail(reason))
+    }
+}
+
+priv fn live_destination_block(destination: DestinationFolder) -> Option<LiveDisabledReason> {
+    match destination {
+        DestinationFolder.Unknown => Option.Some(LiveDisabledReason.DestinationNotConfigured),
+        DestinationFolder.Unavailable { reason } => Option.Some(LiveDisabledReason.Rail(reason)),
+        DestinationFolder.Configured { path } => if path.trim().len() == 0u64 {
+            Option.Some(LiveDisabledReason.DestinationNotConfigured)
+        } else {
+            Option.None
+        }
+    }
+}
+
+priv fn live_source_block(selection: SourceSelection, setup: SetupSnapshot) -> Option<LiveDisabledReason> {
+    match selection {
+        SourceSelection.Unknown => Option.Some(LiveDisabledReason.SourceClosed),
+        SourceSelection.Replay => Option.Some(LiveDisabledReason.SourceReplay),
+        SourceSelection.Synthetic => Option.None,
+        SourceSelection.Camera => live_device_block(setup.camera, HardwareDomain.Camera)
+    }
+}
+
+priv fn live_safety_block(output: prophesee_capture.safety.WavegenOutputState) -> Option<LiveDisabledReason> {
+    match output {
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOff => Option.None,
+        prophesee_capture.safety.WavegenOutputState.Unknown => Option.Some(LiveDisabledReason.SafetyUnknown),
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOn => Option.Some(LiveDisabledReason.SafetyEnergized),
+        prophesee_capture.safety.WavegenOutputState.DisarmPending { generation, trigger } => {
+            Option.Some(LiveDisabledReason.SafetyPending { generation, trigger })
+        }
+        prophesee_capture.safety.WavegenOutputState.Faulted { cause } => {
+            Option.Some(LiveDisabledReason.SafetyFaulted { cause })
+        }
+    }
+}
+
+priv fn live_acquisition_block(acquisition: SourceLifecycle) -> Option<LiveDisabledReason> {
+    match acquisition {
+        SourceLifecycle.Closed => Option.Some(LiveDisabledReason.SourceClosed),
+        SourceLifecycle.Failed { .. } => Option.Some(LiveDisabledReason.SourceNotReady),
+        SourceLifecycle.Camera { readiness, .. } => if readiness is CameraReadiness.Pending {
+            Option.Some(LiveDisabledReason.SourceNotReady)
+        } else {
+            Option.None
+        },
+        SourceLifecycle.Synthetic { .. } => Option.None,
+        SourceLifecycle.Replay { .. } => Option.Some(LiveDisabledReason.SourceReplay)
+    }
+}
+
+pub fn live_start_blocker(gate: LiveRecordingGate) -> Option<LiveDisabledReason> {
+    if gate.mode.is_replay() {
+        return Option.Some(LiveDisabledReason.ReplayMode)
+    }
+    match live_control_block(gate.setup.control) {
+        Option.Some(reason) => return Option.Some(reason),
+        Option.None => ()
+    }
+    match live_destination_block(gate.setup.destination) {
+        Option.Some(reason) => return Option.Some(reason),
+        Option.None => ()
+    }
+    match live_source_block(gate.setup.source, gate.setup) {
+        Option.Some(reason) => return Option.Some(reason),
+        Option.None => ()
+    }
+    if gate.filename.editing {
+        return Option.Some(LiveDisabledReason.FilenameEditPending)
+    }
+    match validate_recording_filename(gate.filename.saved) {
+        .Err(error) => return Option.Some(LiveDisabledReason.Filename(error)),
+        .Ok(_) => ()
+    }
+    match gate.runtime.recording {
+        RecordingLifecycle.Idle { .. } | RecordingLifecycle.Completed { .. } => ()
+        RecordingLifecycle.Preparing { .. } | RecordingLifecycle.Starting { .. } => {
+            return Option.Some(LiveDisabledReason.RecordingPending)
+        }
+        RecordingLifecycle.Recording { .. } => {
+            return Option.Some(LiveDisabledReason.RecordingActive)
+        }
+        RecordingLifecycle.Flushing { .. } => {
+            return Option.Some(LiveDisabledReason.RecordingStopping)
+        }
+        RecordingLifecycle.Failed { fault, .. } => {
+            if !fault.is_retryable() {
+                return Option.Some(LiveDisabledReason.RecordingNotRetryable { fault })
+            }
+        }
+    }
+    match live_acquisition_block(gate.runtime.acquisition) {
+        Option.Some(reason) => return Option.Some(reason),
+        Option.None => ()
+    }
+    match live_safety_block(gate.runtime.safety.output) {
+        Option.Some(reason) => return Option.Some(reason),
+        Option.None => ()
+    }
+    Option.None
+}
+
+pub fn live_recording_control_state(
+    action: LiveRecordingControlAction,
+    gate: LiveRecordingGate,
+) -> LiveActionState {
+    match action {
+        LiveRecordingControlAction.Start => match live_start_blocker(gate) {
+            Option.Some(reason) => LiveActionState.Disabled { reason }
+            Option.None => LiveActionState.Enabled
+        },
+        LiveRecordingControlAction.Stop => {
+            if gate.mode.is_replay() {
+                return LiveActionState.Disabled { reason: LiveDisabledReason.ReplayMode }
+            }
+            match gate.runtime.recording {
+                RecordingLifecycle.Recording { .. } => LiveActionState.Enabled
+                RecordingLifecycle.Preparing { .. } | RecordingLifecycle.Starting { .. } => {
+                    LiveActionState.Disabled { reason: LiveDisabledReason.RecordingPending }
+                }
+                RecordingLifecycle.Flushing { .. } => {
+                    LiveActionState.Disabled { reason: LiveDisabledReason.RecordingStopping }
+                }
+                RecordingLifecycle.Idle { .. }
+                | RecordingLifecycle.Completed { .. }
+                | RecordingLifecycle.Failed { .. } => {
+                    LiveActionState.Disabled { reason: LiveDisabledReason.RecordingNotActive }
+                }
+            }
+        }
+        LiveRecordingControlAction.PlayAgain => {
+            if gate.mode.is_replay() {
+                return LiveActionState.Disabled { reason: LiveDisabledReason.ReplayMode }
+            }
+            match gate.runtime.recording {
+                RecordingLifecycle.Completed { .. } => LiveActionState.Enabled,
+                RecordingLifecycle.Idle { .. }
+                | RecordingLifecycle.Preparing { .. }
+                | RecordingLifecycle.Starting { .. }
+                | RecordingLifecycle.Recording { .. }
+                | RecordingLifecycle.Flushing { .. }
+                | RecordingLifecycle.Failed { .. } => {
+                    LiveActionState.Disabled { reason: LiveDisabledReason.NoCompletedRecording }
+                }
+            }
+        }
+        LiveRecordingControlAction.CancelPreparation => {
+            if gate.mode.is_replay() {
+                return LiveActionState.Disabled { reason: LiveDisabledReason.ReplayMode }
+            }
+            match gate.runtime.recording {
+                RecordingLifecycle.Preparing { .. } => LiveActionState.Enabled,
+                RecordingLifecycle.Idle { .. }
+                | RecordingLifecycle.Starting { .. }
+                | RecordingLifecycle.Recording { .. }
+                | RecordingLifecycle.Flushing { .. }
+                | RecordingLifecycle.Completed { .. }
+                | RecordingLifecycle.Failed { .. } => {
+                    LiveActionState.Disabled { reason: LiveDisabledReason.PreparationNotActive }
+                }
+            }
+        }
+        LiveRecordingControlAction.CalibrateHotPixelsAndRecord => {
+            match live_start_blocker(gate) {
+                Option.Some(reason) => LiveActionState.Disabled { reason }
+                Option.None => if gate.setup.source is SourceSelection.Camera {
+                    LiveActionState.Enabled
+                } else {
+                    LiveActionState.Disabled { reason: LiveDisabledReason.CalibrationNeedsCamera }
+                }
+            }
+        }
+        LiveRecordingControlAction.ReconnectAll => {
+            if gate.mode.is_replay() {
+                return LiveActionState.Disabled { reason: LiveDisabledReason.ReplayMode }
+            }
+            match live_control_block(gate.setup.control) {
+                Option.Some(reason) => LiveActionState.Disabled { reason }
+                Option.None => LiveActionState.Enabled
+            }
+        }
+    }
+}
+
+pub fn live_recording_control_model(
+    action: LiveRecordingControlAction,
+    gate: LiveRecordingGate,
+) -> LiveAction {
+    let state = live_recording_control_state(action, gate)
+    let detail = if state.is_enabled() {
+        live_recording_control_detail(action)
+    } else {
+        state.label()
+    }
+    live_action(
+        live_recording_control_key(action),
+        live_recording_control_label(action),
+        state,
+        detail,
+    )
+}
+
+pub enum LiveRecordingEffect {
+    StartRecording { filename: str, declaration: RecordingDeclaration }
+    StopRecording
+    PlayAgain { filename: str }
+    CancelPreparation { generation: u64 }
+    PrepareRecording { filename: str, plan: CapturePreparationPlan, declaration: RecordingDeclaration }
+    ReconnectAll
+}
+
+pub fn live_recording_effect(
+    action: LiveRecordingControlAction,
+    gate: LiveRecordingGate,
+    declaration: RecordingDeclaration,
+    plan: CapturePreparationPlan,
+) -> Result<LiveRecordingEffect, LiveDisabledReason> {
+    let state = live_recording_control_state(action, gate)
+    match state.reason() {
+        Option.Some(reason) => return .Err(reason),
+        Option.None => ()
+    }
+    let filename = match validate_recording_filename(gate.filename.saved) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(LiveDisabledReason.Filename(error))
+    }
+    match action {
+        LiveRecordingControlAction.Start => .Ok(LiveRecordingEffect.StartRecording {
+            filename
+            declaration
+        }),
+        LiveRecordingControlAction.Stop => .Ok(LiveRecordingEffect.StopRecording),
+        LiveRecordingControlAction.PlayAgain => .Ok(LiveRecordingEffect.PlayAgain { filename }),
+        LiveRecordingControlAction.CancelPreparation => match gate.runtime.recording {
+            RecordingLifecycle.Preparing { generation, .. } => {
+                .Ok(LiveRecordingEffect.CancelPreparation { generation })
+            }
+            _ => .Err(LiveDisabledReason.PreparationNotActive),
+        },
+        LiveRecordingControlAction.CalibrateHotPixelsAndRecord => {
+            let effective_plan = CapturePreparationPlan {
+                calibrate_hot_pixels: true
+                darken_displays: plan.darken_displays
+                arm_bench: plan.arm_bench
+            }
+            .Ok(LiveRecordingEffect.PrepareRecording {
+                filename
+                plan: effective_plan
+                declaration
+            })
+        }
+        LiveRecordingControlAction.ReconnectAll => .Ok(LiveRecordingEffect.ReconnectAll),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LiveAmplifierToggleAction {
+    None
+    Arm
+    Disarm
+}
+
+@derive(Copy, Eq)
+pub struct LiveAmplifierModel {
+    pub output: prophesee_capture.safety.WavegenOutputState
+    pub can_arm: bool
+}
+
+pub fn live_amplifier_model(
+    output: prophesee_capture.safety.WavegenOutputState,
+    can_arm: bool,
+) -> LiveAmplifierModel {
+    LiveAmplifierModel { output, can_arm }
+}
+
+pub fn LiveAmplifierModel.caption(model: LiveAmplifierModel) -> str {
+    model.output.amplifier_caption().clone()
+}
+
+pub fn LiveAmplifierModel.checked(model: LiveAmplifierModel) -> bool {
+    model.output.is_confirmed_on()
+}
+
+pub fn LiveAmplifierModel.requires_hazard_style(model: LiveAmplifierModel) -> bool {
+    !model.output.is_confirmed_off()
+}
+
+pub fn LiveAmplifierModel.tone(model: LiveAmplifierModel) -> LiveTone {
+    match model.output {
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOff => LiveTone.Ok
+        prophesee_capture.safety.WavegenOutputState.Unknown
+        | prophesee_capture.safety.WavegenOutputState.DisarmPending { .. } => LiveTone.Warning
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOn => LiveTone.Hazard
+        prophesee_capture.safety.WavegenOutputState.Faulted { .. } => LiveTone.Danger
+    }
+}
+
+pub fn LiveAmplifierModel.toggle_state(model: LiveAmplifierModel) -> LiveActionState {
+    match model.output {
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOn => LiveActionState.Enabled,
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOff => if model.can_arm {
+            LiveActionState.Enabled
+        } else {
+            LiveActionState.Disabled { reason: LiveDisabledReason.SafetyUnknown }
+        },
+        prophesee_capture.safety.WavegenOutputState.Unknown => {
+            LiveActionState.Disabled { reason: LiveDisabledReason.SafetyUnknown }
+        }
+        prophesee_capture.safety.WavegenOutputState.DisarmPending { generation, trigger } => {
+            LiveActionState.Disabled {
+                reason: LiveDisabledReason.SafetyPending { generation, trigger }
+            }
+        }
+        prophesee_capture.safety.WavegenOutputState.Faulted { cause } => {
+            LiveActionState.Disabled {
+                reason: LiveDisabledReason.SafetyFaulted { cause }
+            }
+        }
+    }
+}
+
+pub fn LiveAmplifierModel.toggle_action(model: LiveAmplifierModel) -> LiveAmplifierToggleAction {
+    match model.output {
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOn => LiveAmplifierToggleAction.Disarm,
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOff => if model.can_arm {
+            LiveAmplifierToggleAction.Arm
+        } else {
+            LiveAmplifierToggleAction.None
+        },
+        prophesee_capture.safety.WavegenOutputState.Unknown
+        | prophesee_capture.safety.WavegenOutputState.DisarmPending { .. }
+        | prophesee_capture.safety.WavegenOutputState.Faulted { .. } => LiveAmplifierToggleAction.None
+    }
+}
+
+pub fn live_disarm_action(output: prophesee_capture.safety.WavegenOutputState) -> LiveAction {
+    let caption = output.amplifier_caption()
+    let key = "bench-disarm-shaker"
+    if output.is_confirmed_off() {
+        live_action(
+            key,
+            "Disarm Shaker",
+            LiveActionState.Enabled,
+            "${caption} · Arming remains guarded by confirmed readback.",
+        )
+    } else {
+        live_action(
+            key,
+            "Disarm Shaker",
+            LiveActionState.Enabled,
+            "${caption} · Sends OUTPut OFF and sync off, then verifies readback.",
+        )
+    }
+}
+
+pub fn live_amplifier_operator_toggle(model: LiveAmplifierModel) -> LiveAction {
+    let detail = match model.output {
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOn => {
+            "Shaker output is confirmed on; turning this off requests verified disarm.".clone()
+        }
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOff => if model.can_arm {
+            "Arming requires envelope, load and voltage-limit readback.".clone()
+        } else {
+            "Arming is blocked until the safety envelope and readbacks are confirmed.".clone()
+        },
+        prophesee_capture.safety.WavegenOutputState.Unknown => {
+            "Shaker output is unknown; verify the amplifier physically.".clone()
+        }
+        prophesee_capture.safety.WavegenOutputState.DisarmPending { .. } => {
+            "Disarm is pending; output stays unknown until readback confirms off.".clone()
+        }
+        prophesee_capture.safety.WavegenOutputState.Faulted { .. } => {
+            "Disarm fault latched; verify the amplifier physically.".clone()
+        }
+    }
+    live_action(
+        "recording-amplifier-toggle",
+        "Amplifier Output",
+        model.toggle_state(),
+        detail,
+    )
+}
+
+@derive(Copy, Eq)
+pub enum LiveOperatorToggle {
+    AutoSetupBench
+    AutoConnectCamera
+    PrecalibrateHotPixels
+    ConfigureWavegen
+    ConfigureScope
+    DarkenDisplays
+    VoiceCommands
+}
+
+pub fn live_operator_toggles() -> [LiveOperatorToggle; 7] {
+    [
+        LiveOperatorToggle.AutoSetupBench,
+        LiveOperatorToggle.AutoConnectCamera,
+        LiveOperatorToggle.PrecalibrateHotPixels,
+        LiveOperatorToggle.ConfigureWavegen,
+        LiveOperatorToggle.ConfigureScope,
+        LiveOperatorToggle.DarkenDisplays,
+        LiveOperatorToggle.VoiceCommands,
+    ]
+}
+
+pub fn live_operator_toggle_key(toggle: LiveOperatorToggle) -> str {
+    match toggle {
+        LiveOperatorToggle.AutoSetupBench => "setup-toggle-auto-setup-bench".clone()
+        LiveOperatorToggle.AutoConnectCamera => "setup-toggle-auto-connect-camera".clone()
+        LiveOperatorToggle.PrecalibrateHotPixels => "setup-toggle-auto-calibrate-hot-pixels".clone()
+        LiveOperatorToggle.ConfigureWavegen => "live-toggle-auto-setup-wavegen".clone()
+        LiveOperatorToggle.ConfigureScope => "live-toggle-auto-setup-scope".clone()
+        LiveOperatorToggle.DarkenDisplays => "setup-toggle-darken-displays".clone()
+        LiveOperatorToggle.VoiceCommands => "settings-voice-commands-toggle".clone()
+    }
+}
+
+pub fn live_operator_toggle_label(toggle: LiveOperatorToggle) -> str {
+    match toggle {
+        LiveOperatorToggle.AutoSetupBench => "Auto-setup bench".clone()
+        LiveOperatorToggle.AutoConnectCamera => "Auto-connect camera on launch".clone()
+        LiveOperatorToggle.PrecalibrateHotPixels => "Pre-calibrate hot pixels".clone()
+        LiveOperatorToggle.ConfigureWavegen => "Auto-setup waveform generator".clone()
+        LiveOperatorToggle.ConfigureScope => "Auto-setup oscilloscope".clone()
+        LiveOperatorToggle.DarkenDisplays => "Darken bench displays".clone()
+        LiveOperatorToggle.VoiceCommands => "Voice commands".clone()
+    }
+}
+
+pub fn live_operator_toggle_checked(settings: Settings, toggle: LiveOperatorToggle) -> bool {
+    match toggle {
+        LiveOperatorToggle.AutoSetupBench => settings.auto_setup_bench
+        LiveOperatorToggle.AutoConnectCamera => settings.auto_setup_camera_connect
+        LiveOperatorToggle.PrecalibrateHotPixels => settings.auto_setup_hot_pixel_calibration
+        LiveOperatorToggle.ConfigureWavegen => settings.auto_setup_wavegen
+        LiveOperatorToggle.ConfigureScope => settings.auto_setup_scope
+        LiveOperatorToggle.DarkenDisplays => settings.darken_bench_displays
+        LiveOperatorToggle.VoiceCommands => settings.voice_commands
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LiveVoiceEngineState {
+    Unknown
+    Unavailable { reason: LiveVoiceUnavailableReason }
+    Ready { listening: bool }
+}
+
+pub enum LiveToggleError {
+    VoiceUnavailable { reason: LiveVoiceUnavailableReason }
+    Settings { source: SettingsError }
+}
+
+pub fn LiveToggleError.label(error: LiveToggleError) -> str {
+    match error {
+        LiveToggleError.VoiceUnavailable { reason } => reason.label()
+        LiveToggleError.Settings { source } => settings_error_detail(source)
+    }
+}
+
+pub fn LiveToggleError.message(error: LiveToggleError) -> str {
+    match error {
+        LiveToggleError.VoiceUnavailable { reason } => reason.remedy()
+        LiveToggleError.Settings { source } => settings_error_detail(source)
+    }
+}
+
+priv fn live_toggle_edit(toggle: LiveOperatorToggle, value: bool) -> SettingsEdit {
+    match toggle {
+        LiveOperatorToggle.AutoSetupBench => SettingsEdit.SetAutoSetupBench(value)
+        LiveOperatorToggle.AutoConnectCamera => SettingsEdit.SetAutoSetupCameraConnect(value)
+        LiveOperatorToggle.PrecalibrateHotPixels => SettingsEdit.SetAutoSetupHotPixelCalibration(value)
+        LiveOperatorToggle.ConfigureWavegen => SettingsEdit.SetAutoSetupWavegen(value)
+        LiveOperatorToggle.ConfigureScope => SettingsEdit.SetAutoSetupScope(value)
+        LiveOperatorToggle.DarkenDisplays => SettingsEdit.SetDarkenBenchDisplays(value)
+        LiveOperatorToggle.VoiceCommands => SettingsEdit.SetVoiceCommands(value)
+    }
+}
+
+pub fn live_apply_toggle(
+    settings: Settings,
+    toggle: LiveOperatorToggle,
+    value: bool,
+    voice_engine: LiveVoiceEngineState,
+) -> Result<Settings, LiveToggleError> {
+    if toggle is LiveOperatorToggle.VoiceCommands && value {
+        match voice_engine {
+            LiveVoiceEngineState.Ready { .. } => ()
+            LiveVoiceEngineState.Unknown => {
+                return .Err(LiveToggleError.VoiceUnavailable {
+                    reason: LiveVoiceUnavailableReason.EngineUnavailable
+                })
+            }
+            LiveVoiceEngineState.Unavailable { reason } => {
+                return .Err(LiveToggleError.VoiceUnavailable { reason })
+            }
+        }
+    }
+    let edit = live_toggle_edit(toggle, value)
+    let next = try {
+        settings.apply(edit)?
+    } catch {
+        source => return .Err(LiveToggleError.Settings { source })
+    }
+    .Ok(next)
+}
+
+@derive(Eq)
+pub struct LiveToggleModel {
+    pub toggle: LiveOperatorToggle
+    pub key: str
+    pub label: str
+    pub checked: bool
+    pub state: LiveActionState
+    pub detail: str
+}
+
+priv fn live_toggle_state(
+    toggle: LiveOperatorToggle,
+    settings: Settings,
+    voice_engine: LiveVoiceEngineState,
+) -> LiveActionState {
+    if toggle is LiveOperatorToggle.VoiceCommands {
+        let checked = settings.voice_commands
+        match voice_engine {
+            LiveVoiceEngineState.Ready { .. } => LiveActionState.Enabled
+            LiveVoiceEngineState.Unavailable { reason } => if checked {
+                LiveActionState.Enabled
+            } else {
+                LiveActionState.Disabled {
+                    reason: LiveDisabledReason.VoiceUnavailable { reason }
+                }
+            },
+            LiveVoiceEngineState.Unknown => if checked {
+                LiveActionState.Enabled
+            } else {
+                LiveActionState.Disabled {
+                    reason: LiveDisabledReason.VoiceUnavailable {
+                        reason: LiveVoiceUnavailableReason.EngineUnavailable
+                    }
+                }
+            }
+        }
+    } else {
+        LiveActionState.Enabled
+    }
+}
+
+pub fn live_toggle_model(
+    toggle: LiveOperatorToggle,
+    settings: Settings,
+    voice_engine: LiveVoiceEngineState,
+) -> LiveToggleModel {
+    let checked = live_operator_toggle_checked(settings, toggle)
+    let state = live_toggle_state(toggle, settings, voice_engine)
+    let detail = match toggle {
+        LiveOperatorToggle.AutoSetupBench => "Prepare configured bench instruments automatically.".clone()
+        LiveOperatorToggle.AutoConnectCamera => "Connect the camera automatically on launch.".clone()
+        LiveOperatorToggle.PrecalibrateHotPixels => "Calibrate hot pixels before recording.".clone()
+        LiveOperatorToggle.ConfigureWavegen => "Apply the waveform generator preset automatically.".clone()
+        LiveOperatorToggle.ConfigureScope => "Apply the oscilloscope preset automatically.".clone()
+        LiveOperatorToggle.DarkenDisplays => "Darken bench instrument front panels during recordings.".clone()
+        LiveOperatorToggle.VoiceCommands => "Enable configured voice phrases for supported commands.".clone()
+    }
+    LiveToggleModel {
+        toggle
+        key: live_operator_toggle_key(toggle)
+        label: live_operator_toggle_label(toggle)
+        checked
+        state
+        detail
+    }
+}
+
+pub fn live_toggle_models(
+    settings: Settings,
+    voice_engine: LiveVoiceEngineState,
+) -> Vec<LiveToggleModel> {
+    let models: Vec<LiveToggleModel> = []
+    for toggle in live_operator_toggles() {
+        models.push(live_toggle_model(toggle, settings, voice_engine))
+    }
+    models
+}
+
+@derive(Eq)
+pub struct LiveFolderModel {
+    pub path_label: str
+    pub explanation: str
+    pub choose: LiveAction
+    pub open: LiveAction
+    pub read_only_note: str
+}
+
+pub fn live_folder_model(mode: LiveSurfaceMode, destination: DestinationFolder) -> LiveFolderModel {
+    let path_label = destination.display()
+    if mode.is_replay() {
+        return LiveFolderModel {
+            path_label
+            explanation: "Replay is read-only; no new recording file is written.".clone()
+            choose: live_action(
+                "setup-choose-destination",
+                "Choose Destination Folder",
+                LiveActionState.Disabled { reason: LiveDisabledReason.ReplayMode },
+                "Destination changes are available in the live workspace.",
+            )
+            open: live_action(
+                "setup-open-destination",
+                "Open Destination Folder",
+                LiveActionState.Disabled { reason: LiveDisabledReason.ReplayMode },
+                "Replay never writes recording files.",
+            )
+            read_only_note: LIVE_REPLAY_FILE_NOTE.clone()
+        }
+    }
+    let choose_state = LiveActionState.Enabled
+    let open_state = match destination {
+        DestinationFolder.Configured { path } => if path.trim().len() > 0u64 {
+            LiveActionState.Enabled
+        } else {
+            LiveActionState.Disabled { reason: LiveDisabledReason.DestinationNotConfigured }
+        },
+        DestinationFolder.Unknown => {
+            LiveActionState.Disabled { reason: LiveDisabledReason.DestinationNotConfigured }
+        }
+        DestinationFolder.Unavailable { reason } => {
+            LiveActionState.Disabled { reason: LiveDisabledReason.Rail(reason) }
+        }
+    }
+    let explanation = if destination.is_configured() {
+        "New raw MCAP recordings are written to this destination folder.".clone()
+    } else {
+        "Choose a destination folder before starting a recording.".clone()
+    }
+    LiveFolderModel {
+        path_label
+        explanation
+        choose: live_action(
+            "setup-choose-destination",
+            "Choose Destination Folder",
+            choose_state,
+            "Select where new raw MCAP recordings are written.",
+        )
+        open: live_action(
+            "setup-open-destination",
+            "Open Destination Folder",
+            open_state,
+            "Open the configured destination folder in Finder.",
+        )
+        read_only_note: LIVE_REPLAY_FILE_NOTE.clone()
+    }
+}
+
+pub fn live_tone_from_interactive(tone: InteractiveTone) -> LiveTone {
+    match tone {
+        InteractiveTone.Normal => LiveTone.Neutral
+        InteractiveTone.Muted => LiveTone.Neutral
+        InteractiveTone.Brand => LiveTone.Neutral
+        InteractiveTone.Warning => LiveTone.Warning
+        InteractiveTone.Danger => LiveTone.Danger
+        InteractiveTone.Ok => LiveTone.Ok
+    }
+}
+
+@derive(Eq)
+pub struct LiveRecordingNotesModel {
+    pub notes_text: str
+    pub notes_display: str
+    pub status_label: str
+    pub status_detail: str
+    pub status_tone: LiveTone
+    pub save: LiveAction
+    pub revert: LiveAction
+}
+
+pub fn live_recording_notes_model(context: InteractiveContextState) -> LiveRecordingNotesModel {
+    let notes_text = interactive_recording_notes_text(context.draft.notes.clone())
+    let notes_display = interactive_recording_notes_label(context.draft.notes.clone())
+    let status = context.status
+    let status_label = status.label()
+    let status_detail = status.message()
+    let status_tone = live_tone_from_interactive(status.tone())
+    let save_state = match status {
+        InteractiveContextStatus.Dirty | InteractiveContextStatus.Rejected { .. } => LiveActionState.Enabled,
+        InteractiveContextStatus.Applying => {
+            LiveActionState.Disabled { reason: LiveDisabledReason.ContextApplying }
+        }
+        InteractiveContextStatus.Clean | InteractiveContextStatus.Confirmed => {
+            LiveActionState.Disabled { reason: LiveDisabledReason.NoPendingChanges }
+        }
+    }
+    let revert_state = save_state
+    LiveRecordingNotesModel {
+        notes_text
+        notes_display
+        status_label
+        status_detail
+        status_tone
+        save: live_action(
+            "recording-notes-save",
+            "Save Context",
+            save_state,
+            "Save recording context for the next recording.",
+        )
+        revert: live_action(
+            "recording-notes-revert",
+            "Revert",
+            revert_state,
+            "Discard unsaved context edits.",
+        )
+    }
+}
+
+pub fn live_recording_notes_edit(
+    context: InteractiveContextState,
+    text: str,
+) -> (InteractiveContextState, InteractiveEffect) {
+    let working = context.clone()
+    let effect = working.update(InteractiveContextMsg.SetNotes(text.clone()))
+    (working, effect)
+}
+
+pub fn live_recording_notes_save(
+    context: InteractiveContextState,
+) -> Result<(InteractiveContextState, InteractiveEffect), LiveDisabledReason> {
+    let model = live_recording_notes_model(context.clone())
+    match model.save.state.reason() {
+        Option.Some(reason) => .Err(reason)
+        Option.None => {
+            let working = context.clone()
+            let effect = working.update(InteractiveContextMsg.Save)
+            .Ok((working, effect))
+        }
+    }
+}
+
+pub fn live_recording_notes_revert(
+    context: InteractiveContextState,
+) -> Result<(InteractiveContextState, InteractiveEffect), LiveDisabledReason> {
+    let model = live_recording_notes_model(context.clone())
+    match model.revert.state.reason() {
+        Option.Some(reason) => .Err(reason)
+        Option.None => {
+            let working = context.clone()
+            let effect = working.update(InteractiveContextMsg.Revert)
+            .Ok((working, effect))
+        }
+    }
+}
+
+@derive(Eq)
+pub struct LiveBenchPresetModel {
+    pub key: str
+    pub title: str
+    pub rows: Vec<LiveValueRow>
+    pub apply: LiveAction
+}
+
+pub fn live_bench_preset_model(
+    mode: LiveSurfaceMode,
+    settings: Settings,
+    _setup: SetupSnapshot,
+    bench: BenchSnapshot,
+) -> LiveBenchPresetModel {
+    let preset = settings.bench_preset.clone()
+    let preset_validation = preset.clone()
+    let preset_error: Option<BenchPresetError> = try {
+        preset_validation.validate()?
+        Option.None
+    } catch {
+        error => Option.Some(error)
+    }
+    let state = match preset_error {
+        Option.Some(error) => LiveActionState.Disabled {
+            reason: LiveDisabledReason.BenchPreset { error }
+        },
+        Option.None => if mode.is_replay() {
+            LiveActionState.Disabled { reason: LiveDisabledReason.ReplayMode }
+        } else {
+            match live_bench_control_block(bench.control) {
+                Option.Some(reason) => LiveActionState.Disabled { reason }
+                Option.None => match live_device_block(bench.wavegen, HardwareDomain.WaveformGenerator) {
+                    Option.Some(reason) => LiveActionState.Disabled { reason }
+                    Option.None => match live_device_block(bench.scope, HardwareDomain.Oscilloscope) {
+                        Option.Some(reason) => LiveActionState.Disabled { reason }
+                        Option.None => LiveActionState.Enabled
+                    }
+                }
+            }
+        }
+    }
+    let rows: Vec<LiveValueRow> = []
+    let wavegen = preset.wavegen.clone()
+    let scope = preset.scope.clone()
+    rows.push(live_value_row(
+        "bench-preset-wavegen-waveform",
+        "Waveform",
+        wavegen.waveform.label(),
+        true,
+        LiveTone.Neutral,
+    ))
+    rows.push(live_value_row(
+        "bench-preset-wavegen-frequency",
+        "Frequency",
+        live_unit_value(wavegen.frequency_hz, "Hz"),
+        std.f64.is_finite(wavegen.frequency_hz),
+        LiveTone.Neutral,
+    ))
+    rows.push(live_value_row(
+        "bench-preset-wavegen-amplitude",
+        "Amplitude",
+        live_unit_value(wavegen.amplitude_vpp, "Vpp"),
+        std.f64.is_finite(wavegen.amplitude_vpp),
+        LiveTone.Neutral,
+    ))
+    rows.push(live_value_row(
+        "bench-preset-wavegen-offset",
+        "Offset",
+        live_unit_value(wavegen.offset_v, "V"),
+        std.f64.is_finite(wavegen.offset_v),
+        LiveTone.Neutral,
+    ))
+    rows.push(live_value_row(
+        "bench-preset-wavegen-phase",
+        "Phase",
+        live_unit_value(wavegen.phase_deg, "deg"),
+        std.f64.is_finite(wavegen.phase_deg),
+        LiveTone.Neutral,
+    ))
+    rows.push(live_value_row(
+        "bench-preset-wavegen-sync",
+        "Sync",
+        if wavegen.sync { "On".clone() } else { "Off".clone() },
+        true,
+        LiveTone.Neutral,
+    ))
+    rows.push(live_value_row(
+        "bench-preset-scope-scale",
+        "CH4 scale",
+        live_unit_value(scope.ch4_scale_v_per_div, "V/div"),
+        std.f64.is_finite(scope.ch4_scale_v_per_div),
+        LiveTone.Neutral,
+    ))
+    rows.push(live_value_row(
+        "bench-preset-scope-timebase",
+        "Timebase",
+        live_unit_value(scope.timebase_scale_s_per_div, "s/div"),
+        std.f64.is_finite(scope.timebase_scale_s_per_div),
+        LiveTone.Neutral,
+    ))
+    LiveBenchPresetModel {
+        key: "bench-preset".clone()
+        title: "Bench Preset".clone()
+        rows
+        apply: live_action(
+            "bench-preset-apply",
+            "Apply Bench Preset",
+            state,
+            "Program the waveform generator and oscilloscope presets and verify readback.",
+        )
+    }
+}
+
+pub fn live_apply_bench_preset(
+    settings: Settings,
+    preset: BenchPreset,
+) -> Result<Settings, LiveToggleError> {
+    let next = try {
+        settings.apply(SettingsEdit.SetBenchPreset(preset.clone()))?
+    } catch {
+        source => return .Err(LiveToggleError.Settings { source })
+    }
+    .Ok(next)
+}
+
+@derive(Eq)
+pub struct LiveVoiceModel {
+    pub engine: LiveVoiceEngineState
+    pub setting_enabled: bool
+    pub status_label: str
+    pub status_detail: str
+    pub status_tone: LiveTone
+    pub toggle: LiveToggleModel
+}
+
+pub fn live_voice_model(
+    settings: Settings,
+    engine: LiveVoiceEngineState,
+) -> LiveVoiceModel {
+    let setting_enabled = settings.voice_commands
+    let status_label = match engine {
+        LiveVoiceEngineState.Unknown => "Voice: Unknown".clone()
+        LiveVoiceEngineState.Unavailable { .. } => "Voice: Unavailable".clone()
+        LiveVoiceEngineState.Ready { listening: true } => if setting_enabled {
+            "Voice: Listening".clone()
+        } else {
+            "Voice: Off".clone()
+        }
+        LiveVoiceEngineState.Ready { listening: false } => if setting_enabled {
+            "Voice: Ready".clone()
+        } else {
+            "Voice: Off".clone()
+        }
+    }
+    let status_detail = match engine {
+        LiveVoiceEngineState.Unknown => "Voice control status is unknown; no phrase is assumed active.".clone()
+        LiveVoiceEngineState.Unavailable { reason } => reason.label().clone()
+        LiveVoiceEngineState.Ready { listening: true } => if setting_enabled {
+            "Voice phrases are available to the command router.".clone()
+        } else {
+            "Voice commands are disabled in settings.".clone()
+        }
+        LiveVoiceEngineState.Ready { listening: false } => if setting_enabled {
+            "Voice commands are enabled; the engine is not listening yet.".clone()
+        } else {
+            "Voice commands are disabled in settings.".clone()
+        }
+    }
+    let status_tone = match engine {
+        LiveVoiceEngineState.Unknown => LiveTone.Warning
+        LiveVoiceEngineState.Unavailable { .. } => LiveTone.Warning
+        LiveVoiceEngineState.Ready { listening: true } => if setting_enabled { LiveTone.Ok } else { LiveTone.Neutral }
+        LiveVoiceEngineState.Ready { listening: false } => LiveTone.Neutral
+    }
+    let toggle = live_toggle_model(LiveOperatorToggle.VoiceCommands, settings, engine)
+    LiveVoiceModel {
+        engine
+        setting_enabled
+        status_label
+        status_detail
+        status_tone
+        toggle
+    }
+}
+
+pub fn live_voice_toggle_request(model: LiveVoiceModel) -> Result<bool, LiveToggleError> {
+    match model.toggle.state.reason() {
+        Option.Some(reason) => match reason {
+            LiveDisabledReason.VoiceUnavailable { reason: voice_reason } => {
+                .Err(LiveToggleError.VoiceUnavailable { reason: voice_reason })
+            }
+            _ => .Err(LiveToggleError.VoiceUnavailable {
+                reason: LiveVoiceUnavailableReason.EngineUnavailable
+            })
+        },
+        Option.None => .Ok(!model.setting_enabled)
+    }
+}
+
+@derive(Eq)
+pub struct LiveTelemetryRow {
+    pub key: str
+    pub label: str
+    pub value: str
+    pub known: bool
+    pub tone: LiveTone
+}
+
+@derive(Eq)
+pub struct LiveTelemetryModel {
+    pub summary: str
+    pub tone: LiveTone
+    pub details: Vec<LiveTelemetryRow>
+}
+
+pub fn live_source_status_label(acquisition: SourceLifecycle) -> str {
+    match acquisition {
+        SourceLifecycle.Closed => "Closed".clone()
+        SourceLifecycle.Camera { readiness, .. } => match readiness {
+            CameraReadiness.Pending => "Camera (starting)".clone()
+            CameraReadiness.Ready => "Camera".clone()
+        }
+        SourceLifecycle.Synthetic { .. } => "Test source".clone()
+        SourceLifecycle.Replay { .. } => "Replay".clone()
+        SourceLifecycle.Failed { source, failure, .. } => {
+            "Failed: ${source.label()} · ${live_source_fault_label(failure)}"
+        }
+    }
+}
+
+pub fn live_source_fault_label(fault: SourceFault) -> str {
+    match fault {
+        SourceFault.CameraUnavailable => "Camera unavailable"
+        SourceFault.CameraBusy => "Camera busy"
+        SourceFault.CameraPermission => "Camera permission denied"
+        SourceFault.CameraCommunication => "Camera communication failed"
+        SourceFault.CameraUnsupported => "Camera unsupported"
+        SourceFault.CameraOpenFailure => "Camera open failed"
+        SourceFault.CameraConfiguration => "Camera configuration failed"
+        SourceFault.Protocol => "Protocol error"
+        SourceFault.WorkerExited => "Worker exited"
+        SourceFault.ReplayUnavailable => "Replay unavailable"
+    }
+}
+
+pub fn live_preview_status_label(preview: PreviewLifecycle) -> str {
+    match preview {
+        PreviewLifecycle.Stopped => "Stopped".clone()
+        PreviewLifecycle.Running => "Running".clone()
+        PreviewLifecycle.Paused => "Paused".clone()
+        PreviewLifecycle.Failed { failure } => match failure {
+            PreviewFault.Initialization => "Failed: Initialization".clone()
+            PreviewFault.Settings => "Failed: Settings".clone()
+            PreviewFault.Frame => "Failed: Frame".clone()
+            PreviewFault.SourceLost => "Failed: Source lost".clone()
+            PreviewFault.Worker => "Failed: Worker".clone()
+        }
+    }
+}
+
+pub fn live_telemetry_model(
+    mode: LiveSurfaceMode,
+    runtime: Runtime,
+    event_metrics: LiveEventMetrics,
+    piezo_metrics: LivePiezoMetrics,
+    rerun: LiveRerunModel,
+) -> LiveTelemetryModel {
+    let details: Vec<LiveTelemetryRow> = []
+    let source_label = live_source_status_label(runtime.acquisition)
+    details.push(LiveTelemetryRow {
+        key: "telemetry-source".clone()
+        label: "Source".clone()
+        value: source_label.clone()
+        known: runtime.acquisition.is_open()
+        tone: if runtime.acquisition.is_open() { LiveTone.Ok } else { LiveTone.Neutral }
+    })
+    let preview_label = live_preview_status_label(runtime.preview)
+    details.push(LiveTelemetryRow {
+        key: "telemetry-preview".clone()
+        label: "Preview".clone()
+        value: preview_label.clone()
+        known: runtime.preview.is_visible()
+        tone: if runtime.preview is PreviewLifecycle.Failed { .. } { LiveTone.Danger } else if runtime.preview is PreviewLifecycle.Running { LiveTone.Ok } else { LiveTone.Neutral }
+    })
+    let recording = live_recording_status(runtime.recording)
+    details.push(LiveTelemetryRow {
+        key: "telemetry-recording".clone()
+        label: "Recording".clone()
+        value: recording.label()
+        known: true
+        tone: recording.tone()
+    })
+    let shaker = runtime.safety.output
+    details.push(LiveTelemetryRow {
+        key: "telemetry-shaker".clone()
+        label: "Shaker output".clone()
+        value: shaker.amplifier_caption().clone()
+        known: shaker.is_confirmed_off() || shaker.is_confirmed_on()
+        tone: match shaker {
+            prophesee_capture.safety.WavegenOutputState.ConfirmedOff => LiveTone.Ok
+            prophesee_capture.safety.WavegenOutputState.Unknown => LiveTone.Warning
+            prophesee_capture.safety.WavegenOutputState.ConfirmedOn => LiveTone.Hazard
+            prophesee_capture.safety.WavegenOutputState.DisarmPending { .. } => LiveTone.Warning
+            prophesee_capture.safety.WavegenOutputState.Faulted { .. } => LiveTone.Danger
+        }
+    })
+    let events_known = match event_metrics.total_count() {
+        Option.Some(_) => true
+        Option.None => false
+    }
+    details.push(LiveTelemetryRow {
+        key: "telemetry-events".clone()
+        label: "Events".clone()
+        value: event_metrics.summary()
+        known: events_known
+        tone: event_metrics.tone()
+    })
+    details.push(LiveTelemetryRow {
+        key: "telemetry-event-rate".clone()
+        label: "Event rate".clone()
+        value: match event_metrics {
+            LiveEventMetrics.Measured { rate_hz, .. } => live_limit_text(rate_hz, "ev/s")
+            _ => "Unknown".clone()
+        }
+        known: match event_metrics {
+            LiveEventMetrics.Measured { rate_hz, .. } => live_limit_known(rate_hz)
+            _ => false
+        }
+        tone: LiveTone.Neutral
+    })
+    let piezo_known = match piezo_metrics {
+        LivePiezoMetrics.Measured { .. } | LivePiezoMetrics.Empty { .. } => true,
+        LivePiezoMetrics.Unknown | LivePiezoMetrics.Unavailable { .. } => false
+    }
+    details.push(LiveTelemetryRow {
+        key: "telemetry-piezo".clone()
+        label: "Piezo".clone()
+        value: piezo_metrics.summary()
+        known: piezo_known
+        tone: piezo_metrics.tone()
+    })
+    details.push(LiveTelemetryRow {
+        key: "telemetry-rerun".clone()
+        label: "Rerun".clone()
+        value: rerun.status_label()
+        known: match rerun.status_tone() {
+            LiveTone.Ok | LiveTone.Neutral => true
+            LiveTone.Warning | LiveTone.Danger | LiveTone.Hazard => false
+        }
+        tone: rerun.status_tone()
+    })
+    let summary = "${recording.label()} · ${preview_label} · ${mode.label()}"
+    LiveTelemetryModel {
+        summary
+        tone: recording.tone()
+        details
+    }
+}
+
+pub fn LiveTelemetryModel.row(model: LiveTelemetryModel, key: str) -> Option<LiveTelemetryRow> {
+    for index in 0..model.details.len() {
+        match model.details.get_cloned(index) {
+            Option.Some(row) => if row.key == key {
+                return Option.Some(row)
+            }
+            Option.None => ()
+        }
+    }
+    Option.None
+}
+
+@derive(Eq)
+pub struct LiveStatusModel {
+    pub source_label: str
+    pub preview_label: str
+    pub recording_label: str
+    pub shaker_caption: str
+    pub rerun_label: str
+    pub voice_label: str
+    pub telemetry_summary: str
+    pub tone: LiveTone
+}
+
+pub fn live_status_model(
+    mode: LiveSurfaceMode,
+    runtime: Runtime,
+    event_metrics: LiveEventMetrics,
+    piezo_metrics: LivePiezoMetrics,
+    rerun: LiveRerunModel,
+    voice: LiveVoiceModel,
+) -> LiveStatusModel {
+    let recording = live_recording_status(runtime.recording)
+    let telemetry = live_telemetry_model(mode, runtime, event_metrics, piezo_metrics, rerun)
+    LiveStatusModel {
+        source_label: live_source_status_label(runtime.acquisition)
+        preview_label: live_preview_status_label(runtime.preview)
+        recording_label: recording.label()
+        shaker_caption: runtime.safety.output.amplifier_caption().clone()
+        rerun_label: rerun.status_label()
+        voice_label: voice.status_label.clone()
+        telemetry_summary: telemetry.summary.clone()
+        tone: recording.tone()
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LivePreviewConnection {
+    Unknown
+    Disconnected
+    Connecting { source: Source }
+    Ready { source: Source }
+    Running { source: Source }
+    Paused { source: Source }
+    Failed { failure: PreviewFault }
+    SourceFailed { source: Source, fault: SourceFault }
+}
+
+pub fn LivePreviewConnection.label(connection: LivePreviewConnection) -> str {
+    match connection {
+        LivePreviewConnection.Unknown => "Preview state unknown".clone()
+        LivePreviewConnection.Disconnected => "Not connected".clone()
+        LivePreviewConnection.Connecting { source } => "Connecting ${source.label()}…".clone()
+        LivePreviewConnection.Ready { source } => "${source.label()} ready".clone()
+        LivePreviewConnection.Running { source } => "${source.label()} preview running".clone()
+        LivePreviewConnection.Paused { source } => "${source.label()} preview paused".clone()
+        LivePreviewConnection.Failed { failure } => "Preview failed: ${live_preview_fault_label(failure)}"
+        LivePreviewConnection.SourceFailed { source, fault } => {
+            "${source.label()} source failed: ${live_source_fault_label(fault)}"
+        }
+    }
+}
+
+pub fn LivePreviewConnection.detail(connection: LivePreviewConnection) -> str {
+    match connection {
+        LivePreviewConnection.Unknown => "Preview connection has not been established.".clone()
+        LivePreviewConnection.Disconnected => "No source is open; preview is not connected.".clone()
+        LivePreviewConnection.Connecting { .. } => "Waiting for the source to become ready.".clone()
+        LivePreviewConnection.Ready { .. } => "Source is connected; preview can start without creating a file.".clone()
+        LivePreviewConnection.Running { .. } => "Preview is receiving frames; recording is independent.".clone()
+        LivePreviewConnection.Paused { .. } => "Preview rendering is paused; recording continues independently.".clone()
+        LivePreviewConnection.Failed { failure } => "Preview error: ${live_preview_fault_label(failure)}. Recording evidence is independent."
+        LivePreviewConnection.SourceFailed { source, fault } => {
+            "${source.label()} failed: ${live_source_fault_label(fault)}. Reconnect the source, then retry."
+        }
+    }
+}
+
+pub fn LivePreviewConnection.tone(connection: LivePreviewConnection) -> LiveTone {
+    match connection {
+        LivePreviewConnection.Unknown
+        | LivePreviewConnection.Disconnected => LiveTone.Neutral,
+        LivePreviewConnection.Connecting { .. } => LiveTone.Warning,
+        LivePreviewConnection.Ready { .. }
+        | LivePreviewConnection.Running { .. } => LiveTone.Ok,
+        LivePreviewConnection.Paused { .. } => LiveTone.Warning,
+        LivePreviewConnection.Failed { .. }
+        | LivePreviewConnection.SourceFailed { .. } => LiveTone.Danger,
+    }
+}
+
+pub fn live_preview_fault_label(fault: PreviewFault) -> str {
+    match fault {
+        PreviewFault.Initialization => "Initialization failed"
+        PreviewFault.Settings => "Settings failed"
+        PreviewFault.Frame => "Frame failed"
+        PreviewFault.SourceLost => "Source lost"
+        PreviewFault.Worker => "Worker stopped"
+    }
+}
+
+pub fn live_preview_connection(
+    runtime: Runtime,
+    _setup: SetupSnapshot,
+) -> LivePreviewConnection {
+    match runtime.preview {
+        PreviewLifecycle.Failed { failure } => return LivePreviewConnection.Failed { failure },
+        PreviewLifecycle.Running => match runtime.acquisition.source() {
+            Option.Some(source) => return LivePreviewConnection.Running { source },
+            Option.None => return LivePreviewConnection.Unknown,
+        },
+        PreviewLifecycle.Paused => match runtime.acquisition.source() {
+            Option.Some(source) => return LivePreviewConnection.Paused { source },
+            Option.None => return LivePreviewConnection.Unknown,
+        },
+        PreviewLifecycle.Stopped => ()
+    }
+    match runtime.acquisition {
+        SourceLifecycle.Closed => LivePreviewConnection.Disconnected,
+        SourceLifecycle.Failed { source, failure, .. } => {
+            LivePreviewConnection.SourceFailed { source, fault: failure }
+        }
+        SourceLifecycle.Camera { readiness, .. } => match readiness {
+            CameraReadiness.Pending => LivePreviewConnection.Connecting { source: Source.Camera },
+            CameraReadiness.Ready => LivePreviewConnection.Ready { source: Source.Camera },
+        },
+        SourceLifecycle.Synthetic { .. } => LivePreviewConnection.Ready { source: Source.Synthetic },
+        SourceLifecycle.Replay { .. } => if runtime.replay.is_usable_for_source() {
+            LivePreviewConnection.Ready { source: Source.Replay }
+        } else {
+            LivePreviewConnection.Disconnected
+        },
+    }
+}
+
+@derive(Eq)
+pub struct LiveSetupHardwareStatus {
+    pub domain: HardwareDomain
+    pub title: str
+    pub status: str
+    pub detail: str
+    pub tone: LiveTone
+}
+
+pub fn live_check_tone(check: DeviceCheck) -> LiveTone {
+    match check {
+        DeviceCheck.Ready => LiveTone.Ok
+        DeviceCheck.Unknown => LiveTone.Warning
+        DeviceCheck.Unavailable { .. } => LiveTone.Warning
+    }
+}
+
+pub fn live_device_detail(check: DeviceCheck, _domain: HardwareDomain) -> str {
+    match check {
+        DeviceCheck.Ready => "Connected and available.".clone()
+        DeviceCheck.Unknown => "Status is unknown; check the connection before use.".clone()
+        DeviceCheck.Unavailable { reason } => reason.remedy().clone()
+    }
+}
+
+pub fn live_setup_hardware_rows(
+    setup: SetupSnapshot,
+    bench: BenchSnapshot,
+) -> Vec<LiveSetupHardwareStatus> {
+    let rows: Vec<LiveSetupHardwareStatus> = []
+    rows.push(LiveSetupHardwareStatus {
+        domain: HardwareDomain.Camera
+        title: "Camera".clone()
+        status: setup.camera.caption()
+        detail: live_device_detail(setup.camera, HardwareDomain.Camera)
+        tone: live_check_tone(setup.camera)
+    })
+    rows.push(LiveSetupHardwareStatus {
+        domain: HardwareDomain.Piezo
+        title: "Piezo sensor".clone()
+        status: bench.piezo.caption()
+        detail: live_device_detail(bench.piezo, HardwareDomain.Piezo)
+        tone: live_check_tone(bench.piezo)
+    })
+    rows.push(LiveSetupHardwareStatus {
+        domain: HardwareDomain.WaveformGenerator
+        title: "Waveform generator".clone()
+        status: bench.wavegen.caption()
+        detail: live_device_detail(bench.wavegen, HardwareDomain.WaveformGenerator)
+        tone: live_check_tone(bench.wavegen)
+    })
+    rows.push(LiveSetupHardwareStatus {
+        domain: HardwareDomain.Oscilloscope
+        title: "Oscilloscope".clone()
+        status: bench.scope.caption()
+        detail: live_device_detail(bench.scope, HardwareDomain.Oscilloscope)
+        tone: live_check_tone(bench.scope)
+    })
+    let display_detail = match bench.display_restore {
+        DisplayRestoreState.Unknown => "Display restore status is unknown.".clone()
+        DisplayRestoreState.Unavailable { reason } => reason.remedy().clone()
+        DisplayRestoreState.Restorable => "Bench displays can be restored.".clone()
+    }
+    let display_tone = match bench.display_restore {
+        DisplayRestoreState.Restorable => LiveTone.Ok
+        DisplayRestoreState.Unknown | DisplayRestoreState.Unavailable { .. } => LiveTone.Warning
+    }
+    rows.push(LiveSetupHardwareStatus {
+        domain: HardwareDomain.Display
+        title: "Bench displays".clone()
+        status: bench.display_restore.label()
+        detail: display_detail
+        tone: display_tone
+    })
+    rows
+}
+
+@derive(Eq)
+pub struct LiveSetupCardModel {
+    pub mode: LiveSurfaceMode
+    pub hardware: Vec<LiveSetupHardwareStatus>
+    pub preview: LivePreviewConnection
+    pub recheck_camera: LiveAction
+    pub camera_controls: LiveAction
+    pub folder: LiveFolderModel
+    pub context_label: str
+    pub recording_details_label: str
+    pub recording_details_detail: str
+    pub edit_recording_context: LiveAction
+    pub inspect_recording_file: LiveAction
+    pub cancel_inspection: LiveAction
+    pub read_only_note: str
+}
+
+pub fn live_setup_card(
+    mode: LiveSurfaceMode,
+    setup: SetupSnapshot,
+    bench: BenchSnapshot,
+    runtime: Runtime,
+    provenance: InteractiveProvenanceState,
+    file_path: str,
+    inspection_active: bool,
+) -> LiveSetupCardModel {
+    let hardware = live_setup_hardware_rows(setup, bench)
+    let preview = live_preview_connection(runtime, setup)
+    let recheck_state = if mode.is_replay() {
+        LiveActionState.Disabled { reason: LiveDisabledReason.ReplayMode }
+    } else {
+        match live_control_block(setup.control) {
+            Option.Some(reason) => LiveActionState.Disabled { reason }
+            Option.None => LiveActionState.Enabled
+        }
+    }
+    let camera_controls_state = if mode.is_replay() {
+        LiveActionState.Disabled { reason: LiveDisabledReason.ReplayMode }
+    } else {
+        match live_device_block(setup.camera, HardwareDomain.Camera) {
+            Option.Some(reason) => LiveActionState.Disabled { reason }
+            Option.None => LiveActionState.Enabled
+        }
+    }
+    let edit_context_state = if mode.is_replay() {
+        LiveActionState.Disabled { reason: LiveDisabledReason.ReplayMode }
+    } else if runtime.recording.is_active() {
+        LiveActionState.Disabled { reason: LiveDisabledReason.RecordingActive }
+    } else {
+        LiveActionState.Enabled
+    }
+    let inspect_state = if inspection_active {
+        LiveActionState.Disabled { reason: LiveDisabledReason.InspectionActive }
+    } else if file_path.trim().len() == 0u64 {
+        LiveActionState.Disabled { reason: LiveDisabledReason.FileNotSelected }
+    } else {
+        LiveActionState.Enabled
+    }
+    let cancel_state = if inspection_active {
+        LiveActionState.Enabled
+    } else {
+        LiveActionState.Disabled { reason: LiveDisabledReason.NoInspection }
+    }
+    let details_status = provenance.status
+    let context_label = "${setup.context.intent_label()} · ${setup.context.loading_label()} · ${setup.context.calibration_label()}"
+    let recording_details_label = match setup.provenance {
+        ProvenanceEntry.Unknown => "Not set".clone(),
+        ProvenanceEntry.Unavailable { reason } => reason.label().clone(),
+        ProvenanceEntry.Available => details_status.label().clone(),
+    }
+    let recording_details_detail = match setup.provenance {
+        ProvenanceEntry.Unknown => "Open a saved recording to see its details.".clone(),
+        ProvenanceEntry.Unavailable { reason } => reason.remedy().clone(),
+        ProvenanceEntry.Available => details_status.message().clone(),
+    }
+    LiveSetupCardModel {
+        mode
+        hardware
+        preview
+        recheck_camera: live_action(
+            "setup-recheck-camera",
+            "Recheck Camera",
+            recheck_state,
+            "Query the camera connection and identity again.",
+        )
+        camera_controls: live_action(
+            "setup-camera-controls",
+            "Camera Controls",
+            camera_controls_state,
+            "Open camera configuration and status controls.",
+        )
+        folder: live_folder_model(mode, setup.destination)
+        context_label
+        recording_details_label
+        recording_details_detail
+        edit_recording_context: live_action(
+            "setup-edit-recording-context",
+            "Edit Recording Context",
+            edit_context_state,
+            "Edit operator context declarations before recording.",
+        )
+        inspect_recording_file: live_action(
+            "setup-inspect-recording",
+            "Inspect Recording File",
+            inspect_state,
+            "Read recording provenance without modifying the file.",
+        )
+        cancel_inspection: live_action(
+            "setup-cancel-inspection",
+            "Cancel Inspection",
+            cancel_state,
+            "Cancel the active read-only inspection.",
+        )
+        read_only_note: LIVE_REPLAY_FILE_NOTE.clone()
+    }
+}
+
+pub fn LiveSetupCardModel.hardware_row(
+    model: LiveSetupCardModel,
+    domain: HardwareDomain,
+) -> Option<LiveSetupHardwareStatus> {
+    for index in 0..model.hardware.len() {
+        match model.hardware.get_cloned(index) {
+            Option.Some(row) => if row.domain == domain {
+                return Option.Some(row)
+            }
+            Option.None => ()
+        }
+    }
+    Option.None
+}
+
+pub fn live_operation_state(
+    state: SetupBenchState,
+    operation: SetupBenchOperation,
+) -> LiveActionState {
+    match state.operation_readiness(operation) {
+        .Ok(()) => LiveActionState.Enabled
+        .Err(rejection) => LiveActionState.Disabled {
+            reason: LiveDisabledReason.Rejection(rejection)
+        }
+    }
+}
+
+@derive(Eq)
+pub struct LiveBenchPiezoModel {
+    pub status: str
+    pub detail: str
+    pub tone: LiveTone
+    pub reconnect: LiveAction
+}
+
+@derive(Eq)
+pub struct LiveWavegenModel {
+    pub status: str
+    pub status_detail: str
+    pub tone: LiveTone
+    pub function: str
+    pub amplitude: str
+    pub offset: str
+    pub frequency: str
+    pub load: str
+    pub sync: str
+    pub output: ShakerOutput
+    pub output_label: str
+    pub output_caption: str
+    pub output_hazard: bool
+    pub envelope: WavegenEnvelope
+    pub envelope_rows: Vec<LiveValueRow>
+    pub function_choices: Vec<LiveChoiceModel>
+    pub load_choices: Vec<LiveChoiceModel>
+    pub sync_choices: Vec<LiveChoiceModel>
+    pub amplitude_text: str
+    pub offset_text: str
+    pub frequency_text: str
+    pub apply: LiveAction
+    pub arm: LiveAction
+    pub disarm: LiveAction
+}
+
+@derive(Eq)
+pub struct LiveScopeModel {
+    pub status: str
+    pub status_detail: str
+    pub tone: LiveTone
+    pub channel: str
+    pub scale: str
+    pub timebase: str
+    pub coupling: str
+    pub limit_rows: Vec<LiveValueRow>
+    pub channel_choices: Vec<LiveChoiceModel>
+    pub coupling_choices: Vec<LiveChoiceModel>
+    pub scale_text: str
+    pub timebase_text: str
+    pub apply: LiveAction
+}
+
+@derive(Eq)
+pub struct LiveNeedleModel {
+    pub calibration_label: str
+    pub zero_voltage: str
+    pub sensitivity: str
+    pub calibration_detail: str
+    pub calibration_tone: LiveTone
+    pub soft_limits: str
+    pub soft_limits_known: bool
+    pub half_travel: str
+    pub half_travel_known: bool
+    pub min_text: str
+    pub max_text: str
+    pub calibrate: LiveAction
+    pub apply_limits: LiveAction
+}
+
+@derive(Eq)
+pub struct LiveDisplayRestoreModel {
+    pub label: str
+    pub detail: str
+    pub tone: LiveTone
+    pub restore: LiveAction
+}
+
+@derive(Eq)
+pub struct LiveBenchModel {
+    pub piezo: LiveBenchPiezoModel
+    pub wavegen: LiveWavegenModel
+    pub scope: LiveScopeModel
+    pub needle: LiveNeedleModel
+    pub display: LiveDisplayRestoreModel
+    pub recheck_usb: LiveAction
+}
+
+priv fn live_limit_row(
+    key: str,
+    label: str,
+    limit: LimitValue,
+    unit: str,
+) -> LiveValueRow {
+    let known = live_limit_known(limit)
+    live_value_row(
+        key,
+        label,
+        live_limit_text(limit, unit),
+        known,
+        if known { LiveTone.Neutral } else { LiveTone.Warning },
+    )
+}
+
+priv fn live_wavegen_parameter_text(
+    parameters: WavegenParameters,
+) -> (str, str, str, str) {
+    match parameters {
+        WavegenParameters.Unknown => (
+            "Unknown".clone(),
+            "Unknown".clone(),
+            "Unknown".clone(),
+            "Unknown".clone(),
+        ),
+        WavegenParameters.Unavailable { reason: _ } => (
+            "Unavailable".clone(),
+            "Unavailable".clone(),
+            "Unavailable".clone(),
+            "Unavailable".clone(),
+        ),
+        WavegenParameters.Supplied { function, amplitude_vpp, offset_v, frequency_hz } => (
+            function.label(),
+            live_unit_value(amplitude_vpp, "Vpp"),
+            live_unit_value(offset_v, "V"),
+            live_unit_value(frequency_hz, "Hz"),
+        ),
+    }
+}
+
+priv fn live_wavegen_function_choices(
+    selected_function: Option<WavegenFunction>,
+) -> Vec<LiveChoiceModel> {
+    let choices: Vec<LiveChoiceModel> = []
+    for function in [
+        WavegenFunction.Sine,
+        WavegenFunction.Square,
+        WavegenFunction.Ramp,
+        WavegenFunction.Pulse,
+        WavegenFunction.Noise,
+        WavegenFunction.Dc,
+    ] {
+        let selected = match selected_function {
+            Option.Some(value) => value == function,
+            Option.None => false
+        }
+        choices.push(live_choice(
+            function.key(),
+            function.label(),
+            selected,
+            LiveActionState.Enabled,
+        ))
+    }
+    choices
+}
+
+priv fn live_wavegen_load_choices(selected_load: Option<WavegenLoad>) -> Vec<LiveChoiceModel> {
+    let choices: Vec<LiveChoiceModel> = []
+    let selected_50 = match selected_load {
+        Option.Some(value) => value is WavegenLoad.Ohm50,
+        Option.None => false
+    }
+    let selected_high = match selected_load {
+        Option.Some(value) => value is WavegenLoad.HighImpedance,
+        Option.None => false
+    }
+    choices.push(live_choice("bench-load-50", "50 Ω", selected_50, LiveActionState.Enabled))
+    choices.push(live_choice("bench-load-high-z", "High-Z", selected_high, LiveActionState.Enabled))
+    choices
+}
+
+priv fn live_wavegen_sync_choices(sync: SyncChoice) -> Vec<LiveChoiceModel> {
+    let choices: Vec<LiveChoiceModel> = []
+    choices.push(live_choice(
+        "bench-sync-off",
+        "Off",
+        sync is SyncChoice.Off,
+        LiveActionState.Enabled,
+    ))
+    choices.push(live_choice(
+        "bench-sync-on",
+        "On",
+        sync is SyncChoice.On,
+        LiveActionState.Enabled,
+    ))
+    choices
+}
+
+priv fn live_envelope_rows(envelope: WavegenEnvelope) -> Vec<LiveValueRow> {
+    let rows: Vec<LiveValueRow> = []
+    rows.push(live_limit_row(
+        "bench-envelope-amplitude-min",
+        "Minimum amplitude",
+        envelope.min_amplitude_vpp,
+        "Vpp",
+    ))
+    rows.push(live_limit_row(
+        "bench-envelope-amplitude-max",
+        "Maximum amplitude",
+        envelope.max_amplitude_vpp,
+        "Vpp",
+    ))
+    rows.push(live_limit_row(
+        "bench-envelope-offset-max",
+        "Maximum offset",
+        envelope.max_abs_offset_v,
+        "V",
+    ))
+    rows.push(live_limit_row(
+        "bench-envelope-frequency-min",
+        "Minimum frequency",
+        envelope.min_frequency_hz,
+        "Hz",
+    ))
+    rows.push(live_limit_row(
+        "bench-envelope-frequency-max",
+        "Maximum frequency",
+        envelope.max_frequency_hz,
+        "Hz",
+    ))
+    rows.push(live_limit_row(
+        "bench-envelope-load",
+        "Required load",
+        envelope.required_load_ohm,
+        "Ω",
+    ))
+    rows.push(live_limit_row(
+        "bench-envelope-shaker-amplitude",
+        "Shaker amplitude limit",
+        envelope.shaker_max_amplitude_vpp,
+        "Vpp",
+    ))
+    rows.push(live_limit_row(
+        "bench-envelope-shaker-offset",
+        "Shaker offset limit",
+        envelope.shaker_max_abs_offset_v,
+        "V",
+    ))
+    rows.push(live_limit_row(
+        "bench-envelope-shaker-frequency",
+        "Shaker frequency limit",
+        envelope.shaker_max_frequency_hz,
+        "Hz",
+    ))
+    rows.push(live_value_row(
+        "bench-envelope-guard",
+        "Limit source",
+        envelope.guard_authority.label(),
+        true,
+        LiveTone.Neutral,
+    ))
+    rows
+}
+
+priv fn live_wavegen_model(state: SetupBenchState) -> LiveWavegenModel {
+    let (function, amplitude, offset, frequency) = live_wavegen_parameter_text(
+        state.bench.wavegen_parameters,
+    )
+    let output = state.bench.wavegen_output
+    let output_caption = output.caption()
+    let disarm_detail = match output {
+        ShakerOutput.ConfirmedOff => {
+            "Shaker output off · Sends OUTPut OFF and sync off, then verifies readback."
+        }
+        ShakerOutput.Unknown => {
+            "Shaker output unknown — verify the amplifier physically · Sends OUTPut OFF and sync off, then verifies readback."
+        }
+        ShakerOutput.ConfirmedOn => {
+            "Shaker output on — shaker energized; verify the amplifier physically · Sends OUTPut OFF and sync off, then verifies readback."
+        }
+        ShakerOutput.DisarmPending => {
+            "Shaker output turning off — verify the amplifier physically · Sends OUTPut OFF and sync off, then verifies readback."
+        }
+        ShakerOutput.Faulted => {
+            "Shaker output fault — verify the amplifier physically · Sends OUTPut OFF and sync off, then verifies readback."
+        }
+    }
+    let envelope = state.bench.wavegen_envelope
+    LiveWavegenModel {
+        status: state.bench.wavegen.caption()
+        status_detail: live_device_detail(state.bench.wavegen, HardwareDomain.WaveformGenerator)
+        tone: live_check_tone(state.bench.wavegen)
+        function
+        amplitude
+        offset
+        frequency
+        load: state.bench.wavegen_load.label()
+        sync: state.bench.wavegen_sync.label()
+        output
+        output_label: output.label()
+        output_caption
+        output_hazard: output.requires_hazard_style()
+        envelope
+        envelope_rows: live_envelope_rows(envelope)
+        function_choices: live_wavegen_function_choices(state.wavegen.function)
+        load_choices: live_wavegen_load_choices(state.wavegen.load)
+        sync_choices: live_wavegen_sync_choices(state.wavegen.sync)
+        amplitude_text: state.number_text(BenchNumberField.WavegenAmplitudeVpp)
+        offset_text: state.number_text(BenchNumberField.WavegenOffsetV)
+        frequency_text: state.number_text(BenchNumberField.WavegenFrequencyHz)
+        apply: live_action(
+            "bench-wavegen-configure",
+            "Apply Waveform Generator Settings",
+            live_operation_state(state, SetupBenchOperation.ConfigureWavegen),
+            "Program function, amplitude, offset, frequency, load and sync.",
+        )
+        arm: live_action(
+            "bench-wavegen-arm",
+            "Arm Shaker",
+            live_operation_state(state, SetupBenchOperation.ArmWavegenShaker),
+            "Validate shaker limits and armed readbacks before energizing output.",
+        )
+        disarm: live_action(
+            "bench-disarm-shaker",
+            "Disarm Shaker",
+            LiveActionState.Enabled,
+            disarm_detail,
+        )
+    }
+}
+
+priv fn live_scope_text(readback: ScopeReadback) -> (str, str, str, str) {
+    match readback {
+        ScopeReadback.Unknown => (
+            "Unknown".clone(),
+            "Unknown".clone(),
+            "Unknown".clone(),
+            "Unknown".clone(),
+        ),
+        ScopeReadback.Unavailable { reason: _ } => (
+            "Unavailable".clone(),
+            "Unavailable".clone(),
+            "Unavailable".clone(),
+            "Unavailable".clone(),
+        ),
+        ScopeReadback.Supplied { channel, scale_v_per_div, timebase_s_per_div, coupling } => (
+            channel.label(),
+            live_unit_value(scale_v_per_div, "V/div"),
+            live_unit_value(timebase_s_per_div, "s/div"),
+            coupling.label(),
+        ),
+    }
+}
+
+priv fn live_scope_channel_choices(selected: Option<ScopeChannel>) -> Vec<LiveChoiceModel> {
+    let choices: Vec<LiveChoiceModel> = []
+    for channel in [
+        ScopeChannel.One,
+        ScopeChannel.Two,
+        ScopeChannel.Three,
+        ScopeChannel.Four,
+    ] {
+        let is_selected = match selected {
+            Option.Some(value) => value == channel,
+            Option.None => false
+        }
+        choices.push(live_choice(
+            channel.key(),
+            channel.label(),
+            is_selected,
+            LiveActionState.Enabled,
+        ))
+    }
+    choices
+}
+
+priv fn live_scope_coupling_choices(selected: Option<ScopeCoupling>) -> Vec<LiveChoiceModel> {
+    let choices: Vec<LiveChoiceModel> = []
+    for coupling in [ScopeCoupling.Dc, ScopeCoupling.Ac, ScopeCoupling.Ground] {
+        let is_selected = match selected {
+            Option.Some(value) => value == coupling,
+            Option.None => false
+        }
+        choices.push(live_choice(
+            coupling.key(),
+            coupling.label(),
+            is_selected,
+            LiveActionState.Enabled,
+        ))
+    }
+    choices
+}
+
+priv fn live_scope_model(state: SetupBenchState) -> LiveScopeModel {
+    let (channel, scale, timebase, coupling) = live_scope_text(state.bench.scope_readback)
+    let limits = state.bench.scope_limits
+    let limit_rows: Vec<LiveValueRow> = []
+    limit_rows.push(live_limit_row(
+        "bench-scope-scale-min",
+        "Minimum scale",
+        limits.min_scale_v_per_div,
+        "V/div",
+    ))
+    limit_rows.push(live_limit_row(
+        "bench-scope-scale-max",
+        "Maximum scale",
+        limits.max_scale_v_per_div,
+        "V/div",
+    ))
+    limit_rows.push(live_limit_row(
+        "bench-scope-timebase-min",
+        "Minimum timebase",
+        limits.min_timebase_s_per_div,
+        "s/div",
+    ))
+    limit_rows.push(live_limit_row(
+        "bench-scope-timebase-max",
+        "Maximum timebase",
+        limits.max_timebase_s_per_div,
+        "s/div",
+    ))
+    LiveScopeModel {
+        status: state.bench.scope.caption()
+        status_detail: live_device_detail(state.bench.scope, HardwareDomain.Oscilloscope)
+        tone: live_check_tone(state.bench.scope)
+        channel
+        scale
+        timebase
+        coupling
+        limit_rows
+        channel_choices: live_scope_channel_choices(state.scope.channel)
+        coupling_choices: live_scope_coupling_choices(state.scope.coupling)
+        scale_text: state.number_text(BenchNumberField.ScopeScaleVPerDiv)
+        timebase_text: state.number_text(BenchNumberField.ScopeTimebaseSPerDiv)
+        apply: live_action(
+            "bench-scope-apply",
+            "Apply Oscilloscope Settings",
+            live_operation_state(state, SetupBenchOperation.ConfigureScope),
+            "Program channel, scale, timebase and coupling, then verify readback.",
+        )
+    }
+}
+
+priv fn live_needle_model(state: SetupBenchState) -> LiveNeedleModel {
+    let calibration_label = "".clone()
+    let zero_voltage = "".clone()
+    let sensitivity = "".clone()
+    let calibration_detail = "".clone()
+    let calibration_tone = LiveTone.Neutral
+    match state.bench.needle_calibration {
+        NeedleCalibrationReading.Unknown => {
+            calibration_label = "Unknown"
+            zero_voltage = "Unknown"
+            sensitivity = "Unknown"
+            calibration_detail = "Calibrate the needle to read zero voltage and sensitivity."
+            calibration_tone = LiveTone.Warning
+        }
+        NeedleCalibrationReading.Unavailable { reason } => {
+            calibration_label = "Unavailable"
+            zero_voltage = "Unavailable"
+            sensitivity = "Unavailable"
+            calibration_detail = reason.remedy()
+            calibration_tone = LiveTone.Warning
+        }
+        NeedleCalibrationReading.Supplied { zero_voltage_v, volts_per_mm } => {
+            calibration_label = "Available"
+            zero_voltage = live_unit_value(zero_voltage_v, "V")
+            sensitivity = live_unit_value(volts_per_mm, "V/mm")
+            calibration_detail = "Needle calibration was supplied by the instrument."
+            calibration_tone = LiveTone.Ok
+        }
+    }
+    let soft_limits = match state.bench.needle_soft_limits {
+        NeedleLimitsReading.Unknown => "Unknown".clone()
+        NeedleLimitsReading.Unavailable { .. } => "Unavailable".clone()
+        NeedleLimitsReading.Configured { min_mm, max_mm } => {
+            "${live_unit_value(min_mm, "mm")} to ${live_unit_value(max_mm, "mm")}"
+        }
+    }
+    let soft_limits_known = match state.bench.needle_soft_limits {
+        NeedleLimitsReading.Configured { .. } => true
+        NeedleLimitsReading.Unknown | NeedleLimitsReading.Unavailable { .. } => false
+    }
+    let half_travel = live_limit_text(state.bench.needle_half_travel_mm, "mm")
+    let half_travel_known = live_limit_known(state.bench.needle_half_travel_mm)
+    LiveNeedleModel {
+        calibration_label
+        zero_voltage
+        sensitivity
+        calibration_detail
+        calibration_tone
+        soft_limits
+        soft_limits_known
+        half_travel
+        half_travel_known
+        min_text: state.number_text(BenchNumberField.NeedleMinMm)
+        max_text: state.number_text(BenchNumberField.NeedleMaxMm)
+        calibrate: live_action(
+            "bench-needle-calibrate",
+            "Calibrate Needle",
+            live_operation_state(state, SetupBenchOperation.CalibrateNeedle),
+            "Read needle zero voltage and sensitivity from the oscilloscope.",
+        )
+        apply_limits: live_action(
+            "bench-needle-apply-limits",
+            "Apply Needle Limits",
+            live_operation_state(state, SetupBenchOperation.ApplyNeedleSoftLimits),
+            "Apply soft limits only after needle calibration is available.",
+        )
+    }
+}
+
+priv fn live_display_restore_model(state: SetupBenchState) -> LiveDisplayRestoreModel {
+    let detail = match state.bench.display_restore {
+        DisplayRestoreState.Unknown => "Display restore state is unknown.".clone()
+        DisplayRestoreState.Unavailable { reason } => reason.remedy().clone()
+        DisplayRestoreState.Restorable => "Restore darkened bench instrument panels.".clone()
+    }
+    let tone = match state.bench.display_restore {
+        DisplayRestoreState.Restorable => LiveTone.Ok
+        DisplayRestoreState.Unknown | DisplayRestoreState.Unavailable { .. } => LiveTone.Warning
+    }
+    LiveDisplayRestoreModel {
+        label: state.bench.display_restore.label()
+        detail
+        tone
+        restore: live_action(
+            "bench-restore-displays",
+            "Restore Bench Displays",
+            live_operation_state(state, SetupBenchOperation.RestoreBenchDisplays),
+            "Restore darkened 33521A and DSO-X 2024A front panels.",
+        )
+    }
+}
+
+priv fn live_bench_usb_action(state: SetupBenchState) -> LiveAction {
+    let action_state = match state.bench.control {
+        DeviceCheck.Ready => LiveActionState.Enabled
+        DeviceCheck.Unknown => LiveActionState.Disabled {
+            reason: LiveDisabledReason.Rail(RailReason.SupervisorUnknown)
+        }
+        DeviceCheck.Unavailable { reason } => LiveActionState.Disabled {
+            reason: LiveDisabledReason.Rail(reason)
+        }
+    }
+    live_action(
+        "bench-recheck-usb",
+        "Recheck USB",
+        action_state,
+        "Re-scan USB devices and reconnect bench instruments.",
+    )
+}
+
+pub fn live_bench_model(state: SetupBenchState) -> LiveBenchModel {
+    let piezo = LiveBenchPiezoModel {
+        status: state.bench.piezo.caption()
+        detail: live_device_detail(state.bench.piezo, HardwareDomain.Piezo)
+        tone: live_check_tone(state.bench.piezo)
+        reconnect: live_action(
+            "bench-piezo-reconnect",
+            "Reconnect Piezo",
+            live_operation_state(state, SetupBenchOperation.ReconnectPiezo),
+            "Reconnect the piezo contact sensor.",
+        )
+    }
+    LiveBenchModel {
+        piezo
+        wavegen: live_wavegen_model(state)
+        scope: live_scope_model(state)
+        needle: live_needle_model(state)
+        display: live_display_restore_model(state)
+        recheck_usb: live_bench_usb_action(state)
+    }
+}
+
+pub fn live_bench_apply_state_tone(state: BenchApplyState) -> LiveTone {
+    match state {
+        BenchApplyState.Idle => LiveTone.Neutral
+        BenchApplyState.Pending { .. } => LiveTone.Warning
+        BenchApplyState.Confirmed { .. } => LiveTone.Ok
+        BenchApplyState.Rejected { .. } => LiveTone.Danger
+        BenchApplyState.Failed { .. } => LiveTone.Danger
+    }
+}
+
+pub struct LiveRightRailInput {
+    pub mode: LiveSurfaceMode = LiveSurfaceMode.Live
+    pub runtime: Runtime = Runtime.new()
+    pub setup: SetupSnapshot = SetupSnapshot {}
+    pub bench: BenchSnapshot = BenchSnapshot {}
+    pub filename: RecordingFilenameState = RecordingFilenameState {}
+    pub settings: Settings = Settings.default()
+    pub voice_engine: LiveVoiceEngineState = LiveVoiceEngineState.Unknown
+    pub event_metrics: LiveEventMetrics = LiveEventMetrics.Unknown
+    pub piezo_metrics: LivePiezoMetrics = LivePiezoMetrics.Unknown
+    pub diagnostics: Vec<SessionDiagnostic> = []
+    pub notices: Vec<NoticeRecord> = []
+    pub replay: ReplayUiModel = ReplayUiModel {}
+    pub context: InteractiveContextState = InteractiveContextState {}
+    pub can_arm: bool = false
+}
+
+@derive(Eq)
+pub struct LiveRecordingPaneModel {
+    pub visible: bool
+    pub title: str
+    pub mode: LiveSurfaceMode
+    pub status: LiveRecordingStatusModel
+    pub filename: RecordingFilenameState
+    pub filename_error: str
+    pub filename_remedy: str
+    pub start: LiveAction
+    pub stop: LiveAction
+    pub play_again: LiveAction
+    pub cancel_preparation: LiveAction
+    pub calibrate_hot_pixels_and_record: LiveAction
+    pub reconnect_all: LiveAction
+    pub amplifier: LiveAmplifierModel
+    pub amplifier_toggle: LiveAction
+    pub disarm: LiveAction
+    pub folder: LiveFolderModel
+    pub toggles: Vec<LiveToggleModel>
+    pub bench_preset: LiveBenchPresetModel
+    pub notes: LiveRecordingNotesModel
+    pub voice: LiveVoiceModel
+    pub event_metrics: LiveEventMetrics
+    pub piezo_metrics: LivePiezoMetrics
+    pub telemetry: LiveTelemetryModel
+    pub rerun: LiveRerunModel
+    pub rerun_toggle: LiveAction
+    pub diagnostics: LiveDiagnosticsModel
+}
+
+@derive(Eq)
+pub struct LiveRightRailModel {
+    pub mode: LiveSurfaceMode
+    pub live_recording: LiveRecordingPaneModel
+    pub replay_groups: Vec<LiveReplayGroupModel>
+}
+
+pub fn live_recording_pane(input: LiveRightRailInput) -> LiveRecordingPaneModel {
+    let mode = input.mode
+    let runtime = input.runtime
+    let setup = input.setup.clone()
+    let bench = input.bench
+    let voice_engine = input.voice_engine
+    let event_metrics = input.event_metrics
+    let piezo_metrics = input.piezo_metrics
+    let filename = input.filename.clone()
+    let settings = input.settings.clone()
+    let context = input.context.clone()
+    let gate = LiveRecordingGate {
+        mode
+        runtime
+        setup: setup.clone()
+        filename: filename.clone()
+    }
+    let supervisor_ready = setup.control is DeviceCheck.Ready
+    let rerun = live_rerun_model(mode, runtime.rerun, supervisor_ready)
+    let rerun_toggle = live_action(
+        "live-rerun-toggle",
+        rerun.toggle_label(),
+        rerun.toggle_state(),
+        rerun.status_detail(),
+    )
+    let amplifier = live_amplifier_model(runtime.safety.output, input.can_arm)
+    let amplifier_toggle = live_amplifier_operator_toggle(amplifier)
+    let disarm = live_disarm_action(runtime.safety.output)
+    let telemetry = live_telemetry_model(mode, runtime, event_metrics, piezo_metrics, rerun)
+    let diagnostic_entries = input.diagnostics.clone()
+    let diagnostic_notices = input.notices.clone()
+    let diagnostics = live_diagnostics_model(diagnostic_entries, diagnostic_notices)
+    let filename_error = filename.clone().error_label()
+    let filename_remedy = filename.clone().error_remedy()
+    LiveRecordingPaneModel {
+        visible: !mode.is_replay()
+        title: "Recording".clone()
+        mode
+        status: live_recording_status(runtime.recording)
+        filename
+        filename_error
+        filename_remedy
+        start: live_recording_control_model(LiveRecordingControlAction.Start, gate)
+        stop: live_recording_control_model(LiveRecordingControlAction.Stop, gate)
+        play_again: live_recording_control_model(LiveRecordingControlAction.PlayAgain, gate)
+        cancel_preparation: live_recording_control_model(
+            LiveRecordingControlAction.CancelPreparation,
+            gate,
+        )
+        calibrate_hot_pixels_and_record: live_recording_control_model(
+            LiveRecordingControlAction.CalibrateHotPixelsAndRecord,
+            gate,
+        )
+        reconnect_all: live_recording_control_model(LiveRecordingControlAction.ReconnectAll, gate)
+        amplifier
+        amplifier_toggle
+        disarm
+        folder: live_folder_model(mode, setup.destination)
+        toggles: live_toggle_models(settings.clone(), voice_engine)
+        bench_preset: live_bench_preset_model(mode, settings.clone(), setup, bench)
+        notes: live_recording_notes_model(context)
+        voice: live_voice_model(settings, voice_engine)
+        event_metrics
+        piezo_metrics
+        telemetry
+        rerun
+        rerun_toggle
+        diagnostics
+    }
+}
+
+pub fn live_right_rail_model(input: LiveRightRailInput) -> LiveRightRailModel {
+    let mode = input.mode
+    let replay_groups = live_replay_rail_model(input.replay.clone())
+    let live_recording = live_recording_pane(input)
+    LiveRightRailModel {
+        mode
+        live_recording
+        replay_groups
+    }
+}

@@ -1,0 +1,512 @@
+namespace prophesee_capture
+
+priv fn settings_ui_test_find_control(
+    outline: SettingsUiOutline,
+    action_key: str,
+) -> Option<SettingsUiControlDescriptor> {
+    let sections = outline.sections.clone()
+    for section in sections {
+        let rows = section.rows.clone()
+        for row in rows {
+            match row.control.clone() {
+                .Some(control) => {
+                    if control.action.key() == action_key {
+                        return .Some(control.clone())
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    let notices = outline.notices.clone()
+    for notice in notices {
+        let actions = notice.actions.clone()
+        for action in actions {
+            if action.action.key() == action_key {
+                return .Some(action.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn settings_ui_test_row_value(outline: SettingsUiOutline, row_key: str) -> Option<str> {
+    let sections = outline.sections.clone()
+    for section in sections {
+        let rows = section.rows.clone()
+        for row in rows {
+            if row.key == row_key {
+                return .Some(row.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn settings_ui_test_notice_present(outline: SettingsUiOutline, key: str) -> bool {
+    let notices = outline.notices.clone()
+    for notice in notices {
+        if notice.key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn settings_ui_test_check_controls(outline: SettingsUiOutline) -> u64 {
+    let count = 0u64
+    let sections = outline.sections.clone()
+    for section in sections {
+        let rows = section.rows.clone()
+        for row in rows {
+            match row.control {
+                .Some(control) => {
+                    count += 1u64
+                    assert control.key.len() > 0u64
+                    assert control.label.len() > 0u64
+                    assert control.description.len() > 0u64
+                    assert control.focus_key == control.action.key()
+                    assert control.min_target_height_pts >= 24.0
+                    assert control.min_target_width_pts > 0.0
+                }
+                .None => ()
+            }
+        }
+    }
+    let notices = outline.notices.clone()
+    for notice in notices {
+        let actions = notice.actions.clone()
+        for action in actions {
+            count += 1u64
+            assert action.focus_key == action.action.key()
+            assert action.min_target_height_pts >= 24.0
+        }
+    }
+    count
+}
+
+priv fn settings_ui_test_has_section(outline: SettingsUiOutline, key: str) -> bool {
+    let sections = outline.sections.clone()
+    for section in sections {
+        if section.key == key {
+            return true
+        }
+    }
+    false
+}
+
+test "settings ui tracks six dirty scopes apply discard and auto-save" {
+    let model = SettingsUiModel.new(Settings.default())
+    assert settings_ui_dirty_groups(model.clone()).is_empty()
+    assert !settings_ui_dirty(model.clone())
+    assert settings_ui_auto_save_status(model.clone()) is SettingsUiAutoSaveStatus.Clean
+
+    model.set_default_source(DefaultSource.Replay)
+    assert settings_ui_group_dirty(model.clone(), SettingsGroup.Startup)
+    model.set_output_dir("recordings/trial")
+    model.set_accumulation_ms(80u32)
+    let bindings: Vec<str> = ["shift-space"]
+    model.stage_shortcut_bindings(PlaybackAction.TogglePlayback, bindings)
+    model.set_bench_number_text(SettingsUiBenchField.FrequencyHz, "12.5")
+    model.set_developer_mode(true)
+
+    assert settings_ui_dirty_groups(model.clone()).len() == 6u64
+    for group in SETTINGS_GROUPS {
+        assert settings_ui_group_dirty(model.clone(), group)
+    }
+    assert model.committed.default_source is DefaultSource.Camera
+    assert model.draft.default_source is DefaultSource.Replay
+    assert model.draft.bench_preset.wavegen.frequency_hz == 12.5
+    assert model.revision == 1u64
+
+    let discarded = model.discard_group(SettingsGroup.Preview)
+    assert discarded.kind is SettingsUiOutcomeKind.Discarded
+    assert model.draft.accumulation_ms == DEFAULT_ACCUMULATION_MS
+    assert !settings_ui_group_dirty(model.clone(), SettingsGroup.Preview)
+
+    let applied_startup = model.apply_group(SettingsGroup.Startup)
+    assert applied_startup.kind is SettingsUiOutcomeKind.Applied
+    assert applied_startup.revision == 2u64
+    assert model.committed.default_source is DefaultSource.Replay
+    assert !settings_ui_group_dirty(model.clone(), SettingsGroup.Startup)
+    assert model.save_state is SettingsUiSaveState.AutoSavePending { revision: 2u64 }
+    assert settings_ui_auto_save_status(model.clone()) is SettingsUiAutoSaveStatus.Pending { revision: 2u64 }
+
+    let applied_all = model.apply_all()
+    assert applied_all.kind is SettingsUiOutcomeKind.Applied
+    assert applied_all.revision == 3u64
+    assert settings_ui_dirty_groups(model.clone()).is_empty()
+    assert model.committed.output_dir == "recordings/trial"
+    assert model.committed.accumulation_ms == DEFAULT_ACCUMULATION_MS
+    assert model.committed.playback_shortcuts.bindings(PlaybackAction.TogglePlayback).get_cloned(0) == .Some("shift-space")
+    assert model.committed.developer_mode
+
+    let save_requested = model.request_save()
+    assert save_requested.kind is SettingsUiOutcomeKind.SavePending
+    assert model.save_state is SettingsUiSaveState.Saving { revision: 3u64 }
+    let wrong = Settings.default()
+    let conflict = model.confirm_saved(wrong)
+    assert conflict.kind is SettingsUiOutcomeKind.SaveFailed
+    match conflict.issue.clone() {
+        .Some(issue) => assert issue.kind is SettingsUiIssueKind.Conflict,
+        .None => assert false,
+    }
+    assert model.save_state is SettingsUiSaveState.Failed { revision: 3u64, .. }
+    let retry = model.request_save()
+    assert retry.kind is SettingsUiOutcomeKind.SavePending
+    let saved = model.confirm_saved(model.committed.clone())
+    assert saved.kind is SettingsUiOutcomeKind.Saved
+    assert model.save_state is SettingsUiSaveState.Saved { revision: 3u64 }
+    assert settings_ui_auto_save_status(model.clone()) is SettingsUiAutoSaveStatus.Saved { revision: 3u64 }
+    assert !settings_ui_committed_unsaved(model.clone())
+
+    model.set_auto_save(false)
+    model.set_developer_mode(false)
+    let manual_apply = model.apply_group(SettingsGroup.Developer)
+    assert manual_apply.kind is SettingsUiOutcomeKind.Applied
+    assert manual_apply.revision == 4u64
+    assert model.save_state is SettingsUiSaveState.DirtyCommitted { revision: 4u64 }
+    assert settings_ui_auto_save_status(model.clone()) is SettingsUiAutoSaveStatus.Disabled
+
+    let reset_bench = model.reset_group_defaults(SettingsGroup.Bench)
+    assert reset_bench.kind is SettingsUiOutcomeKind.Reset
+    assert model.draft.bench_preset.wavegen.frequency_hz == DEFAULT_WAVEGEN_FREQUENCY_HZ
+
+    let synced = Settings.default()
+    synced.theme = ThemeMode.Light
+    model.sync_from_settings(synced.clone())
+    assert model.committed.theme is ThemeMode.Light
+    assert model.draft.theme is ThemeMode.Light
+    assert model.persisted.theme is ThemeMode.Light
+    assert model.revision == 5u64
+    assert model.save_state is SettingsUiSaveState.Clean
+    assert settings_ui_dirty_groups(model.clone()).is_empty()
+}
+
+test "settings ui validation rejects invalid values and preserves causes" {
+    let model = SettingsUiModel.new(Settings.default())
+    let bad_text = model.set_accumulation_text("not-a-number")
+    assert bad_text.kind is SettingsUiOutcomeKind.ValidationRejected
+    match bad_text.issue.clone() {
+        .Some(issue) => {
+            assert issue.kind is SettingsUiIssueKind.InvalidNumber
+            assert issue.field == .Some(SettingsField.AccumulationMs)
+            assert issue.group == .Some(SettingsGroup.Preview)
+            assert issue.detail.contains("1")
+            assert issue.detail.contains("2000")
+        }
+        .None => assert false,
+    }
+    assert model.draft.accumulation_ms == DEFAULT_ACCUMULATION_MS
+
+    let zero_text = model.set_accumulation_text("0")
+    assert zero_text.kind is SettingsUiOutcomeKind.ValidationRejected
+    let high_text = model.set_accumulation_text("2001")
+    assert high_text.kind is SettingsUiOutcomeKind.ValidationRejected
+    let valid_text = model.set_accumulation_text(" 125 ")
+    assert valid_text.kind is SettingsUiOutcomeKind.Staged
+    assert model.draft.accumulation_ms == 125u32
+
+    let zero_direct = model.set_accumulation_ms(0u32)
+    assert zero_direct.kind is SettingsUiOutcomeKind.ValidationRejected
+    match zero_direct.issue.clone() {
+        .Some(issue) => {
+            assert issue.kind is SettingsUiIssueKind.ValidationFailed
+            assert issue.source == .Some(SettingsError.AccumulationOutOfRange { value: 0u32 })
+        }
+        .None => assert false,
+    }
+
+    let empty_dir = model.set_output_dir("   ")
+    assert empty_dir.kind is SettingsUiOutcomeKind.ValidationRejected
+    let control_dir = model.set_output_dir("bad\npath")
+    assert control_dir.kind is SettingsUiOutcomeKind.ValidationRejected
+
+    let bad_number = model.set_bench_number_text(SettingsUiBenchField.FrequencyHz, "nope")
+    assert bad_number.kind is SettingsUiOutcomeKind.ValidationRejected
+    match bad_number.issue.clone() {
+        .Some(issue) => {
+            assert issue.kind is SettingsUiIssueKind.InvalidNumber
+            assert issue.field == .Some(SettingsField.WavegenFrequency)
+        }
+        .None => assert false,
+    }
+    let zero_frequency = model.set_bench_number_text(SettingsUiBenchField.FrequencyHz, "0")
+    assert zero_frequency.kind is SettingsUiOutcomeKind.ValidationRejected
+    match zero_frequency.issue.clone() {
+        .Some(issue) => {
+            assert issue.field == .Some(SettingsField.WavegenFrequency)
+            assert issue.source == .Some(SettingsError.BenchPreset { source: BenchPresetError.WavegenFrequencyRange })
+        }
+        .None => assert false,
+    }
+    assert model.draft.bench_preset.wavegen.frequency_hz == DEFAULT_WAVEGEN_FREQUENCY_HZ
+
+    let conflict_bindings: Vec<str> = ["left"]
+    let conflict = model.stage_shortcut_bindings(PlaybackAction.TogglePlayback, conflict_bindings)
+    assert conflict.kind is SettingsUiOutcomeKind.ValidationRejected
+    match conflict.issue.clone() {
+        .Some(issue) => {
+            assert issue.kind is SettingsUiIssueKind.ValidationFailed
+            assert issue.field == .Some(SettingsField.PlaybackShortcuts)
+            match issue.source.clone() {
+                .Some(SettingsError.Shortcut { source }) => match source {
+                    ShortcutError.DuplicateBinding { binding } => assert binding == "left",
+                    _ => assert false,
+                }
+                _ => assert false,
+            }
+        }
+        .None => assert false,
+    }
+    assert model.draft.playback_shortcuts.bindings(PlaybackAction.TogglePlayback).get_cloned(0) == .Some("space")
+
+    let shortcut_ok = model.reset_shortcuts()
+    assert shortcut_ok.kind is SettingsUiOutcomeKind.Staged
+    assert settings_ui_shortcut_status(model.draft) is SettingsUiShortcutStatus.Default
+    let custom_shortcuts = model.draft.playback_shortcuts.clone()
+    let next_bindings: Vec<str> = ["shift-space"]
+    custom_shortcuts.set_bindings(PlaybackAction.TogglePlayback, next_bindings)?
+    model.set_playback_shortcuts(custom_shortcuts)
+    assert settings_ui_shortcut_status(model.draft) is SettingsUiShortcutStatus.Custom
+
+    let waveform = model.set_wavegen_waveform(WaveformFunction.Square)
+    assert waveform.kind is SettingsUiOutcomeKind.Staged
+    model.set_wavegen_sync(false)
+    assert model.draft.bench_preset.wavegen.waveform is WaveformFunction.Square
+    assert !model.draft.bench_preset.wavegen.sync
+    let applied = model.apply_group(SettingsGroup.Bench)
+    assert applied.kind is SettingsUiOutcomeKind.Applied
+    assert model.committed.bench_preset.wavegen.waveform is WaveformFunction.Square
+    assert !model.committed.bench_preset.wavegen.sync
+}
+
+test "settings ui recovery backup reset details and close prompt stay truthful" {
+    let original = Settings.default()
+    let outcome = SettingsLoadOutcome {
+        settings: original.clone()
+        issues: [
+            SettingsIssue { kind: SettingsIssueKind.UnknownKey { line: 2u64, key: "obsolete_key".clone() } },
+            SettingsIssue { kind: SettingsIssueKind.InvalidValue { line: 3u64, key: "theme".clone(), value: "neon".clone() } },
+        ]
+        recovered_corrupt: true
+    }
+    let model = SettingsUiModel.from_load_outcome("/settings.conf", "/settings.conf.backup", outcome)
+    assert model.path == "/settings.conf"
+    assert model.recovery.recovered_corrupt
+    assert model.recovery.issue_count == 2u64
+    assert model.recovery.backup_available
+    assert model.recovery.details.len() == 2u64
+    assert model.committed.theme is ThemeMode.Dark
+
+    let descriptor = settings_ui_recovery_descriptor(model.recovery.clone(), context_ui_metrics(14.0))
+    assert descriptor.title == "Settings recovered"
+    assert descriptor.summary.contains("2")
+    assert descriptor.details.contains("obsolete_key")
+    assert descriptor.details.contains("neon")
+    assert !descriptor.backup.state.is_disabled()
+    assert !descriptor.reset.state.is_disabled()
+    assert !descriptor.detail_action.state.is_disabled()
+
+    let missing_recovery = SettingsUiRecovery {
+        path: "/settings.conf".clone()
+        backup_path: "".clone()
+        recovered_corrupt: false
+        issue_count: 0u64
+        backup_available: false
+        details: []
+    }
+    let missing_descriptor = settings_ui_recovery_descriptor(missing_recovery, context_ui_metrics(14.0))
+    assert missing_descriptor.backup.state == ContextUiControlState.Disabled(ContextUiDisabledReason.NoBackupAvailable)
+    assert !missing_descriptor.reset.state.is_disabled()
+
+    let backup = Settings.default()
+    backup.theme = ThemeMode.Light
+    backup.accumulation_ms = 120u32
+    let restored = model.restore_backup(backup.clone())
+    assert restored.kind is SettingsUiOutcomeKind.RecoveryRestored
+    assert restored.revision == 2u64
+    assert model.committed.theme is ThemeMode.Light
+    assert model.draft.accumulation_ms == 120u32
+    assert !model.recovery.backup_available
+    let again = model.restore_backup(backup.clone())
+    assert again.kind is SettingsUiOutcomeKind.ValidationRejected
+    assert again.issue.is_some()
+
+    model.set_theme(ThemeMode.Dark)
+    let close_prompt = model.request_close()
+    assert close_prompt.kind is SettingsUiOutcomeKind.ClosePrompt
+    assert model.phase is SettingsUiPhase.ClosePrompt
+    let prompt_outline = settings_ui_outline(model.clone(), 14.0)
+    assert settings_ui_test_notice_present(prompt_outline.clone(), "settings-unsaved-close")
+    match settings_ui_test_find_control(prompt_outline.clone(), "settings.keep-editing") {
+        .Some(control) => assert control.label == "Keep Editing",
+        .None => assert false,
+    }
+    match settings_ui_test_find_control(prompt_outline.clone(), "settings.discard-close") {
+        .Some(control) => assert control.label == "Discard",
+        .None => assert false,
+    }
+    match settings_ui_test_find_control(prompt_outline, "settings.apply.all") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation),
+        .None => assert false,
+    }
+    model.keep_editing()
+    assert model.phase is SettingsUiPhase.Open
+    assert model.focus_action == .Some(SettingsUiAction.Close)
+    let prompt_again = model.request_close()
+    assert prompt_again.kind is SettingsUiOutcomeKind.ClosePrompt
+    let dismissed = model.request_close()
+    assert dismissed.kind is SettingsUiOutcomeKind.ConfirmationDismissed
+    assert model.phase is SettingsUiPhase.Open
+    let prompt_third = model.request_close()
+    assert prompt_third.kind is SettingsUiOutcomeKind.ClosePrompt
+    model.confirm_discard_and_close()
+    assert model.phase is SettingsUiPhase.Closed
+    assert model.draft.theme is ThemeMode.Light
+    let blocked = model.set_theme(ThemeMode.System)
+    assert blocked.kind is SettingsUiOutcomeKind.Blocked
+    let closed_outline = settings_ui_outline(model.clone(), 14.0)
+    match settings_ui_test_find_control(closed_outline, "settings.close") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.EditorClosed),
+        .None => assert false,
+    }
+}
+
+test "settings ui outline exposes all six groups controls notices and render descriptors" {
+    let model = SettingsUiModel.with_path("/settings.conf", Settings.default())
+    let custom_shortcuts = model.draft.playback_shortcuts.clone()
+    let bindings: Vec<str> = ["shift-space"]
+    custom_shortcuts.set_bindings(PlaybackAction.TogglePlayback, bindings)?
+    model.set_playback_shortcuts(custom_shortcuts)
+    model.set_default_source(DefaultSource.Replay)
+    let outline = settings_ui_outline(model.clone(), 14.0)
+    for key in [
+        "settings-startup",
+        "settings-recordings",
+        "settings-preview",
+        "settings-playback",
+        "settings-bench",
+        "settings-developer",
+        "settings-actions",
+    ] {
+        assert settings_ui_test_has_section(outline.clone(), key)
+    }
+    assert settings_ui_test_row_value(outline.clone(), "settings-shortcuts-status") == .Some("Custom bindings")
+    assert settings_ui_test_row_value(outline.clone(), "settings-state-save") == .Some("Up to date")
+    match settings_ui_test_find_control(outline.clone(), "settings.apply.startup") {
+        .Some(control) => assert !control.state.is_disabled(),
+        .None => assert false,
+    }
+    match settings_ui_test_find_control(outline.clone(), "settings.apply.bench") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.NoPendingChanges),
+        .None => assert false,
+    }
+    match settings_ui_test_find_control(outline.clone(), "settings.copy-destination") {
+        .Some(control) => assert !control.state.is_disabled(),
+        .None => assert false,
+    }
+    match settings_ui_test_find_control(outline.clone(), "settings.choose-destination") {
+        .Some(control) => assert !control.state.is_disabled(),
+        .None => assert false,
+    }
+    match settings_ui_test_find_control(outline.clone(), "settings.edit.voice_commands") {
+        .Some(control) => assert control.state == ContextUiControlState.On,
+        .None => assert false,
+    }
+    match settings_ui_test_find_control(outline.clone(), "settings.edit.fit_to_window") {
+        .Some(control) => assert control.state == ContextUiControlState.On,
+        .None => assert false,
+    }
+    let control_count = settings_ui_test_check_controls(outline.clone())
+    assert control_count > 40u64
+    assert outline.focus_key.len() > 0u64
+    let rendered = render_settings_ui_outline(outline)
+    assert rendered.contains("surface=settings;phase=open;title=Settings")
+    assert rendered.contains("dirty=true")
+    assert rendered.contains("section=settings-startup;title=Startup")
+    assert rendered.contains("row=settings-shortcuts-status;label=Shortcut status;value=Custom bindings")
+    assert rendered.contains("notice=") == false
+
+    let clean = SettingsUiModel.new(Settings.default())
+    let clean_outline = settings_ui_outline(clean, 14.0)
+    let clean_rendered = render_settings_ui_outline(clean_outline)
+    assert clean_rendered.contains("dirty=false")
+    assert clean_rendered.contains("auto_save=clean")
+    match settings_ui_test_find_control(settings_ui_outline(SettingsUiModel.new(Settings.default()), 14.0), "settings.save") {
+        .Some(control) => assert control.state == ContextUiControlState.Disabled(ContextUiDisabledReason.NoPendingChanges),
+        .None => assert false,
+    }
+}
+
+test "settings ui sync helpers roundtrip real settings and interactive state" {
+    let defaults = Settings.default()
+    let values = settings_ui_interactive_values(defaults.clone())
+    assert values.startup_source is InteractiveStartupSource.Camera
+    assert values.startup_window is InteractiveWindowPreset.Standard
+    assert values.destination is InteractiveDirectorySetting.Default
+    assert values.voice_commands is InteractiveToggle.On
+    assert values.saved_appearance is InteractiveAppearance.Dark
+    assert values.fit_preview is InteractiveToggle.On
+    assert values.default_centre_view is InteractiveCentreView.Events
+    assert values.needle_channel is InteractiveScopeChannel.Ch4
+    assert values.needle_limits is .Limited { lower_um: -2000i64, upper_um: 2000i64 }
+    assert values.shortcut_profile is InteractiveShortcutProfile.Standard
+    assert values.auto_bench is InteractiveToggle.Off
+    assert values.auto_camera is InteractiveToggle.On
+    assert values.precalibrate_hot_pixels is InteractiveToggle.Off
+    assert values.darken_displays is InteractiveToggle.Off
+    assert values.development_metrics is InteractiveToggle.Off
+    assert values.wavegen_config.label().contains("Sine")
+    assert values.scope_config.label().contains("CH4")
+
+    let restored = settings_ui_settings_with_interactive_values(Settings.default(), values.clone())?
+    assert restored.same_as(defaults.clone())
+
+    let modified = Settings.default()
+    modified.output_dir = "recordings/exp 1".clone()
+    modified.theme = ThemeMode.Light
+    modified.default_centre_view = CentreView.Piezo
+    modified.needle_scope_channel = ScopeChannel.Two
+    modified.developer_mode = true
+    modified.fit_to_window = false
+    let modified_values = settings_ui_interactive_values(modified.clone())
+    assert modified_values.destination.label() == "recordings/exp 1"
+    assert modified_values.saved_appearance is InteractiveAppearance.Light
+    assert modified_values.default_centre_view is InteractiveCentreView.Contact
+    assert modified_values.needle_channel is InteractiveScopeChannel.Ch2
+    assert modified_values.development_metrics is InteractiveToggle.On
+    assert modified_values.fit_preview is InteractiveToggle.Off
+    let restored_modified = settings_ui_settings_with_interactive_values(Settings.default(), modified_values)?
+    assert restored_modified.same_as(modified.clone())
+
+    let interactive = settings_ui_sync_interactive(modified.clone(), InteractiveSettingsState {})
+    assert interactive.status is InteractiveSettingsStatus.Clean
+    assert interactive.draft.destination.label() == "recordings/exp 1"
+    assert interactive.draft.saved_appearance is InteractiveAppearance.Light
+    assert interactive.accepted.default_centre_view is InteractiveCentreView.Contact
+
+    let unsupported_source = InteractiveSettingsValues {
+        startup_source: InteractiveStartupSource.Synthetic
+    }
+    let source_error = settings_ui_settings_with_interactive_values(Settings.default(), unsupported_source)
+    match source_error {
+        .Err(error) => assert error is SettingsUiSyncError.UnsupportedStartupSource,
+        .Ok(_) => assert false,
+    }
+    let unsupported_limits = InteractiveSettingsValues {
+        needle_limits: InteractiveNeedleLimits.Unrestricted
+    }
+    let limits_error = settings_ui_settings_with_interactive_values(Settings.default(), unsupported_limits)
+    match limits_error {
+        .Err(error) => assert error is SettingsUiSyncError.UnsupportedNeedleLimits,
+        .Ok(_) => assert false,
+    }
+    let unsupported_shortcuts = InteractiveSettingsValues {
+        shortcut_profile: InteractiveShortcutProfile.Custom { label: "custom".clone() }
+    }
+    match settings_ui_settings_with_interactive_values(Settings.default(), unsupported_shortcuts) {
+        .Err(error) => assert error is SettingsUiSyncError.UnsupportedShortcutProfile,
+        .Ok(_) => assert false,
+    }
+}

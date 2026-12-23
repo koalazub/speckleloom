@@ -753,3 +753,268 @@ test "render does not mutate hardware snapshots or create notices" {
     assert ShakerOutput.from_wavegen_output(prophesee_capture.safety.WavegenOutputState.DisarmPending { generation: 1u64, trigger: prophesee_capture.safety.DisarmTrigger.RecordingStop }) is ShakerOutput.DisarmPending
     assert ShakerOutput.from_wavegen_output(prophesee_capture.safety.WavegenOutputState.Faulted { cause: prophesee_capture.safety.DisarmFault.LinkUnavailable }) is ShakerOutput.Faulted
 }
+
+test "bench apply transactions confirm only matching readbacks and fence stale generations" {
+    let tx = BenchApplyTransaction.new()
+    assert tx.state is BenchApplyState.Idle
+    assert !tx.state.is_pending()
+    assert !tx.state.is_confirmed()
+    match tx.begin_wavegen(valid_wavegen_settings(), 0u64, 100u64) {
+        .Err(error) => match error {
+            BenchReadbackError.InvalidGeneration { generation } => assert generation == 0u64,
+            _ => assert false
+        }
+        .Ok(()) => assert false
+    }
+    assert tx.begin_wavegen(valid_wavegen_settings(), 1u64, 100u64).is_ok()
+    assert tx.state.is_pending()
+    match tx.state {
+        BenchApplyState.Pending { generation, deadline_ms } => {
+            assert generation == 1u64
+            assert deadline_ms == 100u64 + BENCH_APPLY_TIMEOUT_MS
+        }
+        _ => assert false
+    }
+    let matching_params = WavegenParameters.Supplied {
+        function: WavegenFunction.Sine
+        amplitude_vpp: 0.36
+        offset_v: 0.0
+        frequency_hz: 0.5
+    }
+    match tx.confirm_wavegen(2u64, matching_params, LoadReadback.FiftyOhm, SyncReadback.On) {
+        .Err(error) => match error {
+            BenchReadbackError.StaleGeneration { expected, received } => {
+                assert expected == 1u64
+                assert received == 2u64
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert tx.state.is_pending()
+    match tx.confirm_wavegen(1u64, WavegenParameters.Unknown, LoadReadback.FiftyOhm, SyncReadback.On) {
+        .Err(error) => match error {
+            BenchReadbackError.ReadbackUnknown(domain) => assert domain is HardwareDomain.WaveformGenerator,
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    match tx.confirm_wavegen(1u64, matching_params, LoadReadback.FiftyOhm, SyncReadback.Unknown) {
+        .Err(error) => match error {
+            BenchReadbackError.ReadbackUnknown(domain) => assert domain is HardwareDomain.WaveformGenerator,
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    let wrong_params = WavegenParameters.Supplied {
+        function: WavegenFunction.Sine
+        amplitude_vpp: 0.36
+        offset_v: 0.1
+        frequency_hz: 0.5
+    }
+    match tx.confirm_wavegen(1u64, wrong_params, LoadReadback.FiftyOhm, SyncReadback.On) {
+        .Err(error) => assert error is BenchReadbackError.ReadbackMismatch,
+        .Ok(_) => assert false
+    }
+    assert tx.state.is_pending()
+    match tx.confirm_wavegen(1u64, matching_params, LoadReadback.FiftyOhm, SyncReadback.On) {
+        .Ok(state) => assert state is BenchApplyState.Confirmed { generation: 1u64 },
+        .Err(_) => assert false
+    }
+    assert tx.state.is_confirmed()
+    assert tx.expected_wavegen is Option.None
+    match tx.confirm_wavegen(1u64, matching_params, LoadReadback.FiftyOhm, SyncReadback.On) {
+        .Err(error) => assert error is BenchReadbackError.NoPending,
+        .Ok(state) => {
+            assert false
+            let _ = state
+        }
+    }
+
+    let scope_tx = BenchApplyTransaction.new()
+    assert scope_tx.begin_scope(valid_scope_settings(), 5u64, 1_000u64).is_ok()
+    match scope_tx.confirm_scope(5u64, ScopeReadback.Unknown) {
+        .Err(error) => match error {
+            BenchReadbackError.ReadbackUnknown(domain) => assert domain is HardwareDomain.Oscilloscope,
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert scope_tx.state.is_pending()
+    let wrong_scope = ScopeReadback.Supplied {
+        channel: ScopeChannel.Four
+        scale_v_per_div: 0.2
+        timebase_s_per_div: 0.5
+        coupling: ScopeCoupling.Ac
+    }
+    match scope_tx.confirm_scope(5u64, wrong_scope) {
+        .Err(error) => assert error is BenchReadbackError.ReadbackMismatch,
+        .Ok(_) => assert false
+    }
+    let good_scope = ScopeReadback.Supplied {
+        channel: ScopeChannel.Four
+        scale_v_per_div: 0.2
+        timebase_s_per_div: 0.5
+        coupling: ScopeCoupling.Dc
+    }
+    match scope_tx.confirm_scope(5u64, good_scope) {
+        .Ok(state) => assert state is BenchApplyState.Confirmed { generation: 5u64 },
+        .Err(_) => assert false
+    }
+
+    let needle_tx = BenchApplyTransaction.new()
+    assert needle_tx
+        .begin_needle_limits(NeedleLimits { min_mm: -2.0, max_mm: 2.0 }, 3u64, 50u64)
+        .is_ok()
+    match needle_tx.confirm_needle_limits(3u64, NeedleLimitsReading.Unknown) {
+        .Err(error) => match error {
+            BenchReadbackError.ReadbackUnknown(domain) => assert domain is HardwareDomain.Oscilloscope,
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    let wrong_limits = NeedleLimitsReading.Configured { min_mm: -1.0, max_mm: 2.0 }
+    match needle_tx.confirm_needle_limits(3u64, wrong_limits) {
+        .Err(error) => assert error is BenchReadbackError.ReadbackMismatch,
+        .Ok(_) => assert false
+    }
+    let good_limits = NeedleLimitsReading.Configured { min_mm: -2.0, max_mm: 2.0 }
+    match needle_tx.confirm_needle_limits(3u64, good_limits) {
+        .Ok(state) => assert state.is_confirmed(),
+        .Err(_) => assert false
+    }
+}
+
+test "bench apply transactions expire stale fail and reject with typed causes" {
+    let tx = BenchApplyTransaction.new()
+    assert tx.begin_scope(valid_scope_settings(), 5u64, 1_000u64).is_ok()
+    match tx.expire(5u64, 1_000u64 + BENCH_APPLY_TIMEOUT_MS - 1u64) {
+        .Err(error) => match error {
+            BenchReadbackError.DeadlineNotReached { deadline_ms, now_ms } => {
+                assert deadline_ms == 1_000u64 + BENCH_APPLY_TIMEOUT_MS
+                assert now_ms == 1_000u64 + BENCH_APPLY_TIMEOUT_MS - 1u64
+            }
+            _ => assert false
+        }
+        .Ok(()) => assert false
+    }
+    assert tx.state.is_pending()
+    match tx.expire(6u64, 1_000u64 + BENCH_APPLY_TIMEOUT_MS) {
+        .Err(error) => match error {
+            BenchReadbackError.StaleGeneration { expected, received } => {
+                assert expected == 5u64
+                assert received == 6u64
+            }
+            _ => assert false
+        }
+        .Ok(()) => assert false
+    }
+    assert tx.expire(5u64, 1_000u64 + BENCH_APPLY_TIMEOUT_MS).is_ok()
+    match tx.state {
+        BenchApplyState.Failed { generation, cause } => {
+            assert generation == 5u64
+            match cause {
+                BenchReadbackError.DeadlineExceeded { generation: cause_gen, deadline_ms, now_ms } => {
+                    assert cause_gen == 5u64
+                    assert deadline_ms == 1_000u64 + BENCH_APPLY_TIMEOUT_MS
+                    assert now_ms == 1_000u64 + BENCH_APPLY_TIMEOUT_MS
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    match tx.expire(5u64, 1_000u64 + BENCH_APPLY_TIMEOUT_MS + 10u64) {
+        .Err(error) => assert error is BenchReadbackError.NoPending,
+        .Ok(()) => assert false
+    }
+    assert tx.state.label().contains("timed out")
+
+    let fail_tx = BenchApplyTransaction.new()
+    assert fail_tx.begin_wavegen(valid_wavegen_settings(), 7u64, 0u64).is_ok()
+    match fail_tx.fail(8u64, BenchReadbackError.DeviceUnavailable(HardwareDomain.WaveformGenerator)) {
+        .Err(error) => match error {
+            BenchReadbackError.StaleGeneration { expected, received } => {
+                assert expected == 7u64
+                assert received == 8u64
+            }
+            _ => assert false
+        }
+        .Ok(()) => assert false
+    }
+    assert fail_tx.state.is_pending()
+    assert fail_tx
+        .fail(7u64, BenchReadbackError.DeviceUnavailable(HardwareDomain.WaveformGenerator))
+        .is_ok()
+    match fail_tx.state {
+        BenchApplyState.Failed { generation, cause } => {
+            assert generation == 7u64
+            match cause {
+                BenchReadbackError.DeviceUnavailable(domain) => assert domain is HardwareDomain.WaveformGenerator,
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let reject_tx = BenchApplyTransaction.new()
+    reject_tx.reject(SetupBenchRejection.Validation(RailValidation.FunctionMissing))
+    match reject_tx.state {
+        BenchApplyState.Rejected { rejection } => match rejection {
+            SetupBenchRejection.Validation(validation) => {
+                assert validation is RailValidation.FunctionMissing
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    assert reject_tx.state.label().contains("Function is not set")
+    assert !reject_tx.state.is_pending()
+    assert BenchReadbackError.ReadbackMismatch.remedy().contains("front panel")
+}
+
+test "bench operation readiness reports typed gates without mutating state" {
+    let st = SetupBenchState {}
+    match st.operation_readiness(SetupBenchOperation.CheckCamera) {
+        .Err(SetupBenchRejection.Unavailable(RailReason.SupervisorUnknown)) => {}
+        _ => assert false
+    }
+    match st.operation_readiness(SetupBenchOperation.OpenDestinationFolder) {
+        .Err(SetupBenchRejection.Validation(RailValidation.DestinationNotConfigured)) => {}
+        _ => assert false
+    }
+    match st.operation_readiness(SetupBenchOperation.ConfigureWavegen) {
+        .Err(SetupBenchRejection.Unavailable(RailReason.SupervisorUnknown)) => {}
+        _ => assert false
+    }
+    assert st.setup.camera is DeviceCheck.Unknown
+
+    let ready = ready_bench_state()
+    ready.setup.control = DeviceCheck.Ready
+    ready.setup.destination = DestinationFolder.Configured { path: "/recordings" }
+    fill_valid_wavegen_draft(mut ready)
+    fill_valid_scope_draft(mut ready)
+    let _ = ready.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.NeedleMinMm, text: "-2" })
+    let _ = ready.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.NeedleMaxMm, text: "2" })
+    assert ready.operation_readiness(SetupBenchOperation.CheckCamera).is_ok()
+    assert ready.operation_readiness(SetupBenchOperation.OpenDestinationFolder).is_ok()
+    assert ready.operation_readiness(SetupBenchOperation.ReconnectPiezo).is_ok()
+    assert ready.operation_readiness(SetupBenchOperation.ConfigureWavegen).is_ok()
+    assert ready.operation_readiness(SetupBenchOperation.ArmWavegenShaker).is_ok()
+    assert ready.operation_readiness(SetupBenchOperation.DisarmShaker).is_ok()
+    assert ready.operation_readiness(SetupBenchOperation.ConfigureScope).is_ok()
+    assert ready.operation_readiness(SetupBenchOperation.CalibrateNeedle).is_ok()
+    assert ready.operation_readiness(SetupBenchOperation.ApplyNeedleSoftLimits).is_ok()
+    assert ready.operation_readiness(SetupBenchOperation.RestoreBenchDisplays).is_ok()
+
+    let _ = ready.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.WavegenAmplitudeVpp, text: "abc" })
+    match ready.operation_readiness(SetupBenchOperation.ConfigureWavegen) {
+        .Err(SetupBenchRejection.Validation(RailValidation.InvalidNumber(BenchNumberField.WavegenAmplitudeVpp))) => {}
+        _ => assert false
+    }
+    match ready.operation_readiness(SetupBenchOperation.ArmWavegenShaker) {
+        .Err(SetupBenchRejection.Validation(RailValidation.InvalidNumber(BenchNumberField.WavegenAmplitudeVpp))) => {}
+        _ => assert false
+    }
+    assert ready.notice is Option.None
+}

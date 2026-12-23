@@ -141,6 +141,7 @@ pub enum PlotError {
     TooManyLegends { count: u64, limit: u64 }
     InvalidBandRange { index: u64 }
     InvalidMarkerValue { index: u64 }
+    InvalidOverlayRange
     SampleStateConflict
     RetainedBytesExceeded { bytes: u64, limit: u64 }
 }
@@ -163,6 +164,95 @@ pub struct PlotBounds {
     pub y: f32
     pub w: f32
     pub h: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlotTimeSpan {
+    pub start_us: u64
+    pub end_us_exclusive: u64
+}
+
+pub fn PlotTimeSpan.new(start_us: u64, end_us_exclusive: u64) -> Option<PlotTimeSpan> {
+    if end_us_exclusive <= start_us {
+        return .None
+    }
+    .Some(PlotTimeSpan { start_us: start_us, end_us_exclusive: end_us_exclusive })
+}
+
+pub fn PlotTimeSpan.span_us(span: PlotTimeSpan) -> u64 {
+    std.u64.saturating_sub(span.end_us_exclusive, span.start_us)
+}
+
+pub fn PlotTimeSpan.contains(span: PlotTimeSpan, sensor_time_us: u64) -> bool {
+    sensor_time_us >= span.start_us && sensor_time_us < span.end_us_exclusive
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlotReadoutUnavailable {
+    NoData
+    CursorUnset
+    CursorOutsideData
+    StateUnavailable
+    SeriesUnavailable
+}
+
+pub fn PlotReadoutUnavailable.label(reason: PlotReadoutUnavailable) -> str {
+    match reason {
+        .NoData => "No data"
+        .CursorUnset => "Cursor not set"
+        .CursorOutsideData => "Cursor outside data"
+        .StateUnavailable => "Plot unavailable"
+        .SeriesUnavailable => "Series unavailable"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct PlotActivityCursorReadout {
+    pub cursor_us: u64
+    pub bin_start_us: u64
+    pub total_count: u64
+    pub on_count: Option<u64>
+    pub off_count: Option<u64>
+}
+
+@derive(Copy, Eq)
+pub enum PlotActivityReadout {
+    Value { readout: PlotActivityCursorReadout }
+    Unavailable { reason: PlotReadoutUnavailable }
+}
+
+pub fn PlotActivityReadout.label(readout: PlotActivityReadout) -> str {
+    match readout {
+        .Value { readout } => {
+            let ms = std.text.fmt_f64_fixed(readout.cursor_us.to_f64() / 1000.0, 3u64)
+            match (readout.on_count, readout.off_count) {
+                (.Some(on), .Some(off)) => "Cursor ${ms} ms: ${readout.total_count} events · ON ${on} · OFF ${off}"
+                _ => "Cursor ${ms} ms: ${readout.total_count} events · ON/OFF unavailable"
+            }
+        }
+        .Unavailable { reason } => "Unavailable: ${reason.label()}"
+    }
+}
+
+pub enum PlotValueReadout {
+    Value {
+        series_index: u64
+        label: str
+        sensor_time_us: u64
+        value: f64
+    }
+    Unavailable { reason: PlotReadoutUnavailable }
+}
+
+pub fn plot_value_readout_label(readout: PlotValueReadout) -> str {
+    match readout {
+        .Value { series_index, label, sensor_time_us, value } => {
+            let ms = std.text.fmt_f64_fixed(sensor_time_us.to_f64() / 1000.0, 3u64)
+            let value_text = std.text.fmt_f64_fixed(value, 3u64)
+            "Series ${series_index} · ${label} @ ${ms} ms: ${value_text}"
+        }
+        .Unavailable { reason } => "Unavailable: ${reason.label()}"
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -226,6 +316,8 @@ pub struct PlotModel {
     pub bands: Vec<PlotBand>
     pub markers: Vec<PlotMarker>
     pub legends: Vec<PlotLegendEntry>
+    pub cursor_us: Option<u64> = .None
+    pub range_overlay: Option<PlotTimeSpan> = .None
 }
 
 pub struct PlotDownsampleResult {
@@ -298,6 +390,20 @@ pub struct PlotMarkerGeometry {
     pub position: f32
 }
 
+@derive(Copy, Eq, Show)
+pub struct PlotOverlayPoint {
+    pub sensor_time_us: u64
+    pub u: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlotOverlayRange {
+    pub start_us: u64
+    pub end_us_exclusive: u64
+    pub start_u: f32
+    pub end_u: f32
+}
+
 pub struct PlotScene {
     pub kind: PlotKind
     pub title: str
@@ -313,6 +419,8 @@ pub struct PlotScene {
     pub bands: Vec<PlotBandGeometry>
     pub markers: Vec<PlotMarkerGeometry>
     pub legends: Vec<PlotLegendEntry>
+    pub cursor_overlay: Option<PlotOverlayPoint> = .None
+    pub range_overlay: Option<PlotOverlayRange> = .None
 }
 
 pub fn PlotUnit.symbol(unit: PlotUnit) -> str {
@@ -542,6 +650,7 @@ pub fn PlotError.message(error: PlotError) -> str {
         PlotError.TooManyLegends { count, limit } => "Plot has ${count} legends; limit is ${limit}."
         PlotError.InvalidBandRange { index } => "Plot band ${index} has an invalid range."
         PlotError.InvalidMarkerValue { index } => "Plot marker ${index} has an invalid value."
+        PlotError.InvalidOverlayRange => "Plot overlay range is invalid."
         PlotError.SampleStateConflict => "Plot state conflicts with retained samples."
         PlotError.RetainedBytesExceeded { bytes, limit } => "Plot retains ${bytes} bytes; limit is ${limit}."
     }
@@ -753,6 +862,17 @@ pub fn plot_axis_fraction(axis: PlotAxis, value: f64) -> Option<f32> {
     .Some(clamped.to_f32())
 }
 
+pub fn plot_overlay_time_fraction(axis: PlotAxis, sensor_time_us: u64) -> Option<f32> {
+    if !plot_range_valid(axis.range) {
+        return .None
+    }
+    let value_ms = sensor_time_us.to_f64() / 1000.0
+    if !std.f64.is_finite(value_ms) || value_ms < axis.range.min || value_ms > axis.range.max {
+        return .None
+    }
+    plot_axis_fraction(axis, value_ms)
+}
+
 pub fn validate_plot_axis(axis: PlotAxis, axis_id: PlotAxisId) fails { PlotError } {
     if !plot_range_valid(axis.range) {
         fail PlotError.InvalidRange { axis: axis_id }
@@ -934,6 +1054,77 @@ pub fn PlotModel.retained_bytes(model: PlotModel) -> u64 {
     total
 }
 
+pub fn plot_model_series_cursor_readout(
+    model: PlotModel,
+    series_index: u64,
+    cursor_us: u64,
+) -> PlotValueReadout {
+    if !model.state.shows_samples() {
+        return PlotValueReadout.Unavailable { reason: PlotReadoutUnavailable.StateUnavailable }
+    }
+    let series = match model.series.get_view(series_index) {
+        .Some(value) => value
+        .None => return PlotValueReadout.Unavailable { reason: PlotReadoutUnavailable.SeriesUnavailable }
+    }
+    let sample_count = series.samples.len()
+    if sample_count == 0u64 {
+        return PlotValueReadout.Unavailable { reason: PlotReadoutUnavailable.NoData }
+    }
+    let cursor_ms = cursor_us.to_f64() / 1000.0
+    if !std.f64.is_finite(cursor_ms) {
+        return PlotValueReadout.Unavailable { reason: PlotReadoutUnavailable.NoData }
+    }
+    let found = false
+    let best_distance = 0.0
+    let best_sample = PlotSample { x: 0.0, y: 0.0 }
+    let index = 0u64
+    while index < sample_count {
+        match series.samples.get_cloned(index) {
+            .Some(sample) => {
+                let distance = std.f64.abs(sample.x - cursor_ms)
+                if !found || distance < best_distance {
+                    found = true
+                    best_distance = distance
+                    best_sample = sample
+                }
+            }
+            .None => {}
+        }
+        index += 1u64
+    }
+    if !found {
+        return PlotValueReadout.Unavailable { reason: PlotReadoutUnavailable.NoData }
+    }
+    let raw_us = best_sample.x * 1000.0
+    let sample_us: u64 = if raw_us <= 0.0 {
+        0u64
+    } else if std.f64.is_finite(raw_us) {
+        (raw_us + 0.5).to_u64()
+    } else {
+        return PlotValueReadout.Unavailable { reason: PlotReadoutUnavailable.NoData }
+    }
+    PlotValueReadout.Value {
+        series_index: series_index
+        label: series.label.clone()
+        sensor_time_us: sample_us
+        value: best_sample.y
+    }
+}
+
+pub fn PlotModel.cursor_value_readout(model: PlotModel, series_index: u64) -> PlotValueReadout {
+    if !model.state.shows_samples() {
+        return PlotValueReadout.Unavailable { reason: PlotReadoutUnavailable.StateUnavailable }
+    }
+    match model.cursor_us {
+        .Some(cursor_us) => plot_model_series_cursor_readout(model, series_index, cursor_us)
+        .None => PlotValueReadout.Unavailable { reason: PlotReadoutUnavailable.CursorUnset }
+    }
+}
+
+pub fn PlotModel.cursor_value_readout_label(model: PlotModel, series_index: u64) -> str {
+    plot_value_readout_label(model.cursor_value_readout(series_index))
+}
+
 pub fn PlotModel.validate(model: PlotModel) fails { PlotError } {
     if model.title.len() == 0u64 {
         fail PlotError.EmptyTitle
@@ -996,6 +1187,14 @@ pub fn PlotModel.validate(model: PlotModel) fails { PlotError } {
             fail PlotError.InvalidMarkerValue { index: marker_index }
         }
         marker_index += 1u64
+    }
+    match model.range_overlay {
+        .Some(span) => {
+            if span.end_us_exclusive <= span.start_us {
+                fail PlotError.InvalidOverlayRange
+            }
+        }
+        .None => {}
     }
     let total_samples: u64 = PlotModel.total_samples(model)
     if total_samples > PLOT_MAX_SAMPLES {
@@ -1180,7 +1379,31 @@ pub fn plot_scene(model: PlotModel, bounds: PlotBounds, rem: f32) -> PlotScene f
     let series_geometry: Vec<PlotSeriesGeometry> = Vec.with_capacity<PlotSeriesGeometry>(model.series.len())
     let band_geometry: Vec<PlotBandGeometry> = Vec.with_capacity<PlotBandGeometry>(model.bands.len())
     let marker_geometry: Vec<PlotMarkerGeometry> = Vec.with_capacity<PlotMarkerGeometry>(model.markers.len())
+    let cursor_overlay: Option<PlotOverlayPoint> = .None
+    let range_overlay: Option<PlotOverlayRange> = .None
     if model.state.shows_samples() {
+        match model.cursor_us {
+            .Some(cursor_us) => match plot_overlay_time_fraction(model.x_axis, cursor_us) {
+                .Some(u) => cursor_overlay = .Some(PlotOverlayPoint { sensor_time_us: cursor_us, u: u })
+                .None => {}
+            }
+            .None => {}
+        }
+        match model.range_overlay {
+            .Some(span) => match plot_overlay_time_fraction(model.x_axis, span.start_us) {
+                .Some(start_u) => match plot_overlay_time_fraction(model.x_axis, span.end_us_exclusive) {
+                    .Some(end_u) => range_overlay = .Some(PlotOverlayRange {
+                        start_us: span.start_us
+                        end_us_exclusive: span.end_us_exclusive
+                        start_u: start_u
+                        end_u: end_u
+                    })
+                    .None => {}
+                }
+                .None => {}
+            }
+            .None => {}
+        }
         for series in model.series {
             series_geometry.push(plot_series_geometry(model, series))
         }
@@ -1235,5 +1458,7 @@ pub fn plot_scene(model: PlotModel, bounds: PlotBounds, rem: f32) -> PlotScene f
         bands: band_geometry
         markers: marker_geometry
         legends
+        cursor_overlay: cursor_overlay
+        range_overlay: range_overlay
     }
 }

@@ -248,6 +248,8 @@ test "recording picker lists real recordings and opens the selected mcap end to 
             assert st.preview_sequence == 1u64
             assert st.preview_width == 8u32 && st.preview_height == 8u32
             assert st.pending_replay_upload == Option.Some(1u64)
+            assert st.surface is ShellSurface.Replay
+            assert st.replay_section is ReplaySection.Controls
             assert st.recording_recent.len() == 1u64
             assert !st.show_notice
             let negative_at = (4u64 * 8u64 + 3u64) * 4u64
@@ -276,8 +278,84 @@ test "recording picker lists real recordings and opens the selected mcap end to 
             st.on(Msg.ReplayUi(ReplayUiMsg.Transport(ReplayUiTransportAction.Pause)))
             assert st.replay_ui.phase is ReplayUiPhase.Paused
             st.on(Msg.ReplayUi(ReplayUiMsg.Transport(ReplayUiTransportAction.Step)))
-            assert st.replay_session.cursor_us == 10_100u64
-            assert st.replay_ui.cursor_us == 10_100u64
+            assert st.replay_session.cursor_us == 105u64
+            assert st.replay_ui.cursor_us == 105u64
+            st.on(Msg.ReplayUi(ReplayUiMsg.Transport(ReplayUiTransportAction.Step)))
+            assert st.replay_session.cursor_us == 205u64
+            assert st.replay_ui.cursor_us == 205u64
+            st.on(Msg.ReplayUi(ReplayUiMsg.Transport(ReplayUiTransportAction.Step)))
+            assert st.replay_session.cursor_us == 20_000u64
+            st.on(Msg.ReplayUi(ReplayUiMsg.Transport(ReplayUiTransportAction.Step)))
+            assert st.replay_session.cursor_us == 20_000u64
+            st.on(Msg.ReplayUi(ReplayUiMsg.Transport(ReplayUiTransportAction.StepBackward)))
+            assert st.replay_session.cursor_us == 205u64
+            st.on(Msg.ReplayUi(ReplayUiMsg.Transport(ReplayUiTransportAction.StepBackward)))
+            assert st.replay_session.cursor_us == 105u64
+            st.on(Msg.ReplayUi(ReplayUiMsg.Transport(ReplayUiTransportAction.SetIn)))
+            assert st.replay_ui.range == ReplayUiRangeSelection.InOnly { in_us: 105u64 }
+            assert st.runtime.replay_selection is ReplaySelection.Loaded { range: ReplayRangeSelection.None, looping: ReplayLoop.Off, .. }
+            st.on(Msg.ReplayUi(ReplayUiMsg.Transport(ReplayUiTransportAction.Step)))
+            assert st.replay_ui.cursor_us == 205u64
+            st.on(Msg.ReplayUi(ReplayUiMsg.Transport(ReplayUiTransportAction.SetOut)))
+            assert st.replay_ui.range == ReplayUiRangeSelection.Loop { range: ReplayUiRange { start_us: 105u64, end_us: 205u64 } }
+            assert st.replay_ui.loop_enabled == false
+            match st.runtime.replay_selection {
+                ReplaySelection.Loaded { range, looping, .. } => {
+                    assert looping is ReplayLoop.Off
+                    match range {
+                        ReplayRangeSelection.Selected { range } => {
+                            assert range.start_sensor_time_us == 105u64
+                            assert range.end_sensor_time_us_exclusive == 206u64
+                        }
+                        _ => assert false,
+                    }
+                }
+                ReplaySelection.Empty => assert false,
+            }
+            assert st.interactive.replay.range_in is InteractiveReplayTime.At { sensor_time_us: 105u64 }
+            assert st.interactive.replay.range_out is InteractiveReplayTime.At { sensor_time_us: 206u64 }
+            st.on(Msg.ReplayUi(ReplayUiMsg.ToggleLoop))
+            assert st.replay_ui.loop_enabled
+            assert st.interactive.replay.selection is ReplaySelection.Loaded { looping: ReplayLoop.On, .. }
+            let token_before_unload = st.replay_tick_token
+            st.on(Msg.ReplayUi(ReplayUiMsg.Unload))
+            assert st.runtime.replay is ReplayTransportLifecycle.Unloaded
+            assert st.runtime.replay_selection is ReplaySelection.Empty
+            assert st.replay_session.is_unloaded()
+            assert st.replay_ui.phase is ReplayUiPhase.Unavailable
+            assert st.replay_ui.bounds is .None
+            assert st.replay_ui.range is ReplayUiRangeSelection.None
+            assert st.replay_ui.loop_enabled == false
+            assert st.replay_plots.activity_readout.total_on == 0u64
+            assert st.replay_rgba.len() == 0u64
+            assert st.pending_replay_upload is .None
+            assert st.preview_image.is_none()
+            assert st.preview_sequence == 0u64
+            assert st.replay_controls_state is ReplayDataState.Unavailable
+            assert st.replay_timeline_state is ReplayDataState.Unavailable
+            assert st.replay_needle_state is ReplayDataState.Unavailable
+            assert st.replay_piezo_state is ReplayDataState.Unavailable
+            assert st.interactive.replay.transport is ReplayTransportLifecycle.Unloaded
+            assert st.interactive.replay.selection is ReplaySelection.Empty
+            assert st.interactive.replay.range_in is InteractiveReplayTime.Unknown
+            assert st.interactive.replay.range_out is InteractiveReplayTime.Unknown
+            assert st.interactive.replay.cursor is InteractiveReplayTime.Unknown
+            assert st.replay_tick_token > token_before_unload
+            assert st.surface is ShellSurface.Replay
+            assert open_recording_path(mut st, trial_path.clone()).is_ok()
+            assert st.replay_session.state is .Loaded
+            assert st.runtime.replay is ReplayTransportLifecycle.Ready { generation: 2u64 }
+            assert st.replay_generation == 2u64
+            assert st.replay_ui.phase is ReplayUiPhase.Ready
+            assert st.replay_ui.range is ReplayUiRangeSelection.None
+            assert st.replay_ui.loop_enabled == false
+            assert st.replay_session.cursor_us == 100u64
+            assert st.replay_ui.cursor_us == 100u64
+            assert st.preview_sequence == 1u64
+            assert st.pending_replay_upload == Option.Some(1u64)
+            assert st.runtime.replay_selection is ReplaySelection.Loaded { generation: 2u64, range: ReplayRangeSelection.None, looping: ReplayLoop.Off }
+            assert st.recording_recent.len() == 1u64
+            assert !st.show_notice
         }
     }
 }

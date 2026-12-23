@@ -6,11 +6,17 @@ pub const PLOT_DRIVE_WAVEFORM_SAMPLES: u64 = 128u64
 pub struct PlotActivityBin {
     pub start_us: u64
     pub count: u64
+    pub on_count: u64 = 0u64
+    pub off_count: u64 = 0u64
+    pub end_us_exclusive: Option<u64> = Option<u64>.None
 }
 
 pub struct PlotActivitySeries {
     pub bins: Vec<PlotActivityBin>
     pub provenance: PlotProvenance
+    pub cursor_us: Option<u64> = Option<u64>.None
+    pub range_overlay: Option<PlotTimeSpan> = Option<PlotTimeSpan>.None
+    pub has_polarity_data: bool = false
 }
 
 pub fn PlotActivitySeries.bin_count(series: PlotActivitySeries) -> u64 {
@@ -25,6 +31,34 @@ pub fn PlotActivitySeries.total_count(series: PlotActivitySeries) -> u64 {
     total
 }
 
+pub fn PlotActivitySeries.total_on_count(series: PlotActivitySeries) -> u64 {
+    let total: u64 = 0u64
+    for bin in series.bins {
+        total = total.saturating_add(bin.on_count)
+    }
+    total
+}
+
+pub fn PlotActivitySeries.total_off_count(series: PlotActivitySeries) -> u64 {
+    let total: u64 = 0u64
+    for bin in series.bins {
+        total = total.saturating_add(bin.off_count)
+    }
+    total
+}
+
+pub fn PlotActivitySeries.has_polarity_breakdown(series: PlotActivitySeries) -> bool {
+    if series.has_polarity_data {
+        return true
+    }
+    for bin in series.bins {
+        if bin.on_count > 0u64 || bin.off_count > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
 pub fn PlotActivitySeries.is_ordered(series: PlotActivitySeries) -> bool {
     let has_previous = false
     let previous: u64 = 0u64
@@ -36,6 +70,97 @@ pub fn PlotActivitySeries.is_ordered(series: PlotActivitySeries) -> bool {
         has_previous = true
     }
     true
+}
+
+pub fn plot_activity_series_from_bins(
+    buckets: Vec<ActivityBucket>,
+    first_us: u64,
+    last_us: u64,
+    provenance: PlotProvenance,
+) -> PlotActivitySeries {
+    let count = buckets.len()
+    let span = last_us.saturating_sub(first_us).saturating_add(1u64)
+    let bins: Vec<PlotActivityBin> = Vec.with_capacity<PlotActivityBin>(count)
+    let index = 0u64
+    while index < count {
+        match buckets.get_cloned(index) {
+            .Some(bucket) => {
+                let offset_start = if count == 0u64 { 0u64 } else { span.saturating_mul(index) / count }
+                let offset_end = if count == 0u64 { 0u64 } else { span.saturating_mul(index + 1u64) / count }
+                let start_us = first_us.saturating_add(offset_start)
+                let end_us_exclusive: Option<u64> = if index + 1u64 == count {
+                    if last_us < std.u64.MAX { .Some(last_us + 1u64) } else { .None }
+                } else {
+                    .Some(first_us.saturating_add(offset_end))
+                }
+                let on_count = bucket.on_count
+                let off_count = bucket.off_count
+                bins.push(PlotActivityBin {
+                    start_us: start_us
+                    count: on_count.saturating_add(off_count)
+                    on_count: on_count
+                    off_count: off_count
+                    end_us_exclusive: end_us_exclusive
+                })
+            }
+            .None => {}
+        }
+        index += 1u64
+    }
+    PlotActivitySeries {
+        bins: move bins
+        provenance: provenance
+        cursor_us: Option<u64>.None
+        range_overlay: Option<PlotTimeSpan>.None
+        has_polarity_data: true
+    }
+}
+
+pub fn PlotActivitySeries.cursor_readout(series: PlotActivitySeries, cursor_us: u64) -> PlotActivityReadout {
+    let count = series.bins.len()
+    if count == 0u64 {
+        return PlotActivityReadout.Unavailable { reason: PlotReadoutUnavailable.NoData }
+    }
+    let has_polarity = series.has_polarity_breakdown()
+    let index = 0u64
+    while index < count {
+        match series.bins.get_cloned(index) {
+            .Some(bin) => {
+                let next_start: Option<u64> = if index + 1u64 < count {
+                    match series.bins.get_cloned(index + 1u64) {
+                        .Some(next) => .Some(next.start_us)
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                let in_end_range = match bin.end_us_exclusive {
+                    .Some(end) => cursor_us < end
+                    .None => match next_start {
+                        .Some(next) => cursor_us < next
+                        .None => true
+                    }
+                }
+                let contained = cursor_us >= bin.start_us && in_end_range
+                if contained {
+                    let on_count: Option<u64> = if has_polarity { .Some(bin.on_count) } else { .None }
+                    let off_count: Option<u64> = if has_polarity { .Some(bin.off_count) } else { .None }
+                    return PlotActivityReadout.Value {
+                        readout: PlotActivityCursorReadout {
+                            cursor_us: cursor_us
+                            bin_start_us: bin.start_us
+                            total_count: bin.count
+                            on_count: on_count
+                            off_count: off_count
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        index += 1u64
+    }
+    PlotActivityReadout.Unavailable { reason: PlotReadoutUnavailable.CursorOutsideData }
 }
 
 pub fn plot_state_badge_label(state: PlotState) -> str {
@@ -96,27 +221,46 @@ priv fn plot_builder_time_range(min_ms: f64, max_ms: f64) -> PlotRange {
     }
 }
 
-priv fn plot_builder_policy(count: u64) -> PlotDownsamplePolicy {
+priv fn plot_builder_policy_limit(count: u64, limit: u64) -> PlotDownsamplePolicy {
     let max_points: u64 = if count == 0u64 {
         1u64
-    } else if count > PLOT_MAX_SAMPLES {
-        PLOT_MAX_SAMPLES
+    } else if count > limit {
+        limit
     } else {
         count
     }
     PlotDownsamplePolicy { mode: PlotDownsampleMode.MinMaxEnvelope, max_points: max_points }
 }
 
+priv fn plot_builder_policy(count: u64) -> PlotDownsamplePolicy {
+    plot_builder_policy_limit(count, PLOT_MAX_SAMPLES)
+}
+
 priv fn plot_builder_make_series(label: str, raw: Vec<PlotSample>) -> Option<PlotSeries> {
+    plot_builder_make_series_limit(label, raw, PLOT_MAX_SAMPLES)
+}
+
+priv fn plot_builder_make_series_limit(label: str, raw: Vec<PlotSample>, limit: u64) -> Option<PlotSeries> {
     if raw.len() == 0u64 {
         return Option<PlotSeries>.None
     }
-    let policy = plot_builder_policy(raw.len())
+    let policy = plot_builder_policy_limit(raw.len(), limit)
     try {
         Option<PlotSeries>.Some(PlotSeries.new(label, raw.view_of(), policy)?)
     } catch {
         _ => Option<PlotSeries>.None
     }
+}
+
+priv fn plot_builder_activity_overlay(
+    model: PlotModel,
+    cursor_us: Option<u64>,
+    range_overlay: Option<PlotTimeSpan>,
+) -> PlotModel {
+    let updated: PlotModel = model.clone()
+    updated.cursor_us = cursor_us
+    updated.range_overlay = range_overlay
+    updated
 }
 
 priv fn plot_builder_unavailable(
@@ -495,22 +639,32 @@ pub fn needle_drive_waveform_plot(waveform: AppliedWaveform, limits: NeedleSoftL
 pub fn activity_timeline_plot(series: PlotActivitySeries) -> PlotModel {
     let kind = PlotKind.ActivityTimeline
     let provenance = series.provenance
+    let series_cursor = series.cursor_us
+    let series_range = series.range_overlay
     let bin_count = series.bins.len()
     if bin_count == 0u64 {
-        return plot_builder_unavailable(kind, PlotState.Empty, provenance, "Events per bin")
+        let model = plot_builder_unavailable(kind, PlotState.Empty, provenance, "Events per bin")
+        return plot_builder_activity_overlay(model, series_cursor, series_range)
     }
     if !series.is_ordered() {
-        return plot_builder_unavailable(kind, PlotState.Unknown, provenance, "Invalid activity bins")
+        let model = plot_builder_unavailable(kind, PlotState.Unknown, provenance, "Invalid activity bins")
+        return plot_builder_activity_overlay(model, series_cursor, series_range)
     }
+    let has_polarity = series.has_polarity_breakdown()
     let raw: Vec<PlotSample> = []
+    let raw_on: Vec<PlotSample> = []
+    let raw_off: Vec<PlotSample> = []
     let has_bounds = false
     let min_x = 0.0
     let max_x = 0.0
     let max_count: u64 = 0u64
+    let max_polarity: u64 = 0u64
     for bin in series.bins {
         let x = bin.start_us.to_f64() / 1000.0
         if std.f64.is_finite(x) {
             raw.push(PlotSample { x: x, y: bin.count.to_f64() })
+            raw_on.push(PlotSample { x: x, y: bin.on_count.to_f64() })
+            raw_off.push(PlotSample { x: x, y: bin.off_count.to_f64() })
             if !has_bounds {
                 has_bounds = true
                 min_x = x
@@ -522,10 +676,60 @@ pub fn activity_timeline_plot(series: PlotActivitySeries) -> PlotModel {
             if bin.count > max_count {
                 max_count = bin.count
             }
+            if bin.on_count > max_polarity {
+                max_polarity = bin.on_count
+            }
+            if bin.off_count > max_polarity {
+                max_polarity = bin.off_count
+            }
         }
     }
     if raw.len() == 0u64 {
-        return plot_builder_unavailable(kind, PlotState.Empty, provenance, "Events per bin")
+        let model = plot_builder_unavailable(kind, PlotState.Empty, provenance, "Events per bin")
+        return plot_builder_activity_overlay(model, series_cursor, series_range)
+    }
+    if has_polarity {
+        let y_max: f64 = if max_polarity > 0u64 {
+            max_polarity.to_f64() * 1.1
+        } else {
+            1.0
+        }
+        let model = PlotModel.for_kind(
+            kind,
+            PlotState.Ready,
+            provenance,
+            plot_builder_time_range(min_x, max_x),
+            PlotRange { min: 0.0, max: y_max },
+        )
+        let per_series_limit = PLOT_MAX_SAMPLES / 2u64
+        match plot_builder_make_series_limit("ON events per bin", raw_on, per_series_limit) {
+            .Some(plot_series) => {
+                model.series.push(plot_series)
+            }
+            .None => {
+                return plot_builder_activity_overlay(
+                    plot_builder_unavailable(kind, PlotState.Unknown, provenance, "Activity timeline unavailable"),
+                    series_cursor,
+                    series_range,
+                )
+            }
+        }
+        match plot_builder_make_series_limit("OFF events per bin", raw_off, per_series_limit) {
+            .Some(plot_series) => {
+                model.series.push(plot_series)
+            }
+            .None => {
+                return plot_builder_activity_overlay(
+                    plot_builder_unavailable(kind, PlotState.Unknown, provenance, "Activity timeline unavailable"),
+                    series_cursor,
+                    series_range,
+                )
+            }
+        }
+        model.legends.push(PlotLegendEntry.new("ON events per bin", PlotLegendRole.Series))
+        model.legends.push(PlotLegendEntry.new("OFF events per bin", PlotLegendRole.Series))
+        let checked = plot_builder_checked(model, kind, provenance, PlotState.Unknown, "Activity timeline unavailable")
+        return plot_builder_activity_overlay(checked, series_cursor, series_range)
     }
     let y_max: f64 = if max_count > 0u64 {
         max_count.to_f64() * 1.1
@@ -543,8 +747,15 @@ pub fn activity_timeline_plot(series: PlotActivitySeries) -> PlotModel {
         .Some(plot_series) => {
             model.series.push(plot_series)
         }
-        .None => return plot_builder_unavailable(kind, PlotState.Unknown, provenance, "Activity timeline unavailable")
+        .None => {
+            return plot_builder_activity_overlay(
+                plot_builder_unavailable(kind, PlotState.Unknown, provenance, "Activity timeline unavailable"),
+                series_cursor,
+                series_range,
+            )
+        }
     }
     model.legends.push(PlotLegendEntry.new("Events per bin", PlotLegendRole.Series))
-    plot_builder_checked(model, kind, provenance, PlotState.Unknown, "Activity timeline unavailable")
+    let checked = plot_builder_checked(model, kind, provenance, PlotState.Unknown, "Activity timeline unavailable")
+    plot_builder_activity_overlay(checked, series_cursor, series_range)
 }

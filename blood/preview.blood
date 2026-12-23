@@ -207,6 +207,26 @@ pub fn Preview.new(width: u32, height: u32, accumulation_ms: u32) -> Preview fai
 
 pub fn Preview.close(_p: Preview) {}
 
+pub fn Preview.width(p: Preview) -> u32 {
+    p.width
+}
+
+pub fn Preview.height(p: Preview) -> u32 {
+    p.height
+}
+
+pub fn Preview.dimensions(p: Preview) -> (u32, u32) {
+    (p.width, p.height)
+}
+
+pub fn Preview.accumulation_ms(p: Preview) -> u32 {
+    p.accumulation_ms
+}
+
+pub fn Preview.sequence(p: Preview) -> u64 {
+    p.sequence
+}
+
 pub fn Preview.stats(p: Preview) -> PreviewStats {
     let positive_bytes: u64 = std.u64.saturating_mul(p.positive.cap(), 4u64)
     let negative_bytes: u64 = std.u64.saturating_mul(p.negative.cap(), 4u64)

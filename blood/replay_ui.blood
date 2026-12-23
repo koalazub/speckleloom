@@ -1,7 +1,12 @@
 namespace prophesee_capture
 
 pub const REPLAY_UI_MIN_CONTROL_REM: f32 = 1.75
-pub const REPLAY_UI_SCRUBBER_HEIGHT_REM: f32 = 1.75
+pub const REPLAY_UI_SCRUBBER_HEIGHT_REM: f32 = 4.0
+pub const REPLAY_UI_TIMELINE_BAR_HEIGHT_REM: f32 = 2.75
+pub const REPLAY_UI_TIMELINE_BAR_MAX_REM: f32 = 2.0
+pub const REPLAY_UI_TIMELINE_BAR_COUNT: u64 = 40u64
+pub const REPLAY_UI_TIMELINE_MARKER_WIDTH_REM: f32 = 0.1875
+pub const REPLAY_UI_TIMELINE_SELECTION_ALPHA: f32 = 0.22
 pub const REPLAY_UI_ERROR_SLOT_REM: f32 = 1.5
 pub const REPLAY_UI_STATUS_SLOT_REM: f32 = 1.75
 pub const REPLAY_UI_SECTION_GAP_REM: f32 = 0.5
@@ -11,7 +16,7 @@ pub const REPLAY_UI_PROGRESS_WIDTH_REM: f32 = 12.0
 pub const REPLAY_UI_PROGRESS_HEIGHT_REM: f32 = 0.375
 pub const REPLAY_UI_KEYBOARD_SCRUB_STEP_US: u64 = 1_000_000u64
 pub const REPLAY_UI_PRIMARY_WIDTH_REM: f32 = 6.25
-pub const REPLAY_UI_STEP_WIDTH_REM: f32 = 4.25
+pub const REPLAY_UI_STEP_WIDTH_REM: f32 = 5.25
 pub const REPLAY_UI_RANGE_BUTTON_WIDTH_REM: f32 = 3.75
 pub const REPLAY_UI_LOOP_WIDTH_REM: f32 = 4.75
 pub const REPLAY_UI_CLEAR_WIDTH_REM: f32 = 5.5
@@ -21,6 +26,17 @@ pub const REPLAY_UI_MODE_BUTTON_WIDTH_REM: f32 = 8.0
 pub const REPLAY_UI_EXPORT_BUTTON_WIDTH_REM: f32 = 6.0
 pub const REPLAY_UI_BYPASS_WIDTH_REM: f32 = 9.0
 pub const REPLAY_UI_FILTER_TOGGLE_WIDTH_REM: f32 = 6.75
+pub const REPLAY_UI_APPLY_WIDTH_REM: f32 = 4.0
+pub const REPLAY_UI_CANCEL_WIDTH_REM: f32 = 4.0
+pub const REPLAY_UI_SCRUB_STEP_WIDTH_REM: f32 = 4.75
+pub const REPLAY_UI_RESET_WIDTH_REM: f32 = 6.0
+pub const REPLAY_UI_UNLOAD_WIDTH_REM: f32 = 7.25
+pub const REPLAY_UI_BUTTON_PAD_X_REM: f32 = 0.25
+pub const REPLAY_UI_BUTTON_PAD_Y_REM: f32 = 0.125
+pub const REPLAY_UI_FIELD_PAD_X_REM: f32 = 0.375
+pub const REPLAY_UI_FIELD_PAD_Y_REM: f32 = 0.125
+pub const REPLAY_UI_BAR_RADIUS_REM: f32 = 0.0625
+pub const REPLAY_UI_BAND_RADIUS_REM: f32 = 0.125
 
 @derive(Copy, Eq, Show)
 pub enum ReplayUiFailure {
@@ -472,6 +488,7 @@ pub enum ReplayUiTransportAction {
     Pause
     PlayAgain
     Step
+    StepBackward
     SetIn
     SetOut
 }
@@ -482,6 +499,7 @@ pub fn ReplayUiTransportAction.glyph(action: ReplayUiTransportAction) -> str {
         .Pause => "⏸",
         .PlayAgain => "↻",
         .Step => "⏭",
+        .StepBackward => "⏮",
         .SetIn => "⟦",
         .SetOut => "⟧",
     }
@@ -493,6 +511,7 @@ pub fn ReplayUiTransportAction.text(action: ReplayUiTransportAction) -> str {
         .Pause => "Pause",
         .PlayAgain => "Play again",
         .Step => "Step",
+        .StepBackward => "Step back",
         .SetIn => "Set loop start",
         .SetOut => "Set loop end",
     }
@@ -512,9 +531,14 @@ pub fn replay_ui_transport_labels_snapshot() -> str {
     out.push("pause=${ReplayUiTransportAction.Pause.visible_label()}\n")
     out.push("play_again=${ReplayUiTransportAction.PlayAgain.visible_label()}\n")
     out.push("step=${ReplayUiTransportAction.Step.visible_label()}\n")
+    out.push("step_back=${ReplayUiTransportAction.StepBackward.visible_label()}\n")
     out.push("set_in=${ReplayUiTransportAction.SetIn.visible_label()}\n")
     out.push("set_out=${ReplayUiTransportAction.SetOut.visible_label()}")
     out
+}
+
+pub fn replay_ui_reset_label() -> str {
+    "Rewind to start"
 }
 
 @derive(Copy, Eq, Show)
@@ -969,9 +993,11 @@ pub enum ReplayUiCommand {
     Pause
     PlayAgain
     StepForward
+    StepBackward
     Seek { sensor_time_us: u64 }
     SetIn { sensor_time_us: u64 }
     SetOut { sensor_time_us: u64 }
+    SetRange { range: ReplayUiRange }
     ClearRange
     SetLoop { enabled: bool, range: Option<ReplayUiRange> }
     SetRate { rate: ReplayUiRate }
@@ -980,6 +1006,7 @@ pub enum ReplayUiCommand {
     Export { mode: ReplayUiExportMode, range: ReplayUiRange }
     CancelExport
     Reset
+    Unload
 }
 
 pub fn replay_ui_tick_interval_ms(rate: Option<ReplayUiRate>) -> u64 {
@@ -1000,6 +1027,7 @@ pub enum ReplayUiMsg {
     ToggleLoop
     ClearRange
     Reset
+    Unload
     SelectRate(ReplayUiRate)
     ToggleFilter(u64)
     ToggleBypass
@@ -1012,6 +1040,12 @@ pub enum ReplayUiMsg {
     CancelTimecodeEdit
     ScrubTrackpad { event: ReplayUiScrubEvent, track_width_pt: f32 }
     ScrubPointer { x_pt: f32, track_width_pt: f32 }
+    ScrubPointerMove { x_pt: f32, track_width_pt: f32 }
+    ScrubPointerRelease
+    TimelinePointerDown { x_pt: f32, track_width_pt: f32 }
+    TimelinePointerMove { x_pt: f32, track_width_pt: f32 }
+    TimelinePointerUp
+    TimelinePointerCancel
     ScrubStep { forward: bool }
     FocusScrubber
     Noop
@@ -1020,6 +1054,12 @@ pub enum ReplayUiMsg {
 pub struct ReplayUiUpdate {
     pub commands: Vec<ReplayUiCommand>
     pub focus: ReplayUiFocusTarget = ReplayUiFocusTarget.None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiRangeDrag {
+    Idle
+    Dragging { anchor_us: u64, current_us: u64 }
 }
 
 pub struct ReplayUiModel {
@@ -1039,6 +1079,8 @@ pub struct ReplayUiModel {
     pub timecode_field: ui.TextField = ui.TextField {}
     pub scrub: ReplayUiScrubCoalescer = ReplayUiScrubCoalescer {}
     pub scrub_gesture: ReplayUiScrubGesture = ReplayUiScrubGesture.Idle
+    pub pointer_scrub_active: bool = false
+    pub range_drag: ReplayUiRangeDrag = ReplayUiRangeDrag.Idle
 }
 
 priv fn replay_ui_clear_timeline(mut model: ReplayUiModel) {
@@ -1048,6 +1090,8 @@ priv fn replay_ui_clear_timeline(mut model: ReplayUiModel) {
     model.loop_enabled = false
     model.scrub.clear()
     model.scrub_gesture = ReplayUiScrubGesture.Idle
+    model.pointer_scrub_active = false
+    model.range_drag = ReplayUiRangeDrag.Idle
     model.timecode_mode = ReplayUiTimecodeMode.Viewing
     model.timecode_field.set("")
 }
@@ -1172,9 +1216,9 @@ pub fn replay_ui_confirm_cursor(mut model: ReplayUiModel, cursor_us: u64) -> Opt
     match model.scrub.dispatch_ready(model.cursor_us) {
         .Some(target) => {
             model.scrub.mark_dispatched(target)
-            .Some(ReplayUiCommand.Seek { sensor_time_us: target })
+            Option.Some(ReplayUiCommand.Seek { sensor_time_us: target })
         }
-        .None => .None,
+        .None => Option.None,
     }
 }
 
@@ -1517,11 +1561,11 @@ pub fn replay_ui_bypass_enabled(model: ReplayUiModel) -> bool {
 }
 
 pub fn replay_ui_export_mode_enabled(model: ReplayUiModel) -> bool {
-    model.phase.is_interactive() && !model.export.is_busy()
+    model.phase.is_interactive() && !model.export.is_busy() && !(model.export is ReplayUiExportState.Unavailable)
 }
 
 pub fn replay_ui_export_enabled(model: ReplayUiModel) -> bool {
-    if !model.phase.is_interactive() || model.export.is_busy() {
+    if !model.phase.is_interactive() || model.export.is_busy() || model.export is ReplayUiExportState.Unavailable {
         return false
     }
     let .Some(bounds) = model.bounds else {
@@ -1548,6 +1592,37 @@ pub fn replay_ui_timecode_editable(model: ReplayUiModel) -> bool {
     model.phase.is_interactive() && model.bounds is .Some(_)
 }
 
+pub fn replay_ui_reset_enabled(model: ReplayUiModel) -> bool {
+    model.phase.is_interactive() && model.bounds is .Some(_)
+}
+
+pub fn replay_ui_unload_enabled(model: ReplayUiModel) -> bool {
+    match model.phase {
+        .Unavailable => false,
+        _ => true,
+    }
+}
+
+pub fn replay_ui_effective_range(model: ReplayUiModel) -> Option<ReplayUiRange> {
+    match model.range_drag {
+        .Dragging { anchor_us, current_us } => if anchor_us < current_us {
+            .Some(ReplayUiRange { start_us: anchor_us, end_us: current_us })
+        } else if current_us < anchor_us {
+            .Some(ReplayUiRange { start_us: current_us, end_us: anchor_us })
+        } else {
+            .None
+        },
+        .Idle => match model.range {
+            .Loop { range } => .Some(range)
+            _ => .None,
+        },
+    }
+}
+
+pub fn replay_ui_scrubber_accessible_value(model: ReplayUiModel) -> str {
+    "${replay_ui_scrubber_value(model)} · range ${model.range_label()} · loop ${model.loop_label()}"
+}
+
 pub fn replay_ui_filter_toggle_label(index: u64, entry: ReplayUiFilterEntry) -> str {
     let state = if entry.enabled { "On" } else { "Off" }
     "Filter ${index + 1} ${state}"
@@ -1562,7 +1637,12 @@ pub fn replay_ui_snapshot(model: ReplayUiModel) -> str {
 }
 
 pub fn replay_ui_root_id() -> ui.Id {
-    ui.key("replay-ui")
+    ui.key("capture-root")
+        .child("capture-shell")
+        .child("capture-body")
+        .child("replay-surface")
+        .child("replay-content")
+        .child("replay-ui")
 }
 
 pub fn replay_ui_timecode_button_id() -> ui.Id {
@@ -1571,6 +1651,14 @@ pub fn replay_ui_timecode_button_id() -> ui.Id {
 
 pub fn replay_ui_timecode_input_id() -> ui.Id {
     replay_ui_root_id().child("replay-transport").child("replay-timecode-row").child("replay-timecode-input")
+}
+
+pub fn replay_ui_timecode_apply_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-timecode-row").child("replay-timecode-apply")
+}
+
+pub fn replay_ui_timecode_cancel_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-timecode-row").child("replay-timecode-cancel")
 }
 
 pub fn replay_ui_scrubber_action_id() -> ui.Id {
@@ -1587,6 +1675,38 @@ pub fn replay_ui_primary_id() -> ui.Id {
 
 pub fn replay_ui_step_id() -> ui.Id {
     replay_ui_root_id().child("replay-transport").child("replay-controls").child("replay-step")
+}
+
+pub fn replay_ui_step_back_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-controls").child("replay-step-back")
+}
+
+pub fn replay_ui_scrub_back_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-scrub-controls").child("replay-scrub-back")
+}
+
+pub fn replay_ui_scrub_forward_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-scrub-controls").child("replay-scrub-forward")
+}
+
+pub fn replay_ui_reset_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-session-controls").child("replay-reset")
+}
+
+pub fn replay_ui_unload_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-session-controls").child("replay-unload")
+}
+
+pub fn replay_ui_activity_bars_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-scrubber").child("replay-activity-layer").child("replay-activity-bars")
+}
+
+pub fn replay_ui_timeline_current_time_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-timeline-summary").child("replay-current-time")
+}
+
+pub fn replay_ui_timeline_duration_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-timeline-summary").child("replay-duration")
 }
 
 pub fn replay_ui_set_in_id() -> ui.Id {
@@ -1646,11 +1766,7 @@ pub fn replay_ui_focus_id(target: ReplayUiFocusTarget) -> Option<ui.Id> {
     }
 }
 
-priv fn replay_ui_timecode_changed(move change: ui.FieldChange) -> ReplayUiMsg {
-    ReplayUiMsg.TimecodeChanged { change: move change }
-}
-
-priv fn replay_ui_scrubber_input(move event: ui.InputEvent) -> ui.Reply<ReplayUiMsg> {
+priv fn replay_ui_timeline_input(move event: ui.InputEvent) -> ui.Reply<ReplayUiMsg> {
     let rect = event.rect
     let x = event.x
     match event.kind {
@@ -1663,11 +1779,47 @@ priv fn replay_ui_scrubber_input(move event: ui.InputEvent) -> ui.Reply<ReplayUi
             }
             track_width_pt: rect.w
         }),
-        .Down { button: .Left, .. } => .Send(ReplayUiMsg.ScrubPointer {
+        .Down { button: .Left, .. } => .Send(ReplayUiMsg.TimelinePointerDown {
             x_pt: x
             track_width_pt: rect.w
         }),
+        .Move => .Send(ReplayUiMsg.TimelinePointerMove {
+            x_pt: x
+            track_width_pt: rect.w
+        }),
+        .Up { button: .Left } => .Send(ReplayUiMsg.TimelinePointerUp),
+        .Cancel => .Send(ReplayUiMsg.TimelinePointerCancel),
         _ => .Pass,
+    }
+}
+
+priv fn replay_ui_seek_command(mut model: ReplayUiModel, target_us: u64) -> Option<ReplayUiCommand> {
+    model.scrub.retain(target_us)
+    match model.scrub.dispatch_ready(model.cursor_us) {
+        .Some(dispatched) => {
+            model.scrub.mark_dispatched(dispatched)
+            Option.Some(ReplayUiCommand.Seek { sensor_time_us: dispatched })
+        }
+        .None => Option.None
+    }
+}
+
+priv fn replay_ui_pointer_seek_command(
+    mut model: ReplayUiModel,
+    x_pt: f32,
+    track_width_pt: f32,
+    bounds: ReplayUiBounds,
+) -> Option<ReplayUiCommand> {
+    match replay_ui_scrub_at_x(bounds, track_width_pt, x_pt) {
+        .Some(target) => replay_ui_seek_command(mut model, target),
+        .None => .None,
+    }
+}
+
+priv fn replay_ui_push_seek(mut commands: Vec<ReplayUiCommand>, command: Option<ReplayUiCommand>) {
+    match command {
+        .Some(value) => commands.push(value),
+        .None => {}
     }
 }
 
@@ -1694,6 +1846,11 @@ pub fn replay_ui_update(mut model: ReplayUiModel, move msg: ReplayUiMsg) -> Repl
             .Step => {
                 if replay_ui_step_enabled(model) {
                     commands.push(ReplayUiCommand.StepForward)
+                }
+            }
+            .StepBackward => {
+                if replay_ui_step_enabled(model) {
+                    commands.push(ReplayUiCommand.StepBackward)
                 }
             }
             .SetIn => {
@@ -1723,8 +1880,13 @@ pub fn replay_ui_update(mut model: ReplayUiModel, move msg: ReplayUiMsg) -> Repl
             }
         }
         .Reset => {
-            if model.phase.is_interactive() && model.bounds is .Some(_) {
+            if replay_ui_reset_enabled(model) {
                 commands.push(ReplayUiCommand.Reset)
+            }
+        }
+        .Unload => {
+            if replay_ui_unload_enabled(model) {
+                commands.push(ReplayUiCommand.Unload)
             }
         }
         .SelectRate(rate) => {
@@ -1825,6 +1987,13 @@ pub fn replay_ui_update(mut model: ReplayUiModel, move msg: ReplayUiMsg) -> Repl
             if replay_ui_scrubber_enabled(model) && !model.phase.is_seeking() {
                 if event.momentum is .Ended {
                     model.scrub_gesture = ReplayUiScrubGesture.Idle
+                    replay_ui_push_seek(mut commands, match model.scrub.dispatch_ready(model.cursor_us) {
+                        .Some(dispatched) => {
+                            model.scrub.mark_dispatched(dispatched)
+                            Option.Some(ReplayUiCommand.Seek { sensor_time_us: dispatched })
+                        }
+                        .None => Option.None,
+                    })
                 } else {
                     model.scrub_gesture = match event.momentum {
                         .Coasting => ReplayUiScrubGesture.Coasting,
@@ -1857,20 +2026,99 @@ pub fn replay_ui_update(mut model: ReplayUiModel, move msg: ReplayUiMsg) -> Repl
                 let .Some(bounds) = model.bounds else {
                     return ReplayUiUpdate { commands: move commands, focus }
                 }
+                model.pointer_scrub_active = true
+                replay_ui_push_seek(mut commands, replay_ui_pointer_seek_command(mut model, x_pt, track_width_pt, bounds))
+            }
+        }
+        .ScrubPointerMove { x_pt, track_width_pt } => {
+            if model.pointer_scrub_active && replay_ui_scrubber_enabled(model) && !model.phase.is_seeking() {
+                let .Some(bounds) = model.bounds else {
+                    return ReplayUiUpdate { commands: move commands, focus }
+                }
+                replay_ui_push_seek(mut commands, replay_ui_pointer_seek_command(mut model, x_pt, track_width_pt, bounds))
+            }
+        }
+        .ScrubPointerRelease => {
+            model.pointer_scrub_active = false
+            model.scrub_gesture = ReplayUiScrubGesture.Idle
+            match model.scrub.dispatch_ready(model.cursor_us) {
+                .Some(dispatched) => {
+                    model.scrub.mark_dispatched(dispatched)
+                    commands.push(ReplayUiCommand.Seek { sensor_time_us: dispatched })
+                }
+                .None => {}
+            }
+        }
+        .TimelinePointerDown { x_pt, track_width_pt } => {
+            if replay_ui_scrubber_enabled(model) && !model.phase.is_seeking() {
+                let .Some(bounds) = model.bounds else {
+                    return ReplayUiUpdate { commands: move commands, focus }
+                }
                 match replay_ui_scrub_at_x(bounds, track_width_pt, x_pt) {
                     .Some(target) => {
-                        model.scrub.retain(target)
-                        match model.scrub.dispatch_ready(model.cursor_us) {
-                            .Some(dispatched) => {
-                                model.scrub.mark_dispatched(dispatched)
-                                commands.push(ReplayUiCommand.Seek { sensor_time_us: dispatched })
-                            }
-                            .None => {}
-                        }
+                        model.range_drag = ReplayUiRangeDrag.Dragging { anchor_us: target, current_us: target }
+                        model.pointer_scrub_active = true
+                        replay_ui_push_seek(mut commands, replay_ui_seek_command(mut model, target))
                     }
                     .None => {}
                 }
             }
+        }
+        .TimelinePointerMove { x_pt, track_width_pt } => {
+            if model.pointer_scrub_active && replay_ui_scrubber_enabled(model) && !model.phase.is_seeking() {
+                let .Some(bounds) = model.bounds else {
+                    return ReplayUiUpdate { commands: move commands, focus }
+                }
+                match model.range_drag {
+                    .Dragging { anchor_us, .. } => match replay_ui_scrub_at_x(bounds, track_width_pt, x_pt) {
+                        .Some(target) => {
+                            model.range_drag = ReplayUiRangeDrag.Dragging { anchor_us, current_us: target }
+                            replay_ui_push_seek(mut commands, replay_ui_seek_command(mut model, target))
+                        }
+                        .None => {}
+                    }
+                    .Idle => {}
+                }
+            }
+        }
+        .TimelinePointerUp => {
+            model.pointer_scrub_active = false
+            replay_ui_push_seek(mut commands, match model.scrub.dispatch_ready(model.cursor_us) {
+                .Some(dispatched) => {
+                    model.scrub.mark_dispatched(dispatched)
+                    Option.Some(ReplayUiCommand.Seek { sensor_time_us: dispatched })
+                }
+                .None => Option.None,
+            })
+            match model.range_drag {
+                .Dragging { anchor_us, current_us } => {
+                    model.range_drag = ReplayUiRangeDrag.Idle
+                    let .Some(bounds) = model.bounds else {
+                        return ReplayUiUpdate { commands: move commands, focus }
+                    }
+                    let range: Option<ReplayUiRange> = if anchor_us < current_us {
+                        Option.Some(ReplayUiRange { start_us: anchor_us, end_us: current_us })
+                    } else if current_us < anchor_us {
+                        Option.Some(ReplayUiRange { start_us: current_us, end_us: anchor_us })
+                    } else {
+                        Option.None
+                    }
+                    match range {
+                        Option.Some(value) => {
+                            if value.is_valid(bounds) {
+                                commands.push(ReplayUiCommand.SetRange { range: value })
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .Idle => {}
+            }
+        }
+        .TimelinePointerCancel => {
+            model.pointer_scrub_active = false
+            model.range_drag = ReplayUiRangeDrag.Idle
+            model.scrub.clear()
         }
         .ScrubStep { forward } => {
             if replay_ui_scrubber_enabled(model) && !model.phase.is_seeking() {
@@ -1888,36 +2136,80 @@ pub fn replay_ui_update(mut model: ReplayUiModel, move msg: ReplayUiMsg) -> Repl
                 }
             }
         }
-        .FocusScrubber | .Noop => {}
+        .FocusScrubber => {
+            focus = ReplayUiFocusTarget.Scrubber
+        }
+        .Noop => {}
     }
     ReplayUiUpdate { commands: move commands, focus }
 }
 
-priv fn replay_ui_text_style(mut v: ui.View<ReplayUiMsg>, color: ui.Color, font: ui.Font) -> ui.StyleId {
+@derive(Copy, Eq)
+priv enum ReplayUiButtonAction {
+    Transport(ReplayUiTransportAction)
+    ToggleLoop
+    ClearRange
+    Reset
+    Unload
+    SelectRate(ReplayUiRate)
+    ToggleFilter(u64)
+    ToggleBypass
+    SelectExportMode(ReplayUiExportMode)
+    ScrubStep { forward: bool }
+    ExportClip
+    CancelExport
+    BeginTimecodeEdit
+    CommitTimecodeEdit
+    CancelTimecodeEdit
+    FocusScrubber
+}
+
+priv fn replay_ui_action_msg(action: ReplayUiButtonAction) -> ReplayUiMsg {
+    match action {
+        .Transport(value) => ReplayUiMsg.Transport(value),
+        .ToggleLoop => ReplayUiMsg.ToggleLoop,
+        .ClearRange => ReplayUiMsg.ClearRange,
+        .Reset => ReplayUiMsg.Reset,
+        .Unload => ReplayUiMsg.Unload,
+        .SelectRate(rate) => ReplayUiMsg.SelectRate(rate),
+        .ToggleFilter(index) => ReplayUiMsg.ToggleFilter(index),
+        .ToggleBypass => ReplayUiMsg.ToggleBypass,
+        .SelectExportMode(mode) => ReplayUiMsg.SelectExportMode(mode),
+        .ScrubStep { forward } => ReplayUiMsg.ScrubStep { forward },
+        .ExportClip => ReplayUiMsg.ExportClip,
+        .CancelExport => ReplayUiMsg.CancelExport,
+        .BeginTimecodeEdit => ReplayUiMsg.BeginTimecodeEdit,
+        .CommitTimecodeEdit => ReplayUiMsg.CommitTimecodeEdit,
+        .CancelTimecodeEdit => ReplayUiMsg.CancelTimecodeEdit,
+        .FocusScrubber => ReplayUiMsg.FocusScrubber,
+    }
+}
+
+priv fn replay_ui_text_style<Msg>(mut v: ui.View<Msg>, color: ui.Color, font: ui.Font) -> ui.StyleId {
     v.style(ui.Style {
         color: .Some(color)
         font
     })
 }
 
-priv fn replay_ui_label_style(mut v: ui.View<ReplayUiMsg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
+priv fn replay_ui_label_style<Msg>(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
     replay_ui_text_style(mut v, theme.muted, ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_REGULAR))
 }
 
-priv fn replay_ui_small_label_style(mut v: ui.View<ReplayUiMsg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
+priv fn replay_ui_small_label_style<Msg>(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
     replay_ui_text_style(mut v, theme.muted, ui.Font.sized(rem * SMALL_FONT_REM, ui.FACE_REGULAR))
 }
 
-priv fn replay_ui_value_style(mut v: ui.View<ReplayUiMsg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
+priv fn replay_ui_value_style<Msg>(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
     replay_ui_text_style(mut v, theme.text, ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_TABULAR_MONO))
 }
 
-priv fn replay_ui_danger_style(mut v: ui.View<ReplayUiMsg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
-    replay_ui_text_style(mut v, theme.accent, ui.Font.sized(rem * SMALL_FONT_REM, ui.FACE_MEDIUM))
+priv fn replay_ui_danger_style<Msg>(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
+    replay_ui_text_style(mut v, danger_accent(theme), ui.Font.sized(rem * SMALL_FONT_REM, ui.FACE_MEDIUM))
 }
 
-priv fn replay_ui_button_style(
-    mut v: ui.View<ReplayUiMsg>,
+priv fn replay_ui_button_style<Msg>(
+    mut v: ui.View<Msg>,
     theme: ui.Theme,
     rem: f32,
     id: ui.Id,
@@ -1934,15 +2226,15 @@ priv fn replay_ui_button_style(
         border_w: rem * BORDER_WIDTH_REM
         border: .Some(border_color)
         radius: rem * CONTROL_RADIUS_REM
-        pad: ui.Insets.xy(rem * 0.25, rem * 0.125)
+        pad: ui.Insets.xy(rem * REPLAY_UI_BUTTON_PAD_X_REM, rem * REPLAY_UI_BUTTON_PAD_Y_REM)
         font: ui.Font.aligned(rem * font_rem, ui.FACE_MEDIUM, .Center)
         color: .Some(theme.text)
         focus_for: id
     })
 }
 
-priv fn replay_ui_button(
-    mut v: ui.View<ReplayUiMsg>,
+priv fn replay_ui_button<Msg>(
+    mut v: ui.View<Msg>,
     key: str,
     label: str,
     width_rem: f32,
@@ -1953,19 +2245,22 @@ priv fn replay_ui_button(
     flags: u8,
     theme: ui.Theme,
     rem: f32,
-    move msg: ReplayUiMsg,
+    wrap: fn(move ReplayUiMsg) -> Msg,
+    action: ReplayUiButtonAction,
+    disabled_reason: str,
 ) {
     if enabled {
         let id = v.scope_id().child(key)
         let style = replay_ui_button_style(mut v, theme, rem, id, active, font_rem)
-        v.button_box(key, label, .Fixed { pt: rem * width_rem }, .Fixed { pt: rem * REPLAY_UI_MIN_CONTROL_REM }, style, move msg)
+        v.button_box(key, label, .Fixed { pt: rem * width_rem }, .Fixed { pt: rem * REPLAY_UI_MIN_CONTROL_REM }, style, wrap(replay_ui_action_msg(action)))
         if switch_role {
             v.describe_switch(active)
         } else if flags != 0u8 {
             v.describe(flags, "")
         }
+        v.on_key(ui.KeyIn.Space, ui.Mods {}, wrap(replay_ui_action_msg(action)))
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, wrap(replay_ui_action_msg(action)))
     } else {
-        let _ = move msg
         let label_style = v.style(ui.Style {
             color: .Some(theme.muted)
             font: ui.Font.aligned(rem * font_rem, ui.FACE_MEDIUM, .Center)
@@ -1975,8 +2270,7 @@ priv fn replay_ui_button(
             border_w: rem * BORDER_WIDTH_REM
             border: .Some(theme.muted)
             radius: rem * CONTROL_RADIUS_REM
-            pad: ui.Insets.xy(rem * 0.25, rem * 0.125)
-            opacity: 0.45
+            pad: ui.Insets.xy(rem * REPLAY_UI_BUTTON_PAD_X_REM, rem * REPLAY_UI_BUTTON_PAD_Y_REM)
         })
         v.row(key, ui.Box {
             w: .Fixed { pt: rem * width_rem }
@@ -1985,13 +2279,13 @@ priv fn replay_ui_button(
             align: .Center
             justify: .Center
         }, |mut v| {
-            v.describe(ui.DISABLED, "")
+            v.describe(ui.DISABLED, disabled_reason)
             v.text_box("label", label, .Hug, .Hug, label_style)
         })
     }
 }
 
-priv fn draw_header(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
+priv fn draw_header<Msg>(mut v: ui.View<Msg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
     v.col("replay-header", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
         v.row("replay-source", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM, align: .Center }, |mut v| {
             let label_style = replay_ui_label_style(mut v, theme, rem)
@@ -2011,12 +2305,18 @@ priv fn draw_header(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui
     })
 }
 
-priv fn draw_timecode_control(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
+priv fn draw_timecode_control<Msg>(
+    mut v: ui.View<Msg>,
+    model: ReplayUiModel,
+    theme: ui.Theme,
+    rem: f32,
+    wrap: fn(move ReplayUiMsg) -> Msg,
+) {
     let mode = model.timecode_mode
     if mode.is_editing() {
         let input_id = v.scope_id().child("replay-timecode-input")
         let border_color = match mode {
-            .Rejected { .. } => theme.accent,
+            .Rejected { .. } => danger_accent(theme),
             _ => theme.muted,
         }
         let field_style = v.style(ui.Style {
@@ -2024,7 +2324,7 @@ priv fn draw_timecode_control(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel,
             border_w: rem * BORDER_WIDTH_REM
             border: .Some(border_color)
             radius: rem * CONTROL_RADIUS_REM
-            pad: ui.Insets.xy(rem * 0.375, rem * 0.125)
+            pad: ui.Insets.xy(rem * REPLAY_UI_FIELD_PAD_X_REM, rem * REPLAY_UI_FIELD_PAD_Y_REM)
             font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_TABULAR_MONO)
             color: .Some(theme.text)
             focus_for: input_id
@@ -2034,39 +2334,255 @@ priv fn draw_timecode_control(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel,
             h: .Fixed { pt: rem * REPLAY_UI_MIN_CONTROL_REM }
             style: field_style
         }
-        v.text_field("replay-timecode-input", "Replay timecode", model.timecode_field, spec, replay_ui_timecode_changed)
-        v.on_key(ui.KeyIn.Enter, ui.Mods {}, ReplayUiMsg.CommitTimecodeEdit)
-        v.on_key(ui.KeyIn.Escape, ui.Mods {}, ReplayUiMsg.CancelTimecodeEdit)
+        v.text_field("replay-timecode-input", "Replay timecode", model.timecode_field, spec, |move change| wrap(ReplayUiMsg.TimecodeChanged { change: move change }))
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, wrap(ReplayUiMsg.CommitTimecodeEdit))
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, wrap(ReplayUiMsg.CancelTimecodeEdit))
+        replay_ui_button(mut v, "replay-timecode-apply", "Apply", REPLAY_UI_APPLY_WIDTH_REM, SMALL_FONT_REM, true, false, false, 0u8, theme, rem, wrap, ReplayUiButtonAction.CommitTimecodeEdit, "")
+        replay_ui_button(mut v, "replay-timecode-cancel", "Cancel", REPLAY_UI_CANCEL_WIDTH_REM, SMALL_FONT_REM, true, false, false, 0u8, theme, rem, wrap, ReplayUiButtonAction.CancelTimecodeEdit, "")
     } else {
         let enabled = replay_ui_timecode_editable(model)
-        let msg = if enabled { ReplayUiMsg.BeginTimecodeEdit } else { ReplayUiMsg.Noop }
-        replay_ui_button(mut v, "replay-timecode", model.timecode_button_label(), REPLAY_UI_TIMECODE_WIDTH_REM, BODY_FONT_REM, enabled, false, false, 0u8, theme, rem, msg)
+        replay_ui_button(mut v, "replay-timecode", model.timecode_button_label(), REPLAY_UI_TIMECODE_WIDTH_REM, BODY_FONT_REM, enabled, false, false, 0u8, theme, rem, wrap, ReplayUiButtonAction.BeginTimecodeEdit, "Open a recording to edit the timecode.")
     }
 }
 
-priv fn draw_scrubber(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
+priv fn replay_ui_bar_fraction_rem(count: u64, maximum: u64) -> f32 {
+    if maximum == 0u64 || count == 0u64 {
+        return 0.0
+    }
+    let raw = count.to_f32() / maximum.to_f32()
+    if raw > 1.0 {
+        1.0
+    } else {
+        raw
+    }
+}
+
+priv fn draw_activity_bar<Msg>(
+    mut v: ui.View<Msg>,
+    index: u64,
+    count: u64,
+    maximum: u64,
+    theme: ui.Theme,
+    rem: f32,
+    bar_style: ui.StyleId,
+) {
+    let fraction = replay_ui_bar_fraction_rem(count, maximum)
+    let height_rem = if fraction <= 0.0 { 0.0 } else {
+        let scaled = fraction * REPLAY_UI_TIMELINE_BAR_MAX_REM
+        if scaled < 0.125 { 0.125 } else { scaled }
+    }
+    v.col_ix(index, ui.Box { w: .Fill, h: .Fill, justify: .End }, |mut v| {
+        if height_rem > 0.0 {
+            v.rect("bar", ui.Box { w: .Fill, h: .Fixed { pt: rem * height_rem }, style: bar_style })
+        }
+    })
+}
+
+priv fn draw_activity_bars<Msg>(
+    mut v: ui.View<Msg>,
+    activity_bins: [ActivityBucket],
+    theme: ui.Theme,
+    rem: f32,
+) {
+    let total = activity_bins.len()
+    if total == 0u64 {
+        return
+    }
+    let maximum = 0u64
+    for bucket in activity_bins {
+        let count = bucket.on_count.saturating_add(bucket.off_count)
+        if count > maximum {
+            maximum = count
+        }
+    }
+    if maximum == 0u64 {
+        return
+    }
+    let bar_style = v.style(ui.Style {
+        bg: .Some(plot_series_ink(theme, 0u64))
+        radius: rem * REPLAY_UI_BAR_RADIUS_REM
+    })
+    v.col("replay-activity-layer", ui.Box { w: .Fill, h: .Fill, justify: .End }, |mut v| {
+        v.row("replay-activity-bars", ui.Box { w: .Fill, h: .Fixed { pt: rem * REPLAY_UI_TIMELINE_BAR_HEIGHT_REM }, align: .End }, |mut v| {
+            let seen = 0u64
+            let current_column = 0u64
+            let current_count = 0u64
+            let emitted = 0u64
+            for bucket in activity_bins {
+                let column = seen.saturating_mul(REPLAY_UI_TIMELINE_BAR_COUNT) / total
+                let count = bucket.on_count.saturating_add(bucket.off_count)
+                if column != current_column {
+                    draw_activity_bar(mut v, emitted, current_count, maximum, theme, rem, bar_style)
+                    emitted += 1u64
+                    current_column = column
+                    current_count = 0u64
+                }
+                current_count = current_count.saturating_add(count)
+                seen += 1u64
+            }
+            if emitted < REPLAY_UI_TIMELINE_BAR_COUNT {
+                draw_activity_bar(mut v, emitted, current_count, maximum, theme, rem, bar_style)
+            }
+        })
+    })
+}
+
+priv fn replay_ui_fraction(bounds: ReplayUiBounds, sensor_time_us: u64) -> f32 {
+    let span = bounds.span_us()
+    if span == 0u64 {
+        return 0.0
+    }
+    let offset = bounds.clamp(sensor_time_us).saturating_sub(bounds.start_us)
+    let raw = offset.to_f64() / span.to_f64()
+    if !std.f64.is_finite(raw) {
+        0.0
+    } else if raw <= 0.0 {
+        0.0
+    } else if raw >= 1.0 {
+        1.0
+    } else {
+        raw.to_f32()
+    }
+}
+
+priv fn grid_weight(value: f32) -> f32 {
+    if !std.f32.is_finite(value) || value <= 0.0001 {
+        0.0001
+    } else {
+        value
+    }
+}
+
+priv fn replay_ui_map_reply<Msg>(
+    move reply: ui.Reply<ReplayUiMsg>,
+    wrap: fn(move ReplayUiMsg) -> Msg,
+) -> ui.Reply<Msg> {
+    match move reply {
+        .Send(msg) => .Send(wrap(move msg)),
+        .Take => .Take,
+        .Pass => .Pass,
+    }
+}
+
+priv fn draw_scrubber_visuals<Msg>(
+    mut v: ui.View<Msg>,
+    model: ReplayUiModel,
+    activity_bins: [ActivityBucket],
+    activity_available: bool,
+    theme: ui.Theme,
+    rem: f32,
+) {
+    let track_style = v.style(ui.Style {
+        bg: .Some(theme.bg)
+        border_w: rem * BORDER_WIDTH_REM
+        border: .Some(theme.muted)
+        radius: rem * CONTROL_RADIUS_REM
+    })
+    v.rect("replay-timeline-background", ui.Box { w: .Fill, h: .Fill, style: track_style })
+    if activity_available {
+        draw_activity_bars(mut v, activity_bins, theme, rem)
+    }
+    let .Some(bounds) = model.bounds else {
+        return
+    }
+    if bounds.span_us() == 0u64 {
+        return
+    }
+    match replay_ui_effective_range(model) {
+        .Some(range) => {
+            let start_fraction = replay_ui_fraction(bounds, range.start_us)
+            let end_fraction = replay_ui_fraction(bounds, range.end_us)
+            let width_fraction = grid_weight(end_fraction - start_fraction)
+            let before = grid_weight(start_fraction)
+            let after = grid_weight(1.0 - end_fraction)
+            let cols: [ui.GridTrack; 3] = [
+                ui.GridTrack.Fr { n: before },
+                ui.GridTrack.Fr { n: width_fraction },
+                ui.GridTrack.Fr { n: after },
+            ]
+            let band_style = v.style(ui.Style {
+                bg: .Some(brand_accent(theme).with_alpha(REPLAY_UI_TIMELINE_SELECTION_ALPHA))
+                radius: rem * REPLAY_UI_BAND_RADIUS_REM
+            })
+            v.grid("replay-timeline-selection", ui.Box { w: .Fill, h: .Fill }, cols, |mut v| {
+                v.spacer("before", .Fill, .Fill)
+                v.rect("band", ui.Box { w: .Fill, h: .Fill, style: band_style })
+                v.spacer("after", .Fill, .Fill)
+            })
+        }
+        .None => {}
+    }
+    let cursor_fraction = replay_ui_fraction(bounds, model.cursor_us)
+    let cursor_left = grid_weight(cursor_fraction)
+    let cursor_right = grid_weight(1.0 - cursor_fraction)
+    let cursor_cols: [ui.GridTrack; 3] = [
+        ui.GridTrack.Fr { n: cursor_left },
+        ui.GridTrack.Fixed { pt: rem * REPLAY_UI_TIMELINE_MARKER_WIDTH_REM },
+        ui.GridTrack.Fr { n: cursor_right },
+    ]
+    let marker_style = v.style(ui.Style {
+        bg: .Some(theme.text)
+        radius: rem * REPLAY_UI_BAR_RADIUS_REM
+    })
+    v.grid("replay-timeline-cursor", ui.Box { w: .Fill, h: .Fill }, cursor_cols, |mut v| {
+        v.spacer("before", .Fill, .Fill)
+        v.rect("marker", ui.Box { w: .Fill, h: .Fill, style: marker_style })
+        v.spacer("after", .Fill, .Fill)
+    })
+}
+
+priv fn draw_timeline_summary<Msg>(
+    mut v: ui.View<Msg>,
+    model: ReplayUiModel,
+    activity_summary: str,
+    theme: ui.Theme,
+    rem: f32,
+) {
+    v.row("replay-timeline-summary", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM, align: .Baseline }, |mut v| {
+        let value_style = replay_ui_value_style(mut v, theme, rem)
+        v.text("replay-current-time", model.timecode_display(), value_style)
+        let small_style = replay_ui_small_label_style(mut v, theme, rem)
+        v.text("replay-duration", "of ${model.duration_label()}", small_style)
+        v.space()
+        if activity_summary.len() > 0u64 {
+            v.text_box("replay-activity-summary", activity_summary, .Hug, .Hug, small_style)
+        }
+    })
+}
+
+priv fn draw_timeline_track<Msg>(
+    mut v: ui.View<Msg>,
+    model: ReplayUiModel,
+    activity_bins: [ActivityBucket],
+    activity_available: bool,
+    theme: ui.Theme,
+    rem: f32,
+    wrap: fn(move ReplayUiMsg) -> Msg,
+) {
     let enabled = replay_ui_scrubber_enabled(model)
-    let label = "Replay scrubber · ${model.timecode_display()}"
+    let label = "Replay timeline · ${replay_ui_scrubber_value(model)}"
     v.stack("replay-scrubber", ui.Box { w: .Fill, h: .Fixed { pt: rem * REPLAY_UI_SCRUBBER_HEIGHT_REM } }, |mut v| {
+        draw_scrubber_visuals(mut v, model, activity_bins, activity_available, theme, rem)
         let action_id = v.scope_id().child("action")
         if enabled {
             let style = v.style(ui.Style {
-                bg: .Some(theme.surface)
-                hover_bg: .Some(theme.border)
-                pressed_bg: .Some(theme.muted.with_alpha(0.3))
+                bg: .Some(theme.surface.with_alpha(0.01))
+                hover_bg: .Some(theme.muted.with_alpha(0.08))
+                pressed_bg: .Some(theme.muted.with_alpha(0.16))
                 border_w: rem * BORDER_WIDTH_REM
                 border: .Some(theme.muted)
+                hover_border: .Some(brand_accent(theme))
+                pressed_border: .Some(brand_accent(theme))
                 radius: rem * CONTROL_RADIUS_REM
-                pad: ui.Insets.xy(rem * 0.25, rem * 0.125)
                 font: ui.Font.aligned(rem * SMALL_FONT_REM, ui.FACE_TABULAR_MONO, .Center)
                 color: .Some(theme.text)
                 focus_for: action_id
             })
-            v.button_box("action", label, .Fill, .Fill, style, ReplayUiMsg.FocusScrubber)
-            v.describe(ui.SELECTABLE, replay_ui_scrubber_value(model))
-            v.on_key(ui.KeyIn.Left, ui.Mods {}, ReplayUiMsg.ScrubStep { forward: false })
-            v.on_key(ui.KeyIn.Right, ui.Mods {}, ReplayUiMsg.ScrubStep { forward: true })
-            v.on_input(|move event| replay_ui_scrubber_input(move event))
+            v.button_box("action", label, .Fill, .Fill, style, wrap(ReplayUiMsg.FocusScrubber))
+            v.describe(ui.SELECTABLE, replay_ui_scrubber_accessible_value(model))
+            v.on_key(ui.KeyIn.Left, ui.Mods {}, wrap(ReplayUiMsg.ScrubStep { forward: false }))
+            v.on_key(ui.KeyIn.Right, ui.Mods {}, wrap(ReplayUiMsg.ScrubStep { forward: true }))
+            v.on_input(|move event| replay_ui_map_reply(replay_ui_timeline_input(move event), wrap))
         } else {
             let label_style = v.style(ui.Style {
                 color: .Some(theme.muted)
@@ -2077,8 +2593,7 @@ priv fn draw_scrubber(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: 
                 border_w: rem * BORDER_WIDTH_REM
                 border: .Some(theme.muted)
                 radius: rem * CONTROL_RADIUS_REM
-                pad: ui.Insets.xy(rem * 0.25, rem * 0.125)
-                opacity: 0.45
+                pad: ui.Insets.xy(rem * REPLAY_UI_BUTTON_PAD_X_REM, rem * REPLAY_UI_BUTTON_PAD_Y_REM)
             })
             v.row("action", ui.Box {
                 w: .Fill
@@ -2087,7 +2602,7 @@ priv fn draw_scrubber(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: 
                 align: .Center
                 justify: .Center
             }, |mut v| {
-                v.describe(ui.DISABLED, "")
+                v.describe(ui.DISABLED, "Open a recording to scrub playback.")
                 v.text_box("label", label, .Hug, .Hug, label_style)
             })
             v.on_input { move event => match event.kind {
@@ -2098,31 +2613,85 @@ priv fn draw_scrubber(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: 
     })
 }
 
-priv fn draw_transport(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
-    v.col("replay-transport", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
-        v.row("replay-timecode-row", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
-            draw_timecode_control(mut v, model, theme, rem)
-        })
-        let error_style = replay_ui_danger_style(mut v, theme, rem)
-        v.text_box("replay-timecode-error", model.timecode_error_text(), .Fill, .Fixed { pt: rem * REPLAY_UI_ERROR_SLOT_REM }, error_style)
-        draw_scrubber(mut v, model, theme, rem)
-        v.row("replay-controls", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
-            let primary = model.primary_transport()
-            replay_ui_button(mut v, "replay-primary", primary.visible_label(), REPLAY_UI_PRIMARY_WIDTH_REM, BODY_FONT_REM, replay_ui_primary_enabled(model), false, false, 0u8, theme, rem, ReplayUiMsg.Transport(primary))
-            replay_ui_button(mut v, "replay-step", ReplayUiTransportAction.Step.visible_label(), REPLAY_UI_STEP_WIDTH_REM, BODY_FONT_REM, replay_ui_step_enabled(model), false, false, 0u8, theme, rem, ReplayUiMsg.Transport(ReplayUiTransportAction.Step))
-        })
-        v.row("replay-range-controls", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_COMPACT_GAP_REM }, |mut v| {
-            replay_ui_button(mut v, "replay-set-in", ReplayUiTransportAction.SetIn.visible_label(), REPLAY_UI_RANGE_BUTTON_WIDTH_REM, SMALL_FONT_REM, replay_ui_range_enabled(model), false, false, 0u8, theme, rem, ReplayUiMsg.Transport(ReplayUiTransportAction.SetIn))
-            replay_ui_button(mut v, "replay-set-out", ReplayUiTransportAction.SetOut.visible_label(), REPLAY_UI_RANGE_BUTTON_WIDTH_REM, SMALL_FONT_REM, replay_ui_range_enabled(model), false, false, 0u8, theme, rem, ReplayUiMsg.Transport(ReplayUiTransportAction.SetOut))
-            replay_ui_button(mut v, "replay-loop", model.loop_toggle_label(), REPLAY_UI_LOOP_WIDTH_REM, SMALL_FONT_REM, replay_ui_loop_toggle_enabled(model), model.loop_enabled, true, 0u8, theme, rem, ReplayUiMsg.ToggleLoop)
-            replay_ui_button(mut v, "replay-clear-range", "✕ Clear Range", REPLAY_UI_CLEAR_WIDTH_REM, SMALL_FONT_REM, replay_ui_clear_range_enabled(model), false, false, 0u8, theme, rem, ReplayUiMsg.ClearRange)
-        })
-        let summary_style = replay_ui_value_style(mut v, theme, rem)
-        v.text_box("replay-range-summary", "Range: ${model.range_label()}", .Fill, .Hug, summary_style)
+priv fn draw_activity_timeline_control<Msg>(
+    mut v: ui.View<Msg>,
+    model: ReplayUiModel,
+    activity_bins: [ActivityBucket],
+    activity_available: bool,
+    activity_summary: str,
+    theme: ui.Theme,
+    rem: f32,
+    wrap: fn(move ReplayUiMsg) -> Msg,
+) {
+    v.col("replay-detail-timeline", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
+        draw_timeline_summary(mut v, model, activity_summary, theme, rem)
+        draw_timeline_track(mut v, model, activity_bins, activity_available, theme, rem, wrap)
     })
 }
 
-priv fn draw_rate(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
+pub fn draw_replay_activity_timeline<Msg>(
+    model: ReplayUiModel,
+    activity_bins: [ActivityBucket],
+    activity_available: bool,
+    activity_summary: str,
+    theme: ui.Theme,
+    mut v: ui.View<Msg>,
+    wrap: fn(move ReplayUiMsg) -> Msg,
+) {
+    let rem = rem_size_for_width(v.width())
+    draw_activity_timeline_control(mut v, model, activity_bins, activity_available, activity_summary, theme, rem, wrap)
+}
+
+priv fn draw_transport<Msg>(
+    mut v: ui.View<Msg>,
+    model: ReplayUiModel,
+    activity_bins: [ActivityBucket],
+    activity_available: bool,
+    activity_summary: str,
+    theme: ui.Theme,
+    rem: f32,
+    wrap: fn(move ReplayUiMsg) -> Msg,
+) {
+    v.col("replay-transport", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
+        v.row("replay-timecode-row", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_COMPACT_GAP_REM }, |mut v| {
+            draw_timecode_control(mut v, model, theme, rem, wrap)
+        })
+        let error_style = replay_ui_danger_style(mut v, theme, rem)
+        v.text_box("replay-timecode-error", model.timecode_error_text(), .Fill, .Fixed { pt: rem * REPLAY_UI_ERROR_SLOT_REM }, error_style)
+        draw_timeline_summary(mut v, model, activity_summary, theme, rem)
+        draw_timeline_track(mut v, model, activity_bins, activity_available, theme, rem, wrap)
+        v.row("replay-controls", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
+            let primary = model.primary_transport()
+            replay_ui_button(mut v, "replay-step-back", ReplayUiTransportAction.StepBackward.visible_label(), REPLAY_UI_STEP_WIDTH_REM, SMALL_FONT_REM, replay_ui_step_enabled(model), false, false, 0u8, theme, rem, wrap, ReplayUiButtonAction.Transport(ReplayUiTransportAction.StepBackward), "Open a recording to step through events.")
+            replay_ui_button(mut v, "replay-primary", primary.visible_label(), REPLAY_UI_PRIMARY_WIDTH_REM, BODY_FONT_REM, replay_ui_primary_enabled(model), false, false, 0u8, theme, rem, wrap, ReplayUiButtonAction.Transport(primary), "Open a recording to play it.")
+            replay_ui_button(mut v, "replay-step", ReplayUiTransportAction.Step.visible_label(), REPLAY_UI_STEP_WIDTH_REM, SMALL_FONT_REM, replay_ui_step_enabled(model), false, false, 0u8, theme, rem, wrap, ReplayUiButtonAction.Transport(ReplayUiTransportAction.Step), "Open a recording to step through events.")
+        })
+        v.row("replay-scrub-controls", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_COMPACT_GAP_REM }, |mut v| {
+            replay_ui_button(mut v, "replay-scrub-back", "◀ 1 s", REPLAY_UI_SCRUB_STEP_WIDTH_REM, SMALL_FONT_REM, replay_ui_scrubber_enabled(model), false, false, 0u8, theme, rem, wrap, ReplayUiButtonAction.ScrubStep { forward: false }, "Open a recording to scrub playback.")
+            replay_ui_button(mut v, "replay-scrub-forward", "1 s ▶", REPLAY_UI_SCRUB_STEP_WIDTH_REM, SMALL_FONT_REM, replay_ui_scrubber_enabled(model), false, false, 0u8, theme, rem, wrap, ReplayUiButtonAction.ScrubStep { forward: true }, "Open a recording to scrub playback.")
+        })
+        v.row("replay-range-controls", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_COMPACT_GAP_REM }, |mut v| {
+            replay_ui_button(mut v, "replay-set-in", ReplayUiTransportAction.SetIn.visible_label(), REPLAY_UI_RANGE_BUTTON_WIDTH_REM, SMALL_FONT_REM, replay_ui_range_enabled(model), false, false, 0u8, theme, rem, wrap, ReplayUiButtonAction.Transport(ReplayUiTransportAction.SetIn), "Open a recording first.")
+            replay_ui_button(mut v, "replay-set-out", ReplayUiTransportAction.SetOut.visible_label(), REPLAY_UI_RANGE_BUTTON_WIDTH_REM, SMALL_FONT_REM, replay_ui_range_enabled(model), false, false, 0u8, theme, rem, wrap, ReplayUiButtonAction.Transport(ReplayUiTransportAction.SetOut), "Open a recording first.")
+            replay_ui_button(mut v, "replay-loop", model.loop_toggle_label(), REPLAY_UI_LOOP_WIDTH_REM, SMALL_FONT_REM, replay_ui_loop_toggle_enabled(model), model.loop_enabled, true, 0u8, theme, rem, wrap, ReplayUiButtonAction.ToggleLoop, "Set a loop range first.")
+            replay_ui_button(mut v, "replay-clear-range", "✕ Clear Range", REPLAY_UI_CLEAR_WIDTH_REM, SMALL_FONT_REM, replay_ui_clear_range_enabled(model), false, false, 0u8, theme, rem, wrap, ReplayUiButtonAction.ClearRange, "No loop range is set.")
+        })
+        let summary_style = replay_ui_value_style(mut v, theme, rem)
+        v.text_box("replay-range-summary", "Range: ${model.range_label()}", .Fill, .Hug, summary_style)
+        v.row("replay-session-controls", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_COMPACT_GAP_REM }, |mut v| {
+            replay_ui_button(mut v, "replay-reset", replay_ui_reset_label(), REPLAY_UI_RESET_WIDTH_REM, SMALL_FONT_REM, replay_ui_reset_enabled(model), false, false, 0u8, theme, rem, wrap, ReplayUiButtonAction.Reset, "Open a recording first.")
+            replay_ui_button(mut v, "replay-unload", "Unload recording", REPLAY_UI_UNLOAD_WIDTH_REM, SMALL_FONT_REM, replay_ui_unload_enabled(model), false, false, 0u8, theme, rem, wrap, ReplayUiButtonAction.Unload, "No recording is loaded.")
+        })
+    })
+}
+
+priv fn draw_rate<Msg>(
+    mut v: ui.View<Msg>,
+    model: ReplayUiModel,
+    theme: ui.Theme,
+    rem: f32,
+    wrap: fn(move ReplayUiMsg) -> Msg,
+) {
     v.col("replay-rate", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
         v.row("replay-rate-header", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM, align: .Center }, |mut v| {
             let label_style = replay_ui_label_style(mut v, theme, rem)
@@ -2136,22 +2705,29 @@ priv fn draw_rate(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui.T
             for rate in replay_ui_rates() {
                 let selected = replay_ui_rate_selected(model, rate)
                 let flags = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
-                replay_ui_button(mut v, rate.button_key(), rate.label(), REPLAY_UI_RATE_BUTTON_WIDTH_REM, SMALL_FONT_REM, enabled, selected, false, flags, theme, rem, ReplayUiMsg.SelectRate(rate))
+                replay_ui_button(mut v, rate.button_key(), rate.label(), REPLAY_UI_RATE_BUTTON_WIDTH_REM, SMALL_FONT_REM, enabled, selected, false, flags, theme, rem, wrap, ReplayUiButtonAction.SelectRate(rate), "Open a recording to change playback rate.")
             }
         })
     })
 }
 
-priv fn draw_filters(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
+priv fn draw_filters<Msg>(
+    mut v: ui.View<Msg>,
+    model: ReplayUiModel,
+    theme: ui.Theme,
+    rem: f32,
+    wrap: fn(move ReplayUiMsg) -> Msg,
+) {
     v.col("replay-filters", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
         v.row("replay-filters-header", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM, align: .Center }, |mut v| {
             let label_style = replay_ui_label_style(mut v, theme, rem)
             v.text("title", "Filter chain", label_style)
             v.space()
-            replay_ui_button(mut v, "replay-filter-bypass", model.bypass_toggle_label(), REPLAY_UI_BYPASS_WIDTH_REM, SMALL_FONT_REM, replay_ui_bypass_enabled(model), model.filters_bypassed, true, 0u8, theme, rem, ReplayUiMsg.ToggleBypass)
+            let bypass_reason = if model.filters.len() == 0u64 { "Add a filter to the chain first." } else { "Open a recording to use filters." }
+            replay_ui_button(mut v, "replay-filter-bypass", model.bypass_toggle_label(), REPLAY_UI_BYPASS_WIDTH_REM, SMALL_FONT_REM, replay_ui_bypass_enabled(model), model.filters_bypassed, true, 0u8, theme, rem, wrap, ReplayUiButtonAction.ToggleBypass, bypass_reason)
         })
         let summary_style = replay_ui_value_style(mut v, theme, rem)
-        v.text_box("replay-filters-summary", model.filter_summary(), .Fill, .Hug, summary_style)
+        v.text_box("replay-filters-summary", "Chain: ${model.filter_summary()}", .Fill, .Hug, summary_style)
         for i in 0..model.filters.len() {
             let .Some(entry) = model.filters.get_cloned(i) else {
                 continue
@@ -2161,46 +2737,73 @@ priv fn draw_filters(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: u
                 v.text("label", "${i + 1}. ${replay_ui_filter_kind_label(entry.kind())}", label_style)
                 let summary_style = replay_ui_value_style(mut v, theme, rem)
                 v.text_box("summary", replay_ui_filter_entry_summary(entry), .Fill, .Hug, summary_style)
-                replay_ui_button(mut v, "toggle", replay_ui_filter_toggle_label(i, entry), REPLAY_UI_FILTER_TOGGLE_WIDTH_REM, SMALL_FONT_REM, replay_ui_filter_toggle_enabled(model), entry.enabled, true, 0u8, theme, rem, ReplayUiMsg.ToggleFilter(i))
+                replay_ui_button(mut v, "toggle", replay_ui_filter_toggle_label(i, entry), REPLAY_UI_FILTER_TOGGLE_WIDTH_REM, SMALL_FONT_REM, replay_ui_filter_toggle_enabled(model), entry.enabled, true, 0u8, theme, rem, wrap, ReplayUiButtonAction.ToggleFilter(i), "Open a recording to use filters.")
             })
         }
     })
 }
 
-priv fn draw_export(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
+priv fn draw_export<Msg>(
+    mut v: ui.View<Msg>,
+    model: ReplayUiModel,
+    theme: ui.Theme,
+    rem: f32,
+    wrap: fn(move ReplayUiMsg) -> Msg,
+) {
     v.col("replay-export", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM, align: .Center }, |mut v| {
         v.col("replay-export-modes", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
             let label_style = replay_ui_label_style(mut v, theme, rem)
             v.text("title", "Export clip", label_style)
+            let mode_reason = if model.export is ReplayUiExportState.Unavailable || !model.phase.is_interactive() {
+                "Clip export isn't available yet."
+            } else if model.export.is_busy() {
+                "Wait for the current export to finish."
+            } else {
+                "Clip export isn't available yet."
+            }
             v.row("replay-export-mode-row", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_COMPACT_GAP_REM }, |mut v| {
                 let enabled = replay_ui_export_mode_enabled(model)
                 let modes: [ReplayUiExportMode; 2] = [ReplayUiExportMode.OriginalEvents, ReplayUiExportMode.FilteredDerived]
                 for mode in modes {
                     let selected = model.export_mode == mode
                     let flags = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
-                    replay_ui_button(mut v, mode.button_key(), mode.label(), REPLAY_UI_MODE_BUTTON_WIDTH_REM, SMALL_FONT_REM, enabled, selected, false, flags, theme, rem, ReplayUiMsg.SelectExportMode(mode))
+                    replay_ui_button(mut v, mode.button_key(), mode.label(), REPLAY_UI_MODE_BUTTON_WIDTH_REM, SMALL_FONT_REM, enabled, selected, false, flags, theme, rem, wrap, ReplayUiButtonAction.SelectExportMode(mode), mode_reason)
                 }
             })
         })
         v.row("replay-export-actions", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_COMPACT_GAP_REM }, |mut v| {
-            replay_ui_button(mut v, "replay-export-start", "Export Clip", REPLAY_UI_EXPORT_BUTTON_WIDTH_REM, BODY_FONT_REM, replay_ui_export_enabled(model), false, false, 0u8, theme, rem, ReplayUiMsg.ExportClip)
-            replay_ui_button(mut v, "replay-export-cancel", "Cancel Export", REPLAY_UI_EXPORT_BUTTON_WIDTH_REM, BODY_FONT_REM, replay_ui_cancel_export_enabled(model), false, false, 0u8, theme, rem, ReplayUiMsg.CancelExport)
+            let start_reason = if model.export is ReplayUiExportState.Unavailable || !model.phase.is_interactive() {
+                "Clip export isn't available yet."
+            } else if model.export.is_busy() {
+                "Wait for the current export to finish."
+            } else {
+                "Select a loop range to export."
+            }
+            replay_ui_button(mut v, "replay-export-start", "Export Clip", REPLAY_UI_EXPORT_BUTTON_WIDTH_REM, BODY_FONT_REM, replay_ui_export_enabled(model), false, false, 0u8, theme, rem, wrap, ReplayUiButtonAction.ExportClip, start_reason)
+            let cancel_reason = if model.export is ReplayUiExportState.Unavailable {
+                "Clip export isn't available yet."
+            } else if model.export.is_busy() {
+                "Wait for the current export to finish."
+            } else {
+                "No export is in progress."
+            }
+            replay_ui_button(mut v, "replay-export-cancel", "Cancel Export", REPLAY_UI_EXPORT_BUTTON_WIDTH_REM, BODY_FONT_REM, replay_ui_cancel_export_enabled(model), false, false, 0u8, theme, rem, wrap, ReplayUiButtonAction.CancelExport, cancel_reason)
         })
         v.stack("replay-export-progress", ui.Box {
             w: .Fixed { pt: rem * REPLAY_UI_PROGRESS_WIDTH_REM }
             h: .Fixed { pt: rem * REPLAY_UI_PROGRESS_HEIGHT_REM }
         }, |mut v| {
             let track_style = v.style(ui.Style {
-                bg: .Some(theme.border)
-                radius: rem * 0.125
+                bg: .Some(theme.border.with_alpha(0.30))
+                radius: rem * REPLAY_UI_BAND_RADIUS_REM
             })
             v.rect("track", ui.Box { w: .Fill, h: .Fill, style: track_style })
             match model.export_percent() {
                 .Some(percent) => {
                     if percent > 0u64 {
                         let fill_style = v.style(ui.Style {
-                            bg: .Some(theme.text)
-                            radius: rem * 0.125
+                            bg: .Some(brand_accent(theme).with_alpha(0.45))
+                            radius: rem * REPLAY_UI_BAND_RADIUS_REM
                         })
                         let fill_rem = REPLAY_UI_PROGRESS_WIDTH_REM * (percent.to_f32() / 100.0)
                         v.rect("fill", ui.Box { w: .Fixed { pt: rem * fill_rem }, h: .Fill, style: fill_style })
@@ -2214,17 +2817,34 @@ priv fn draw_export(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui
     })
 }
 
-pub fn draw_replay_ui(model: ReplayUiModel, theme: ui.Theme, mut v: ui.View<ReplayUiMsg>) {
-    let rem = rem_size_for_width(v.vp().w)
+priv fn replay_ui_identity(move msg: ReplayUiMsg) -> ReplayUiMsg {
+    move msg
+}
+
+pub fn draw_replay_ui_with<Msg>(
+    model: ReplayUiModel,
+    activity_bins: [ActivityBucket],
+    activity_available: bool,
+    activity_summary: str,
+    theme: ui.Theme,
+    mut v: ui.View<Msg>,
+    wrap: fn(move ReplayUiMsg) -> Msg,
+) {
+    let rem = rem_size_for_width(v.width())
     v.col("replay-ui", ui.Box {
         w: .Fill
         h: .Hug
         gap: rem * REPLAY_UI_SECTION_GAP_REM
     }, |mut v| {
         draw_header(mut v, model, theme, rem)
-        draw_transport(mut v, model, theme, rem)
-        draw_rate(mut v, model, theme, rem)
-        draw_filters(mut v, model, theme, rem)
-        draw_export(mut v, model, theme, rem)
+        draw_transport(mut v, model, activity_bins, activity_available, activity_summary, theme, rem, wrap)
+        draw_rate(mut v, model, theme, rem, wrap)
+        draw_filters(mut v, model, theme, rem, wrap)
+        draw_export(mut v, model, theme, rem, wrap)
     })
+}
+
+pub fn draw_replay_ui(model: ReplayUiModel, theme: ui.Theme, mut v: ui.View<ReplayUiMsg>) {
+    let empty_bins: [ActivityBucket] = []
+    draw_replay_ui_with(model, empty_bins, false, "", theme, mut v, replay_ui_identity)
 }

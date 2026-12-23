@@ -1,0 +1,199 @@
+namespace prophesee_capture
+
+priv fn pv_test_decl_text(v: ui.View<u64>) -> str {
+    let out: str = ""
+    let decl = v.decl
+    let bytes = decl.bytes.view_of()
+    let node_count = decl.len()
+    let node_index = 0u64
+    while node_index < node_count {
+        let at = decl.text_at[node_index].to_u64()
+        let len = decl.text_len[node_index].to_u64()
+        if len > 0u64 && at + len <= bytes.len() {
+            out.push(std.text.from_utf8_slice(bytes[at..at + len]) ?? "")
+            out.push("|")
+        }
+        node_index += 1u64
+    }
+    for mark in decl.paint_texts {
+        let at = mark.byte_off.to_u64()
+        let len = mark.byte_len.to_u64()
+        if len > 0u64 && at + len <= bytes.len() {
+            out.push(std.text.from_utf8_slice(bytes[at..at + len]) ?? "")
+            out.push("|")
+        }
+    }
+    out
+}
+
+priv fn pv_test_model() -> Option<PlotModel> {
+    let model = PlotModel.for_kind(
+        PlotKind.NeedleDisplacement,
+        PlotState.Ready,
+        PlotProvenance.Replay,
+        PlotRange { min: 0.0, max: 2.0 },
+        PlotRange { min: 0.0, max: 10.0 },
+    )
+    let raw: [PlotSample] = [
+        PlotSample { x: 0.0, y: 1.0 },
+        PlotSample { x: 1.0, y: 5.0 },
+        PlotSample { x: 2.0, y: 2.0 },
+    ]
+    let policy = PlotDownsamplePolicy { mode: PlotDownsampleMode.MinMaxEnvelope, max_points: 16u64 }
+    let series = try {
+        PlotSeries.new("Signal", raw, policy)?
+    } catch {
+        _ => return .None
+    }
+    model.series.push(series)
+    model.legends.push(PlotLegendEntry.new("Signal", PlotLegendRole.Series))
+    model.cursor_us = Option.Some(1_000u64)
+    model.range_overlay = PlotTimeSpan.new(500u64, 1_500u64)
+    .Some(model)
+}
+
+priv fn pv_test_render_interaction(model: PlotModel, theme: ui.Theme, available_width: f32, hover: Option<u64>) -> ui.View<u64> {
+    let view = ui.View.new<u64>(256u64, 480.0, 360.0)
+    view.begin()
+    draw_plot_model_with_interaction(mut view, "plot-view-interaction", model, theme, 14.0, available_width, hover)
+    view.finish_build()
+    view
+}
+
+priv fn pv_test_render_plain(model: PlotModel, theme: ui.Theme) -> ui.View<u64> {
+    let view = ui.View.new<u64>(256u64, 480.0, 360.0)
+    view.begin()
+    draw_plot_model(mut view, "plot-view-plain", model, theme, 14.0)
+    view.finish_build()
+    view
+}
+
+test "plot view width helpers stay responsive and clamp to available space" {
+    let max_width = 14.0f32 * PLOT_VIEW_WIDTH_REM
+    assert std.f32.abs(plot_view_width(120.0f32, 14.0f32) - 120.0f32) < 0.001
+    assert std.f32.abs(plot_view_width(1000.0f32, 14.0f32) - max_width) < 0.001
+    assert std.f32.abs(plot_view_width(0.0f32, 14.0f32) - max_width) < 0.001
+    assert std.f32.abs(plot_view_width(-20.0f32, 14.0f32) - max_width) < 0.001
+    assert std.f32.abs(plot_view_width(std.f32.NAN, 14.0f32) - max_width) < 0.001
+    let bounds = plot_view_bounds(120.0f32, 14.0f32)
+    assert std.f32.abs(bounds.w - 120.0f32) < 0.001
+    assert std.f32.abs(bounds.h - 14.0f32 * PLOT_CANVAS_HEIGHT_REM) < 0.001
+    assert bounds.x == 0.0f32 && bounds.y == 0.0f32
+    let fallback = plot_layout_metrics(0.0f32)
+    let fallback_bounds = plot_view_bounds(10_000.0f32, 0.0f32)
+    assert std.f32.abs(fallback_bounds.w - fallback.rem * PLOT_VIEW_WIDTH_REM) < 0.001
+}
+
+test "plot view overlay geometry labels and rendering preserve selection and hover" {
+    let .Some(model) = pv_test_model() else { assert false; return }
+    model.validate()?
+    let bounds = plot_view_bounds(320.0f32, 14.0f32)
+    let scene = plot_scene(model, bounds, 14.0f32)?
+    assert scene.cursor_overlay is .Some(_)
+    assert scene.range_overlay is .Some(_)
+    let overlay = plot_view_overlay_geometry(model, scene, 14.0f32, Option.Some(1_100u64))
+    let area = scene.layout.plot_area
+    let cursor_rect = match overlay.cursor {
+        .Some(rect) => rect
+        .None => {
+            assert false
+            return
+        }
+    }
+    let expected_cursor_w = 14.0f32 * PLOT_CURSOR_WIDTH_REM
+    assert std.f32.abs(cursor_rect.w - expected_cursor_w) < 0.001
+    assert std.f32.abs(cursor_rect.y - area.y) < 0.001
+    assert std.f32.abs(cursor_rect.h - area.h) < 0.001
+    let expected_cursor_center = area.x + 0.5f32 * area.w
+    assert std.f32.abs(cursor_rect.x + cursor_rect.w * 0.5f32 - expected_cursor_center) < 0.01
+    let range_rect = match overlay.range {
+        .Some(rect) => rect
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert std.f32.abs(range_rect.x - (area.x + 0.25f32 * area.w)) < 0.01
+    assert std.f32.abs(range_rect.w - 0.5f32 * area.w) < 0.01
+    assert std.f32.abs(range_rect.y - area.y) < 0.001
+    assert std.f32.abs(range_rect.h - area.h) < 0.001
+    let hover_rect = match overlay.hover {
+        .Some(rect) => rect
+        .None => {
+            assert false
+            return
+        }
+    }
+    let expected_hover_w = 14.0f32 * PLOT_HOVER_WIDTH_REM
+    assert std.f32.abs(hover_rect.w - expected_hover_w) < 0.001
+    assert std.f32.abs(hover_rect.x + hover_rect.w * 0.5f32 - (area.x + 0.55f32 * area.w)) < 0.01
+    let outside_hover = plot_view_overlay_geometry(model, scene, 14.0f32, Option.Some(5_000u64))
+    assert outside_hover.hover is .None
+    assert outside_hover.cursor is .Some(_)
+    let no_hover = plot_view_overlay_geometry(model, scene, 14.0f32, Option.None)
+    assert no_hover.hover is .None
+    assert plot_view_selection_label(model) == "Selection 0.500 - 1.500 ms"
+    let plain = PlotModel.for_kind(
+        PlotKind.NeedleDisplacement,
+        PlotState.Ready,
+        PlotProvenance.Replay,
+        PlotRange { min: 0.0, max: 2.0 },
+        PlotRange { min: 0.0, max: 10.0 },
+    )
+    let raw: [PlotSample] = [
+        PlotSample { x: 0.0, y: 1.0 },
+        PlotSample { x: 1.0, y: 5.0 },
+        PlotSample { x: 2.0, y: 2.0 },
+    ]
+    let plain_series = PlotSeries.new("Signal", raw, PlotDownsamplePolicy {})?
+    plain.series.push(plain_series)
+    plain.validate()?
+    assert plot_view_selection_label(plain) == ""
+    assert plot_view_hover_label(model, Option.None) == ""
+    let hover_label = plot_view_hover_label(model, Option.Some(1_100u64))
+    assert hover_label == "Hover Signal @ 1.000 ms: 5.000"
+    let empty = PlotModel.for_kind(
+        PlotKind.NeedleDisplacement,
+        PlotState.Empty,
+        PlotProvenance.Replay,
+        PlotRange { min: 0.0, max: 2.0 },
+        PlotRange { min: 0.0, max: 10.0 },
+    )
+    assert plot_view_hover_label(empty, Option.Some(1_000u64)) == "Hover unavailable: Plot unavailable"
+
+    let view = pv_test_render_interaction(model, ui.Theme.dark(), 120.0f32, Option.Some(1_100u64))
+    let text = pv_test_decl_text(view)
+    assert text.contains("Needle displacement")
+    assert text.contains("Replay")
+    assert text.contains("Selection 0.500 - 1.500 ms")
+    assert text.contains("Hover Signal @ 1.000 ms: 5.000")
+    assert view.decl.canvases.len() >= 1u64
+    assert view.decl.strokes.len() > 0u64
+    assert view.decl.paints.len() > 0u64
+
+    let plain_view = pv_test_render_plain(plain, ui.Theme.light())
+    let plain_text = pv_test_decl_text(plain_view)
+    assert plain_text.contains("Needle displacement")
+    assert !plain_text.contains("Selection")
+    assert !plain_text.contains("Hover")
+
+    let invalid = PlotModel.for_kind(
+        PlotKind.NeedleDisplacement,
+        PlotState.Ready,
+        PlotProvenance.Replay,
+        PlotRange { min: 0.0, max: 2.0 },
+        PlotRange { min: 0.0, max: 10.0 },
+    )
+    let invalid_raw: [PlotSample] = [
+        PlotSample { x: 0.0, y: 1.0 },
+        PlotSample { x: 1.0, y: 5.0 },
+        PlotSample { x: 2.0, y: 2.0 },
+    ]
+    let invalid_series = PlotSeries.new("Signal", invalid_raw, PlotDownsamplePolicy {})?
+    invalid.series.push(invalid_series)
+    invalid.range_overlay = Option.Some(PlotTimeSpan { start_us: 200u64, end_us_exclusive: 100u64 })
+    let invalid_view = pv_test_render_interaction(invalid, ui.Theme.dark(), 120.0f32, Option.Some(1_000u64))
+    let invalid_text = pv_test_decl_text(invalid_view)
+    assert invalid_text.contains("Plot unavailable")
+    assert invalid_view.decl.strokes.len() == 0u64
+}

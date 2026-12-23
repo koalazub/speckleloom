@@ -1,6 +1,13 @@
 namespace prophesee_capture
 
 pub const REPLAY_PREVIEW_SLOT_RAW: u32 = 1u32
+pub const REPLAY_PLAYBACK_SEEK_STEP_US: u64 = 5_000_000u64
+pub const REPLAY_PLAYBACK_SEEK_LONG_STEP_US: u64 = 10_000_000u64
+
+pub fn next_replay_tick_token(current: u64) -> u64 {
+    let next = current.wrapping_add(1u64)
+    if next == 0u64 { 1u64 } else { next }
+}
 
 @derive(Copy, Eq, Show)
 pub enum HardwareState { Unknown, Ready, Unavailable }
@@ -206,6 +213,8 @@ pub struct AppState {
     pub pending_replay_upload: Option<u64> = .None
     pub replay_plots: ReplayPlotSnapshot = replay_plots_unavailable()
     pub replay_tick_token: u64 = 0u64
+    pub pending_replay_focus: ReplayUiFocusTarget = ReplayUiFocusTarget.None
+    pub replay_upload_failed_sequence: Option<u64> = .None
 }
 
 pub fn ShellSurface.label(surface: ShellSurface) -> str {
@@ -244,6 +253,27 @@ pub fn AppState.source_label(s: AppState) -> str {
         2u64 => "Replay"
         _ => "Camera"
     }
+}
+
+pub fn AppState.shortcut_input_state(s: AppState) -> prophesee_capture.commands.ShortcutInputState {
+    prophesee_capture.commands.ShortcutInputState {
+        text_entry_focused: false
+        timecode_editing: s.replay_ui.timecode_mode.is_editing()
+        recording_picker_open: s.recording_picker.is_open()
+        dialog_open: s.show_notice || !(s.commands.overlay is prophesee_capture.commands.CommandOverlay.None)
+        replay_ready: s.surface is ShellSurface.Replay && s.replay_ui.phase.is_interactive()
+        capturing_shortcut: false
+    }
+}
+
+pub fn replay_shortcuts_active(s: AppState) -> bool {
+    let input = s.shortcut_input_state()
+    input.replay_ready
+        && !input.text_entry_focused
+        && !input.timecode_editing
+        && !input.recording_picker_open
+        && !input.dialog_open
+        && !input.capturing_shortcut
 }
 
 pub fn AppState.recording_label(s: AppState) -> str {
@@ -447,13 +477,13 @@ pub fn AppState.command_context(s: AppState) -> prophesee_capture.commands.Comma
         prophesee_capture.commands.PreviewStatus.Running
     }
     let replay: prophesee_capture.commands.ReplayStatus = match s.replay_ui.phase {
-        ReplayUiPhase.Ready { .. }
-        | ReplayUiPhase.Playing { .. }
-        | ReplayUiPhase.Paused { .. }
+        ReplayUiPhase.Ready
+        | ReplayUiPhase.Playing
+        | ReplayUiPhase.Paused
         | ReplayUiPhase.Seeking { .. } => prophesee_capture.commands.ReplayStatus.Ready
         ReplayUiPhase.Empty => prophesee_capture.commands.ReplayStatus.Empty
         ReplayUiPhase.Unavailable
-        | ReplayUiPhase.Loading { .. }
+        | ReplayUiPhase.Loading
         | ReplayUiPhase.Failed { .. } => prophesee_capture.commands.ReplayStatus.Unavailable
     }
     prophesee_capture.commands.CommandContext {
@@ -633,6 +663,10 @@ priv fn apply_interactive_command(mut s: AppState, command: InteractiveCommand) 
             s.show_message("Couldn't open recording details. Try again.")
         }
         InteractiveCommand.Replay(replay_command) => {
+            if replay_command is InteractiveReplayCommand.Unload {
+                apply_replay_unload(mut s)
+                return
+            }
             let interactive = s.interactive.clone()
             let runtime = s.runtime
             match interactive.apply_replay_command(mut runtime, replay_command) {
@@ -856,8 +890,12 @@ priv fn commit_replay_session(mut s: AppState, resolved: str, move session: Repl
     }
     let empty_filters: Vec<ReplayUiFilterEntry> = []
     let _ = replay_ui_confirm_filters(mut model, move empty_filters, false)
+    let _ = replay_ui_confirm_export(mut model, ReplayUiExportState.Unavailable)
     let interactive_replay = s.interactive.replay.clone()
     interactive_replay.sync_from_runtime(runtime)
+    interactive_replay.timeline = InteractiveReplaySpan.Unknown
+    interactive_replay.cursor = InteractiveReplayTime.Unknown
+    interactive_replay.piezo_selection = InteractiveSelectionReadout.Unavailable
     if !empty {
         interactive_replay.timeline = InteractiveReplaySpan.Known {
             start_sensor_time_us: first_us
@@ -896,8 +934,12 @@ priv fn commit_replay_session(mut s: AppState, resolved: str, move session: Repl
     s.recording_picker = RecordingPickerState.Closed
     s.pending_service_request = .None
     s.pending_replay_upload = .None
+    s.replay_upload_failed_sequence = .None
+    s.pending_replay_focus = ReplayUiFocusTarget.None
     s.preview_image = ui.ImageId.none()
     s.selected_source = 2u64
+    s.surface = ShellSurface.Replay
+    s.replay_tick_token = next_replay_tick_token(s.replay_tick_token)
     s.setup_bench.setup.source = SourceSelection.Replay
     s.show_notice = false
     s.replay_controls_state = if empty { ReplayDataState.Empty } else { ReplayDataState.Loaded }
@@ -925,12 +967,14 @@ priv fn refresh_replay_frame(mut s: AppState) {
     if state is .Empty {
         s.replay_session = move session
         s.pending_replay_upload = .None
+        s.replay_upload_failed_sequence = .None
         s.preview_image = ui.ImageId.none()
         return
     }
     if !(state is .Loaded) {
         s.replay_session = move session
         s.pending_replay_upload = .None
+        s.replay_upload_failed_sequence = .None
         s.preview_image = ui.ImageId.none()
         return
     }
@@ -939,6 +983,7 @@ priv fn refresh_replay_frame(mut s: AppState) {
     if width == 0u32 || height == 0u32 {
         s.replay_session = move session
         s.pending_replay_upload = .None
+        s.replay_upload_failed_sequence = .None
         s.preview_image = ui.ImageId.none()
         s.show_message("Replay preview failed: recording geometry is invalid.")
         return
@@ -947,6 +992,7 @@ priv fn refresh_replay_frame(mut s: AppState) {
     if required == 0u64 || required > MAX_PREVIEW_MEMORY_BYTES {
         s.replay_session = move session
         s.pending_replay_upload = .None
+        s.replay_upload_failed_sequence = .None
         s.preview_image = ui.ImageId.none()
         s.show_message("Replay preview failed: frame buffer exceeds the preview memory limit.")
         return
@@ -955,11 +1001,14 @@ priv fn refresh_replay_frame(mut s: AppState) {
     if pixels.len() != required {
         pixels = Vec.filled<u8>(required, 0u8)
     }
-    let result: Result<ReplaySessionFrameStats, ReplaySessionError> = try {
+    let result: Result<ReplaySessionFrameStats, ReplaySessionError> = {
         let view: [u8] = pixels.view_of_mut()
-        .Ok(session.preview_frame_into(REPLAY_SESSION_DEFAULT_WINDOW_US, mut view)?)
-    } catch {
-        err => .Err(err)
+        let attempt: Result<ReplaySessionFrameStats, ReplaySessionError> = try {
+            .Ok(session.preview_frame_into(REPLAY_SESSION_DEFAULT_WINDOW_US, mut view)?)
+        } catch {
+            err => .Err(err)
+        }
+        attempt
     }
     s.replay_session = move session
     s.replay_rgba = move pixels
@@ -972,10 +1021,11 @@ priv fn refresh_replay_frame(mut s: AppState) {
             s.preview_positive = stats.on_count
             s.preview_negative = stats.off_count
             s.pending_replay_upload = .Some(stats.sequence)
-            s.preview_image = ui.ImageId.none()
+            s.replay_upload_failed_sequence = .None
         }
         .Err(error) => {
             s.pending_replay_upload = .None
+            s.replay_upload_failed_sequence = .None
             s.preview_image = ui.ImageId.none()
             s.show_message("Replay preview failed: ${error.message()}")
         }
@@ -998,15 +1048,23 @@ priv fn sync_replay_interactive_after_transport(mut s: AppState) {
         interactive_replay.cursor = InteractiveReplayTime.At { sensor_time_us: s.replay_session.cursor_us }
     }
     s.interactive.replay = interactive_replay
+    sync_replay_interactive_range(mut s)
 }
 
-priv fn update_replay_cursor_models(mut s: AppState, cursor_us: u64) {
+priv fn update_replay_cursor_models(mut s: AppState, cursor_us: u64) -> bool {
     let model = s.replay_ui.clone()
-    let _ = replay_ui_confirm_cursor(mut model, cursor_us)
+    let command = replay_ui_confirm_cursor(mut model, cursor_us)
     s.replay_ui = model
     let interactive_replay = s.interactive.replay.clone()
     interactive_replay.cursor = InteractiveReplayTime.At { sensor_time_us: cursor_us }
     s.interactive.replay = interactive_replay
+    match command {
+        .Some(value) => {
+            apply_replay_ui_command(mut s, value)
+            true
+        }
+        .None => false,
+    }
 }
 
 priv fn replay_ui_command_failure(mut s: AppState, detail: str) {
@@ -1221,8 +1279,10 @@ priv fn apply_replay_seek(mut s: AppState, target_us: u64) -> bool {
     s.replay_session = move session
     match result {
         .Ok(cursor) => {
-            update_replay_cursor_models(mut s, cursor)
-            refresh_replay_frame(mut s)
+            let command_applied = update_replay_cursor_models(mut s, cursor)
+            if !command_applied {
+                refresh_replay_frame(mut s)
+            }
             true
         }
         .Err(error) => {
@@ -1240,9 +1300,9 @@ priv fn apply_replay_step(mut s: AppState, forward: bool) -> bool {
     let session = std.mem.replace(mut s.replay_session, ReplaySession.unloaded())
     let result: Result<u64, ReplaySessionError> = try {
         if forward {
-            .Ok(session.step_forward(REPLAY_SESSION_DEFAULT_WINDOW_US)?)
+            .Ok(session.step_forward_event()?)
         } else {
-            .Ok(session.step_backward(REPLAY_SESSION_DEFAULT_WINDOW_US)?)
+            .Ok(session.step_backward_event()?)
         }
     } catch {
         err => .Err(err)
@@ -1250,8 +1310,10 @@ priv fn apply_replay_step(mut s: AppState, forward: bool) -> bool {
     s.replay_session = move session
     match result {
         .Ok(cursor) => {
-            update_replay_cursor_models(mut s, cursor)
-            refresh_replay_frame(mut s)
+            let command_applied = update_replay_cursor_models(mut s, cursor)
+            if !command_applied {
+                refresh_replay_frame(mut s)
+            }
             true
         }
         .Err(error) => {
@@ -1267,7 +1329,7 @@ priv fn apply_replay_reset(mut s: AppState) -> bool {
             replay_ui_command_failure(mut s, "Open a recording first.")
             return false
         }
-        update_replay_cursor_models(mut s, bounds.start_us)
+        let _ = update_replay_cursor_models(mut s, bounds.start_us)
         return true
     }
     let session = std.mem.replace(mut s.replay_session, ReplaySession.unloaded())
@@ -1279,8 +1341,10 @@ priv fn apply_replay_reset(mut s: AppState) -> bool {
     s.replay_session = move session
     match result {
         .Ok(cursor) => {
-            update_replay_cursor_models(mut s, cursor)
-            refresh_replay_frame(mut s)
+            let command_applied = update_replay_cursor_models(mut s, cursor)
+            if !command_applied {
+                refresh_replay_frame(mut s)
+            }
             true
         }
         .Err(error) => {
@@ -1288,6 +1352,103 @@ priv fn apply_replay_reset(mut s: AppState) -> bool {
             false
         }
     }
+}
+
+priv fn sync_replay_interactive_range(mut s: AppState) {
+    let interactive_replay = s.interactive.replay.clone()
+    interactive_replay.selection = s.runtime.replay_selection
+    match s.replay_ui.range {
+        ReplayUiRangeSelection.InOnly { in_us } => {
+            interactive_replay.range_in = InteractiveReplayTime.At { sensor_time_us: in_us }
+            interactive_replay.range_out = InteractiveReplayTime.Unknown
+        }
+        ReplayUiRangeSelection.OutOnly { out_us } => {
+            interactive_replay.range_in = InteractiveReplayTime.Unknown
+            interactive_replay.range_out = InteractiveReplayTime.At { sensor_time_us: out_us }
+        }
+        ReplayUiRangeSelection.Loop { range } => {
+            interactive_replay.range_in = InteractiveReplayTime.At { sensor_time_us: range.start_us }
+            interactive_replay.range_out = InteractiveReplayTime.At { sensor_time_us: range.end_us.saturating_add(1u64) }
+        }
+        ReplayUiRangeSelection.None => {
+            interactive_replay.range_in = InteractiveReplayTime.Unknown
+            interactive_replay.range_out = InteractiveReplayTime.Unknown
+        }
+    }
+    s.interactive.replay = interactive_replay
+}
+
+priv fn clear_runtime_replay_range_and_loop(mut runtime: Runtime) -> Result<(), RuntimeError> {
+    match runtime.replay_selection {
+        ReplaySelection.Loaded { .. } => {}
+        ReplaySelection.Empty => return .Err(RuntimeError.ReplaySelectionUnavailable),
+    }
+    let has_selected_range = match runtime.replay_selection {
+        ReplaySelection.Loaded { range: ReplayRangeSelection.Selected { .. }, .. } => true,
+        _ => false,
+    }
+    if has_selected_range {
+        match runtime.clear_replay_range() {
+            .Ok(()) => {}
+            .Err(error) => return .Err(error),
+        }
+    }
+    let looping_on = match runtime.replay_selection {
+        ReplaySelection.Loaded { looping: ReplayLoop.On, .. } => true,
+        _ => false,
+    }
+    if looping_on {
+        match runtime.set_replay_looping(ReplayLoop.Off) {
+            .Ok(()) => {}
+            .Err(error) => return .Err(error),
+        }
+    }
+    .Ok(())
+}
+
+priv fn apply_replay_range_selection(mut s: AppState, selection: ReplayUiRangeSelection) {
+    let .Some(bounds) = s.replay_ui.bounds else {
+        replay_ui_command_failure(mut s, "Open a recording first.")
+        return
+    }
+    if !replay_ui_selection_valid(selection, bounds) {
+        replay_ui_command_failure(mut s, "The loop range couldn't be updated.")
+        return
+    }
+    let runtime = s.runtime
+    let runtime_result: Result<(), RuntimeError> = match selection {
+        ReplayUiRangeSelection.Loop { range } => {
+            if !range.is_valid(bounds) {
+                .Err(RuntimeError.InvalidReplayRange)
+            } else {
+                runtime.set_replay_range(range.start_us, range.end_us.saturating_add(1u64))
+            }
+        }
+        ReplayUiRangeSelection.InOnly { .. }
+        | ReplayUiRangeSelection.OutOnly { .. }
+        | ReplayUiRangeSelection.None => clear_runtime_replay_range_and_loop(mut runtime),
+    }
+    match runtime_result {
+        .Ok(()) => s.runtime = runtime,
+        .Err(error) => {
+            replay_ui_command_failure(mut s, runtime_error_message(error))
+            return
+        }
+    }
+    let model = s.replay_ui.clone()
+    if !replay_ui_confirm_range(mut model, selection) {
+        replay_ui_command_failure(mut s, "The loop range couldn't be updated.")
+        return
+    }
+    let looping_on = match s.runtime.replay_selection {
+        ReplaySelection.Loaded { looping: ReplayLoop.On, .. } => true,
+        _ => false,
+    }
+    if !replay_ui_confirm_loop(mut model, looping_on) {
+        let _ = replay_ui_confirm_loop(mut model, false)
+    }
+    s.replay_ui = model
+    sync_replay_interactive_range(mut s)
 }
 
 priv fn apply_replay_range_edge(mut s: AppState, is_in: bool, sensor_time_us: u64) {
@@ -1300,50 +1461,63 @@ priv fn apply_replay_range_edge(mut s: AppState, is_in: bool, sensor_time_us: u6
     } else {
         replay_ui_selection_set_out(s.replay_ui.range, sensor_time_us, bounds)
     }
-    let selection = match selection_result {
-        .Ok(value) => value
-        .Err(error) => {
-            replay_ui_command_failure(mut s, error.message())
-            return
-        }
+    match selection_result {
+        .Ok(selection) => apply_replay_range_selection(mut s, selection),
+        .Err(error) => replay_ui_command_failure(mut s, error.message()),
     }
-    match selection {
-        ReplayUiRangeSelection.Loop { range } => {
-            let runtime = s.runtime
-            match runtime.set_replay_range(range.start_us, range.end_us.saturating_add(1u64)) {
-                .Ok(()) => s.runtime = runtime
-                .Err(error) => {
-                    replay_ui_command_failure(mut s, runtime_error_message(error))
-                    return
-                }
-            }
-        }
-        ReplayUiRangeSelection.InOnly { .. }
-        | ReplayUiRangeSelection.OutOnly { .. }
-        | ReplayUiRangeSelection.None => {
-            let runtime = s.runtime
-            match runtime.replay_selection {
-                ReplaySelection.Loaded { range: ReplayRangeSelection.Selected { .. }, .. } => {
-                    match runtime.clear_replay_range() {
-                        .Ok(()) => s.runtime = runtime
-                        .Err(error) => {
-                            replay_ui_command_failure(mut s, runtime_error_message(error))
-                            return
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let model = s.replay_ui.clone()
-    if !replay_ui_confirm_range(mut model, selection) {
-        replay_ui_command_failure(mut s, "The loop range couldn't be updated.")
+}
+
+priv fn apply_replay_set_range(mut s: AppState, range: ReplayUiRange) {
+    let .Some(bounds) = s.replay_ui.bounds else {
+        replay_ui_command_failure(mut s, "Open a recording first.")
         return
     }
+    if !range.is_valid(bounds) {
+        replay_ui_command_failure(mut s, "Choose a loop range inside this recording.")
+        return
+    }
+    apply_replay_range_selection(mut s, ReplayUiRangeSelection.Loop { range })
+}
+
+priv fn apply_replay_unload(mut s: AppState) {
+    let runtime = s.runtime
+    let runtime_result: Result<(), RuntimeError> = match runtime.replay {
+        ReplayTransportLifecycle.Unloaded => .Ok(()),
+        _ => runtime.unload_replay(),
+    }
+    match runtime_result {
+        .Ok(()) => s.runtime = runtime,
+        .Err(error) => replay_ui_command_failure(mut s, runtime_error_message(error)),
+    }
+    let model = s.replay_ui.clone()
+    let _ = replay_ui_unload(mut model)
     s.replay_ui = model
+    s.replay_session = ReplaySession.unloaded()
+    s.replay_rgba = Vec.new<u8>()
+    s.pending_replay_upload = .None
+    s.replay_upload_failed_sequence = .None
+    s.pending_replay_focus = ReplayUiFocusTarget.None
+    s.preview_image = ui.ImageId.none()
+    s.preview_sequence = 0u64
+    s.preview_sensor_clock_us = 0u64
+    s.preview_positive = 0u64
+    s.preview_negative = 0u64
+    s.preview_width = 1280u32
+    s.preview_height = 720u32
+    s.replay_plots = replay_plots_unavailable()
+    s.replay_controls_state = ReplayDataState.Unavailable
+    s.replay_timeline_state = ReplayDataState.Unavailable
+    s.replay_needle_state = ReplayDataState.Unavailable
+    s.replay_piezo_state = ReplayDataState.Unavailable
+    s.replay_tick_token = next_replay_tick_token(s.replay_tick_token)
     let interactive_replay = s.interactive.replay.clone()
-    interactive_replay.selection = s.runtime.replay_selection
+    interactive_replay.sync_from_runtime(s.runtime)
+    interactive_replay.range_in = InteractiveReplayTime.Unknown
+    interactive_replay.range_out = InteractiveReplayTime.Unknown
+    interactive_replay.timeline = InteractiveReplaySpan.Unknown
+    interactive_replay.cursor = InteractiveReplayTime.Unknown
+    interactive_replay.failure = InteractiveReplayFailure.None
+    interactive_replay.piezo_selection = InteractiveSelectionReadout.Unavailable
     s.interactive.replay = interactive_replay
 }
 
@@ -1407,30 +1581,32 @@ priv fn apply_replay_ui_command(mut s: AppState, command: ReplayUiCommand) {
         ReplayUiCommand.StepForward => {
             let _ = apply_replay_step(mut s, true)
         }
+        ReplayUiCommand.StepBackward => {
+            let _ = apply_replay_step(mut s, false)
+        }
         ReplayUiCommand.Seek { sensor_time_us } => {
             let _ = apply_replay_seek(mut s, sensor_time_us)
         }
         ReplayUiCommand.SetIn { sensor_time_us } => apply_replay_range_edge(mut s, true, sensor_time_us),
         ReplayUiCommand.SetOut { sensor_time_us } => apply_replay_range_edge(mut s, false, sensor_time_us),
-        ReplayUiCommand.ClearRange => {
-            let runtime = s.runtime
-            match runtime.clear_replay_range() {
-                .Ok(()) => {
-                    s.runtime = runtime
-                    let model = s.replay_ui.clone()
-                    if replay_ui_confirm_range(mut model, ReplayUiRangeSelection.None) {
-                        s.replay_ui = model
-                        let interactive_replay = s.interactive.replay.clone()
-                        interactive_replay.selection = s.runtime.replay_selection
-                        s.interactive.replay = interactive_replay
-                    } else {
-                        replay_ui_command_failure(mut s, "The loop range couldn't be updated.")
-                    }
-                }
-                .Err(_) => replay_ui_command_failure(mut s, "No loop range is set."),
+        ReplayUiCommand.SetRange { range } => apply_replay_set_range(mut s, range),
+        ReplayUiCommand.ClearRange => apply_replay_range_selection(mut s, ReplayUiRangeSelection.None),
+        ReplayUiCommand.SetLoop { enabled, range } => {
+            let .Some(bounds) = s.replay_ui.bounds else {
+                replay_ui_command_failure(mut s, "Open a recording first.")
+                return
             }
-        }
-        ReplayUiCommand.SetLoop { enabled, .. } => {
+            let valid_range = match range {
+                .Some(value) => value.is_valid(bounds),
+                .None => match s.replay_ui.range {
+                    .Loop { range: current } => current.is_valid(bounds),
+                    _ => false,
+                },
+            }
+            if enabled && !valid_range {
+                replay_ui_command_failure(mut s, "Set a loop range first.")
+                return
+            }
             let runtime = s.runtime
             let loop_state = if enabled { ReplayLoop.On } else { ReplayLoop.Off }
             match runtime.set_replay_looping(loop_state) {
@@ -1439,14 +1615,12 @@ priv fn apply_replay_ui_command(mut s: AppState, command: ReplayUiCommand) {
                     let model = s.replay_ui.clone()
                     if replay_ui_confirm_loop(mut model, enabled) {
                         s.replay_ui = model
-                        let interactive_replay = s.interactive.replay.clone()
-                        interactive_replay.selection = s.runtime.replay_selection
-                        s.interactive.replay = interactive_replay
+                        sync_replay_interactive_range(mut s)
                     } else {
                         replay_ui_command_failure(mut s, "Loop playback couldn't be updated.")
                     }
                 }
-                .Err(_) => replay_ui_command_failure(mut s, "Set a loop range first."),
+                .Err(error) => replay_ui_command_failure(mut s, runtime_error_message(error)),
             }
         }
         ReplayUiCommand.SetRate { rate } => {
@@ -1477,6 +1651,7 @@ priv fn apply_replay_ui_command(mut s: AppState, command: ReplayUiCommand) {
         ReplayUiCommand.Reset => {
             let _ = apply_replay_reset(mut s)
         }
+        ReplayUiCommand.Unload => apply_replay_unload(mut s),
     }
 }
 
@@ -1495,17 +1670,19 @@ priv fn apply_replay_tick(mut s: AppState) {
     }
     let loop_range: Option<ReplayUiRange> = if s.replay_ui.loop_enabled {
         match s.replay_ui.range {
-            ReplayUiRangeSelection.Loop { range } => .Some(range)
-            _ => .None
+            ReplayUiRangeSelection.Loop { range } => if range.is_valid(bounds) { Option.Some(range) } else { Option.None },
+            _ => Option.None,
         }
     } else {
-        .None
+        Option.None
     }
     let target = cursor_us.saturating_add(window_us)
     let wrap = false
     match loop_range {
         .Some(range) => {
-            if cursor_us >= range.end_us || target > range.end_us {
+            if cursor_us < range.start_us {
+                target = range.start_us
+            } else if cursor_us >= range.end_us || target > range.end_us {
                 wrap = true
                 target = range.start_us
             } else if target < range.start_us {
@@ -1529,7 +1706,7 @@ priv fn apply_replay_tick(mut s: AppState) {
                 .Err(error) => replay_ui_command_failure(mut s, error.message()),
             }
         }
-        update_replay_cursor_models(mut s, end_cursor)
+        let command_applied = update_replay_cursor_models(mut s, end_cursor)
         let model = s.replay_ui.clone()
         match replay_ui_apply_event(mut model, ReplayUiLifecycleEvent.PlaybackEnded) {
             .Ok(()) => s.replay_ui = model
@@ -1548,10 +1725,12 @@ priv fn apply_replay_tick(mut s: AppState) {
             }
             _ => sync_replay_interactive_after_transport(mut s),
         }
-        refresh_replay_frame(mut s)
+        if !command_applied {
+            refresh_replay_frame(mut s)
+        }
         return
     }
-    if s.replay_session.is_loaded() {
+    let command_applied: bool = if s.replay_session.is_loaded() {
         let session = std.mem.replace(mut s.replay_session, ReplaySession.unloaded())
         let result: Result<u64, ReplaySessionError> = try {
             .Ok(session.seek(target)?)
@@ -1561,19 +1740,25 @@ priv fn apply_replay_tick(mut s: AppState) {
         s.replay_session = move session
         match result {
             .Ok(cursor) => update_replay_cursor_models(mut s, cursor),
-            .Err(error) => replay_ui_command_failure(mut s, error.message()),
+            .Err(error) => {
+                replay_ui_command_failure(mut s, error.message())
+                false
+            }
         }
     } else {
         let clamped = bounds.clamp(target)
         update_replay_cursor_models(mut s, clamped)
     }
-    refresh_replay_frame(mut s)
+    if !command_applied {
+        refresh_replay_frame(mut s)
+    }
 }
 
 priv fn apply_replay_ui_message(mut s: AppState, move message: ReplayUiMsg) {
     let model = s.replay_ui.clone()
     let update = replay_ui_update(mut model, move message)
     s.replay_ui = model
+    s.pending_replay_focus = update.focus
     for command in update.commands {
         apply_replay_ui_command(mut s, command)
     }
@@ -1608,9 +1793,9 @@ priv fn apply_playback_seek_delta(mut s: AppState, forward: bool, long: bool) {
         return
     }
     let step = if long {
-        REPLAY_UI_KEYBOARD_SCRUB_STEP_US.saturating_mul(5u64)
+        REPLAY_PLAYBACK_SEEK_LONG_STEP_US
     } else {
-        REPLAY_UI_KEYBOARD_SCRUB_STEP_US
+        REPLAY_PLAYBACK_SEEK_STEP_US
     }
     let raw = if forward {
         s.replay_ui.cursor_us.saturating_add(step)
@@ -1621,7 +1806,7 @@ priv fn apply_playback_seek_delta(mut s: AppState, forward: bool, long: bool) {
     if s.replay_session.is_loaded() {
         let _ = apply_replay_seek(mut s, target)
     } else {
-        update_replay_cursor_models(mut s, target)
+        let _ = update_replay_cursor_models(mut s, target)
     }
 }
 
@@ -1657,7 +1842,7 @@ priv fn apply_playback_action(mut s: AppState, action: prophesee_capture.Playbac
             if s.replay_session.is_loaded() {
                 let _ = apply_replay_seek(mut s, target)
             } else {
-                update_replay_cursor_models(mut s, target)
+                let _ = update_replay_cursor_models(mut s, target)
             }
         }
         prophesee_capture.PlaybackAction.SpeedDown => {

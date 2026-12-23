@@ -1059,3 +1059,576 @@ pub fn EventFilterPipeline.apply(
         }
     })
 }
+
+@derive(Copy, Eq)
+pub enum EventFilterReorderDirection {
+    Up
+    Down
+}
+
+@derive(Copy, Eq)
+pub struct EventFilterChainEntry {
+    pub spec: EventFilterSpec
+    pub enabled: bool = true
+}
+
+@derive(Copy, Eq)
+pub enum EventFilterChainError {
+    Filter { source: EventFilterError }
+    EntryOutOfBounds { index: u64, count: u64 }
+    CannotReorder { index: u64, count: u64, direction: EventFilterReorderDirection }
+    PipelineUnavailable
+}
+
+pub fn EventFilterChainError.message(error: EventFilterChainError) -> str {
+    match error {
+        .Filter { .. } => "Filter validation failed."
+        .EntryOutOfBounds { index, count } => "Filter ${index} is outside the ${count} configured stages."
+        .CannotReorder { index, count, direction } => match direction {
+            .Up => "Filter ${index} of ${count} cannot move up."
+            .Down => "Filter ${index} of ${count} cannot move down."
+        }
+        .PipelineUnavailable => "Filter pipeline is unavailable."
+    }
+}
+
+@derive(Copy, Eq)
+pub struct EventFilterChainStageCounts {
+    pub entry_index: u64
+    pub kind: EventFilterKind
+    pub enabled: bool
+    pub input_count: u64
+    pub retained_count: u64
+}
+
+pub fn EventFilterChainStageCounts.rejected_count(stage: EventFilterChainStageCounts) -> u64 {
+    std.u64.saturating_sub(stage.input_count, stage.retained_count)
+}
+
+@derive(Eq)
+pub struct EventFilterChainCounts {
+    pub input_count: u64
+    pub retained_count: u64
+    pub bypassed: bool
+    pub stages: Vec<EventFilterChainStageCounts>
+}
+
+pub fn EventFilterChainCounts.rejected_count(counts: EventFilterChainCounts) -> u64 {
+    std.u64.saturating_sub(counts.input_count, counts.retained_count)
+}
+
+pub fn event_filter_chain_counts_empty(bypassed: bool) -> EventFilterChainCounts {
+    EventFilterChainCounts {
+        input_count: 0u64
+        retained_count: 0u64
+        bypassed: bypassed
+        stages: Vec.new<EventFilterChainStageCounts>()
+    }
+}
+
+pub fn event_filter_chain_counts_accumulate(
+    total: EventFilterChainCounts,
+    next: EventFilterChainCounts,
+) -> EventFilterChainCounts {
+    let merged: EventFilterChainCounts = total.clone()
+    merged.input_count = std.u64.saturating_add(total.input_count, next.input_count)
+    merged.retained_count = std.u64.saturating_add(total.retained_count, next.retained_count)
+    if merged.stages.len() == 0u64 {
+        merged.stages = next.stages.clone()
+        return merged
+    }
+    let index = 0u64
+    while index < merged.stages.len() && index < next.stages.len() {
+        match merged.stages.get_cloned(index) {
+            .Some(current) => match next.stages.get_cloned(index) {
+                .Some(addition) => {
+                    merged.stages.items.set(index, EventFilterChainStageCounts {
+                        entry_index: current.entry_index
+                        kind: current.kind
+                        enabled: current.enabled
+                        input_count: std.u64.saturating_add(current.input_count, addition.input_count)
+                        retained_count: std.u64.saturating_add(current.retained_count, addition.retained_count)
+                    })
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        index += 1u64
+    }
+    merged
+}
+
+pub fn event_filter_chain_counts_from_parts(
+    entries: Vec<EventFilterChainEntry>,
+    bypassed: bool,
+    input_count: u64,
+    retained_count: u64,
+    stages: Vec<EventFilterStageCounts>,
+) -> EventFilterChainCounts {
+    let out_stages: Vec<EventFilterChainStageCounts> = Vec.with_capacity<EventFilterChainStageCounts>(entries.len())
+    let entry_index = 0u64
+    let stage_index = 0u64
+    let running: u64 = input_count
+    while entry_index < entries.len() {
+        match entries.get_cloned(entry_index) {
+            .Some(entry) => {
+                if bypassed || !entry.enabled {
+                    out_stages.push(EventFilterChainStageCounts {
+                        entry_index: entry_index
+                        kind: entry.spec.kind()
+                        enabled: entry.enabled
+                        input_count: running
+                        retained_count: running
+                    })
+                } else {
+                    match stages.get_cloned(stage_index) {
+                        .Some(stage) => {
+                            out_stages.push(EventFilterChainStageCounts {
+                                entry_index: entry_index
+                                kind: entry.spec.kind()
+                                enabled: entry.enabled
+                                input_count: stage.input_count
+                                retained_count: stage.retained_count
+                            })
+                            running = stage.retained_count
+                            stage_index += 1u64
+                        }
+                        .None => {
+                            out_stages.push(EventFilterChainStageCounts {
+                                entry_index: entry_index
+                                kind: entry.spec.kind()
+                                enabled: entry.enabled
+                                input_count: running
+                                retained_count: running
+                            })
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        entry_index += 1u64
+    }
+    EventFilterChainCounts {
+        input_count: input_count
+        retained_count: retained_count
+        bypassed: bypassed
+        stages: move out_stages
+    }
+}
+
+pub fn event_filter_temporal_range_spec(
+    start_us: u64,
+    end_us_exclusive: Option<u64>,
+) -> Result<EventFilterSpec, EventFilterError> {
+    let spec = EventFilterSpec.TemporalRange {
+        start_us: start_us
+        end_us_exclusive: end_us_exclusive
+    }
+    match spec.validate_encoding() {
+        .Ok(()) => .Ok(spec)
+        .Err(error) => .Err(error)
+    }
+}
+
+pub fn event_filter_spatial_roi_spec(
+    x_min: u32,
+    y_min: u32,
+    x_max_exclusive: u32,
+    y_max_exclusive: u32,
+) -> Result<EventFilterSpec, EventFilterError> {
+    let spec = EventFilterSpec.SpatialRoi {
+        x_min: x_min
+        y_min: y_min
+        x_max_exclusive: x_max_exclusive
+        y_max_exclusive: y_max_exclusive
+    }
+    match spec.validate_encoding() {
+        .Ok(()) => .Ok(spec)
+        .Err(error) => .Err(error)
+    }
+}
+
+pub fn event_filter_polarity_spec(include_on: bool, include_off: bool) -> EventFilterSpec {
+    EventFilterSpec.Polarity {
+        include_on: include_on
+        include_off: include_off
+    }
+}
+
+pub fn event_filter_refractory_spec(refractory_us: u64) -> Result<EventFilterSpec, EventFilterError> {
+    let spec = EventFilterSpec.PerPixelRefractory { refractory_us: refractory_us }
+    match spec.validate_encoding() {
+        .Ok(()) => .Ok(spec)
+        .Err(error) => .Err(error)
+    }
+}
+
+pub fn event_filter_neighbor_spec(
+    time_window_us: u64,
+    radius_px: u8,
+    min_neighbors: u16,
+) -> Result<EventFilterSpec, EventFilterError> {
+    let spec = EventFilterSpec.SpatiotemporalNeighbor {
+        time_window_us: time_window_us
+        radius_px: radius_px
+        min_neighbors: min_neighbors
+    }
+    match spec.validate_encoding() {
+        .Ok(()) => .Ok(spec)
+        .Err(error) => .Err(error)
+    }
+}
+
+priv fn event_filter_chain_active_specs(entries: Vec<EventFilterChainEntry>, bypassed: bool) -> Vec<EventFilterSpec> {
+    let specs: Vec<EventFilterSpec> = []
+    if bypassed {
+        return specs
+    }
+    let index = 0u64
+    while index < entries.len() {
+        match entries.get_cloned(index) {
+            .Some(entry) => {
+                if entry.enabled {
+                    specs.push(entry.spec)
+                }
+            }
+            .None => {}
+        }
+        index += 1u64
+    }
+    specs
+}
+
+priv fn event_filter_chain_validate_entries(
+    geometry: EventFilterGeometry,
+    replay_bounds: Option<EventFilterTimeRange>,
+    entries: Vec<EventFilterChainEntry>,
+) -> Result<(), EventFilterError> {
+    let active_specs: Vec<EventFilterSpec> = []
+    let index = 0u64
+    while index < entries.len() {
+        match entries.get_cloned(index) {
+            .Some(entry) => {
+                match entry.spec.validate(geometry) {
+                    .Ok(()) => {}
+                    .Err(error) => return .Err(error)
+                }
+                if entry.enabled {
+                    active_specs.push(entry.spec)
+                }
+            }
+            .None => {}
+        }
+        index += 1u64
+    }
+    match validate_event_filter_chain(active_specs, geometry, replay_bounds) {
+        .Ok(_requirements) => .Ok(())
+        .Err(error) => .Err(error)
+    }
+}
+
+pub struct EventFilterChainState {
+    geometry: EventFilterGeometry
+    replay_bounds: Option<EventFilterTimeRange>
+    draft: Vec<EventFilterChainEntry>
+    selected: Option<u64>
+    applied: Vec<EventFilterChainEntry>
+    bypassed: bool
+    applied_bypassed: bool
+    validation_error: Option<EventFilterError>
+    counts: Option<EventFilterChainCounts>
+    pipeline: Option<EventFilterPipeline>
+}
+
+pub fn EventFilterChainState.new(
+    width: u32,
+    height: u32,
+    replay_bounds: Option<EventFilterTimeRange>,
+) -> Result<EventFilterChainState, EventFilterError> {
+    let geometry: EventFilterGeometry = match EventFilterGeometry.new(width, height) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(EventFilterChainState {
+        geometry: geometry
+        replay_bounds: replay_bounds
+        draft: Vec.new<EventFilterChainEntry>()
+        selected: .None
+        applied: Vec.new<EventFilterChainEntry>()
+        bypassed: false
+        applied_bypassed: false
+        validation_error: .None
+        counts: .None
+        pipeline: .None
+    })
+}
+
+pub fn EventFilterChainState.geometry(chain: EventFilterChainState) -> EventFilterGeometry {
+    chain.geometry
+}
+
+pub fn EventFilterChainState.draft(chain: EventFilterChainState) -> Vec<EventFilterChainEntry> {
+    chain.draft.clone()
+}
+
+pub fn EventFilterChainState.applied(chain: EventFilterChainState) -> Vec<EventFilterChainEntry> {
+    chain.applied.clone()
+}
+
+pub fn EventFilterChainState.selected(chain: EventFilterChainState) -> Option<u64> {
+    chain.selected
+}
+
+pub fn EventFilterChainState.bypassed(chain: EventFilterChainState) -> bool {
+    chain.bypassed
+}
+
+pub fn EventFilterChainState.applied_bypassed(chain: EventFilterChainState) -> bool {
+    chain.applied_bypassed
+}
+
+pub fn EventFilterChainState.validation_error(chain: EventFilterChainState) -> Option<EventFilterError> {
+    chain.validation_error
+}
+
+pub fn EventFilterChainState.counts(chain: EventFilterChainState) -> Option<EventFilterChainCounts> {
+    chain.counts.clone()
+}
+
+pub fn EventFilterChainState.active_applied_specs(chain: EventFilterChainState) -> Vec<EventFilterSpec> {
+    event_filter_chain_active_specs(chain.applied.clone(), chain.applied_bypassed)
+}
+
+pub fn EventFilterChainState.add_filter(
+    mut chain: EventFilterChainState,
+    spec: EventFilterSpec,
+) -> Result<u64, EventFilterChainError> {
+    let prospective: Vec<EventFilterChainEntry> = chain.draft.clone()
+    let new_index = prospective.len()
+    prospective.push(EventFilterChainEntry { spec: spec, enabled: true })
+    match event_filter_chain_validate_entries(chain.geometry, chain.replay_bounds, prospective.clone()) {
+        .Ok(()) => {}
+        .Err(error) => {
+            chain.validation_error = .Some(error)
+            return .Err(EventFilterChainError.Filter { source: error })
+        }
+    }
+    chain.draft = move prospective
+    chain.selected = .Some(new_index)
+    chain.validation_error = .None
+    .Ok(new_index)
+}
+
+pub fn EventFilterChainState.select_filter(
+    mut chain: EventFilterChainState,
+    index: u64,
+) -> Result<(), EventFilterChainError> {
+    let count = chain.draft.len()
+    if index >= count {
+        return .Err(EventFilterChainError.EntryOutOfBounds { index: index, count: count })
+    }
+    chain.selected = .Some(index)
+    .Ok(())
+}
+
+pub fn EventFilterChainState.edit_filter(
+    mut chain: EventFilterChainState,
+    index: u64,
+    spec: EventFilterSpec,
+) -> Result<(), EventFilterChainError> {
+    let count = chain.draft.len()
+    if index >= count {
+        return .Err(EventFilterChainError.EntryOutOfBounds { index: index, count: count })
+    }
+    let prospective: Vec<EventFilterChainEntry> = chain.draft.clone()
+    match prospective.get_cloned(index) {
+        .Some(existing) => {
+            prospective.items.set(index, EventFilterChainEntry {
+                spec: spec
+                enabled: existing.enabled
+            })
+        }
+        .None => {
+            return .Err(EventFilterChainError.EntryOutOfBounds { index: index, count: count })
+        }
+    }
+    match event_filter_chain_validate_entries(chain.geometry, chain.replay_bounds, prospective.clone()) {
+        .Ok(()) => {}
+        .Err(error) => {
+            chain.validation_error = .Some(error)
+            return .Err(EventFilterChainError.Filter { source: error })
+        }
+    }
+    chain.draft = move prospective
+    chain.selected = .Some(index)
+    chain.validation_error = .None
+    .Ok(())
+}
+
+pub fn EventFilterChainState.reorder_filter(
+    mut chain: EventFilterChainState,
+    index: u64,
+    direction: EventFilterReorderDirection,
+) -> Result<(), EventFilterChainError> {
+    let count = chain.draft.len()
+    if index >= count {
+        return .Err(EventFilterChainError.EntryOutOfBounds { index: index, count: count })
+    }
+    let target: u64 = match direction {
+        .Up => if index == 0u64 {
+            return .Err(EventFilterChainError.CannotReorder { index: index, count: count, direction: direction })
+        } else {
+            index - 1u64
+        }
+        .Down => if index + 1u64 >= count {
+            return .Err(EventFilterChainError.CannotReorder { index: index, count: count, direction: direction })
+        } else {
+            index + 1u64
+        }
+    }
+    let first = match chain.draft.get_cloned(index) {
+        .Some(value) => value
+        .None => return .Err(EventFilterChainError.EntryOutOfBounds { index: index, count: count })
+    }
+    let second = match chain.draft.get_cloned(target) {
+        .Some(value) => value
+        .None => return .Err(EventFilterChainError.EntryOutOfBounds { index: target, count: count })
+    }
+    chain.draft.items.set(index, second)
+    chain.draft.items.set(target, first)
+    chain.selected = .Some(target)
+    .Ok(())
+}
+
+pub fn EventFilterChainState.toggle_filter(
+    mut chain: EventFilterChainState,
+    index: u64,
+) -> Result<(), EventFilterChainError> {
+    let count = chain.draft.len()
+    if index >= count {
+        return .Err(EventFilterChainError.EntryOutOfBounds { index: index, count: count })
+    }
+    let prospective: Vec<EventFilterChainEntry> = chain.draft.clone()
+    match prospective.get_cloned(index) {
+        .Some(existing) => {
+            prospective.items.set(index, EventFilterChainEntry {
+                spec: existing.spec
+                enabled: !existing.enabled
+            })
+        }
+        .None => {
+            return .Err(EventFilterChainError.EntryOutOfBounds { index: index, count: count })
+        }
+    }
+    match event_filter_chain_validate_entries(chain.geometry, chain.replay_bounds, prospective.clone()) {
+        .Ok(()) => {}
+        .Err(error) => {
+            chain.validation_error = .Some(error)
+            return .Err(EventFilterChainError.Filter { source: error })
+        }
+    }
+    chain.draft = move prospective
+    chain.selected = .Some(index)
+    chain.validation_error = .None
+    .Ok(())
+}
+
+pub fn EventFilterChainState.set_bypassed(mut chain: EventFilterChainState, bypassed: bool) {
+    chain.bypassed = bypassed
+}
+
+pub fn EventFilterChainState.apply(
+    mut chain: EventFilterChainState,
+) -> Result<Vec<EventFilterSpec>, EventFilterChainError> {
+    match event_filter_chain_validate_entries(chain.geometry, chain.replay_bounds, chain.draft.clone()) {
+        .Ok(()) => {}
+        .Err(error) => {
+            chain.validation_error = .Some(error)
+            return .Err(EventFilterChainError.Filter { source: error })
+        }
+    }
+    let specs: Vec<EventFilterSpec> = event_filter_chain_active_specs(chain.draft.clone(), chain.bypassed)
+    let pipeline = match EventFilterPipeline.new(chain.geometry.width, chain.geometry.height, specs.clone()) {
+        .Ok(value) => value
+        .Err(error) => {
+            chain.validation_error = .Some(error)
+            return .Err(EventFilterChainError.Filter { source: error })
+        }
+    }
+    chain.applied = chain.draft.clone()
+    chain.applied_bypassed = chain.bypassed
+    chain.pipeline = .Some(pipeline)
+    chain.counts = .None
+    chain.validation_error = .None
+    .Ok(specs)
+}
+
+pub fn EventFilterChainState.reset(mut chain: EventFilterChainState) {
+    chain.draft.clear()
+    chain.applied.clear()
+    chain.selected = .None
+    chain.bypassed = false
+    chain.applied_bypassed = false
+    chain.validation_error = .None
+    chain.counts = .None
+    match EventFilterPipeline.new(chain.geometry.width, chain.geometry.height, Vec.new<EventFilterSpec>()) {
+        .Ok(value) => chain.pipeline = .Some(value)
+        .Err(error) => {
+            chain.pipeline = .None
+            chain.validation_error = .Some(error)
+        }
+    }
+}
+
+pub fn EventFilterChainState.apply_batch(
+    mut chain: EventFilterChainState,
+    events: Vec<PipelineEvent>,
+    generation: u64,
+    seek: bool,
+) -> Result<EventFilterApplyResult, EventFilterChainError> {
+    let existing: Option<EventFilterPipeline> = std.mem.replace(mut chain.pipeline, Option<EventFilterPipeline>.None)
+    let pipeline: EventFilterPipeline = match move existing {
+        .Some(value) => value
+        .None => {
+            let specs: Vec<EventFilterSpec> = event_filter_chain_active_specs(chain.applied.clone(), chain.applied_bypassed)
+            match EventFilterPipeline.new(chain.geometry.width, chain.geometry.height, specs) {
+                .Ok(value) => value
+                .Err(error) => {
+                    chain.validation_error = .Some(error)
+                    return .Err(EventFilterChainError.Filter { source: error })
+                }
+            }
+        }
+    }
+    let applied_result = pipeline.apply(events, generation, seek)
+    chain.pipeline = .Some(pipeline)
+    match applied_result {
+        .Ok(applied) => {
+            let stages: Vec<EventFilterStageCounts> = Vec.with_capacity<EventFilterStageCounts>(applied.counts.stages.len())
+            let stage_index = 0u64
+            while stage_index < applied.counts.stages.len() {
+                match applied.counts.stages.get_cloned(stage_index) {
+                    .Some(stage) => stages.push(stage)
+                    .None => {}
+                }
+                stage_index += 1u64
+            }
+            let chain_counts = event_filter_chain_counts_from_parts(
+                chain.applied.clone(),
+                chain.applied_bypassed,
+                applied.counts.input_count,
+                applied.counts.retained_count,
+                stages,
+            )
+            chain.counts = .Some(move chain_counts)
+            chain.validation_error = .None
+            .Ok(applied)
+        }
+        .Err(error) => {
+            chain.validation_error = .Some(error)
+            .Err(EventFilterChainError.Filter { source: error })
+        }
+    }
+}

@@ -1,0 +1,203 @@
+namespace prophesee_capture
+
+priv fn diagnostics_test_device(
+    provider: Provider,
+    model: DeviceModel,
+    serial: SerialDisclosure,
+) -> DeviceIdentity {
+    DeviceIdentity { provider, model, serial }
+}
+
+test "diagnostics group by device identity acquisition health recording preview and visualization" {
+    let camera = diagnostics_test_device(Provider.Prophesee, DeviceModel.Evk4, SerialDisclosure.Redacted)
+    let wavegen = diagnostics_test_device(Provider.Bench, DeviceModel.WaveformGenerator, SerialDisclosure.Unavailable)
+    let piezo = diagnostics_test_device(Provider.Prophesee, DeviceModel.Piezo, SerialDisclosure.Unknown)
+    assert camera.label() == "Prophesee EVK4 · serial [redacted]"
+    assert wavegen.label() == "Bench Waveform generator · serial unavailable"
+    let unknown = DeviceIdentity {}
+    assert unknown.label() == "Unknown provider Unknown device · serial unknown"
+    assert unknown.label().contains("unknown")
+    assert DIAGNOSTIC_GROUPS.len() == 5u64
+    assert DiagnosticGroup.Device.title() == "Devices"
+    assert DiagnosticGroup.Acquisition.title() == "Acquisition health"
+    assert DiagnosticGroup.Recording.title() == "Recording"
+    assert DiagnosticGroup.Preview.title() == "Preview"
+    assert DiagnosticGroup.Visualization.title() == "Visualization"
+    assert DiagnosticSeverity.Recoverable.label() == "Recoverable"
+    assert DiagnosticSeverity.DataIntegrity.label() == "Data integrity"
+
+    let entries: Vec<SessionDiagnostic> = [
+        SessionDiagnostic.new(DiagnosticCategory.CameraRead, camera, "USB read failed"),
+        SessionDiagnostic.new(DiagnosticCategory.RecordingFinish, camera, "disk write failed"),
+        SessionDiagnostic.new(DiagnosticCategory.RecordingDerivedOutput, camera, "raw EVT3 evidence remained complete"),
+        SessionDiagnostic.new(DiagnosticCategory.PreviewFrame, camera, "frame failed"),
+        SessionDiagnostic.new(DiagnosticCategory.RerunError, wavegen, "viewer unavailable"),
+        SessionDiagnostic.new(DiagnosticCategory.PiezoSpool, piezo, "spool failed"),
+        SessionDiagnostic.new(DiagnosticCategory.CameraOpen, camera, "camera open failed"),
+    ]
+    let report = diagnostics_report(entries)
+    assert report.total == 7u64
+    assert report.sections.len() == 5u64
+    assert report.has_data_integrity
+    assert report.primary_group == .Some(DiagnosticGroup.Recording)
+    match report.sections.get_cloned(0u64) {
+        .Some(section) => {
+            assert section.group is DiagnosticGroup.Device
+            assert section.title == "Devices"
+            assert section.entries.len() == 1u64
+            assert section.devices.len() == 1u64 && section.device_count() == 1u64
+            match section.devices.get_cloned(0u64) {
+                .Some(device_group) => {
+                    assert device_group.device == piezo
+                    assert device_group.label == piezo.label()
+                    assert device_group.entries.len() == 1u64
+                }
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    match report.section(DiagnosticGroup.Acquisition) {
+        .Some(section) => {
+            assert section.title == "Acquisition health"
+            assert section.entries.len() == 2u64
+            assert !section.has_data_integrity
+            match section.devices.get_cloned(0u64) {
+                .Some(device_group) => {
+                    assert device_group.device == camera
+                    assert device_group.entries.len() == 2u64
+                }
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    let recording_section = match report.section(DiagnosticGroup.Recording) {
+        .Some(section) => section
+        .None => { assert false; return }
+    }
+    assert recording_section.has_data_integrity
+    assert recording_section.primary_kind == .Some(DiagnosticKind.RecordingFailure)
+    assert report.section(DiagnosticGroup.Preview) is .Some(_)
+    let visualization = match report.section(DiagnosticGroup.Visualization) {
+        .Some(section) => section
+        .None => { assert false; return }
+    }
+    assert visualization.entries.len() == 1u64
+    match visualization.devices.get_cloned(0u64) {
+        .Some(device_group) => assert device_group.device == wavegen,
+        .None => assert false
+    }
+    assert report.section(DiagnosticGroup.Device) is .Some(_)
+
+    let merged: Vec<SessionDiagnostic> = [
+        SessionDiagnostic.new(DiagnosticCategory.CameraRead, camera, "first"),
+        SessionDiagnostic.new(DiagnosticCategory.PreviewFrame, wavegen, "second"),
+        SessionDiagnostic.new(DiagnosticCategory.CameraOpen, camera, "third"),
+    ]
+    let device_groups = group_diagnostics_by_device(merged)
+    assert device_groups.len() == 2u64
+    match device_groups.get_cloned(0u64) {
+        .Some(group) => {
+            assert group.device == camera
+            assert group.entries.len() == 2u64
+            assert group.entries.get_cloned(0u64).is_some()
+        }
+        .None => assert false
+    }
+    match device_groups.get_cloned(1u64) {
+        .Some(group) => {
+            assert group.device == wavegen
+            assert group.entries.len() == 1u64
+        }
+        .None => assert false
+    }
+}
+
+test "diagnostics report text and copy helpers redact secrets and return typed errors" {
+    let camera = diagnostics_test_device(Provider.Prophesee, DeviceModel.Evk4, SerialDisclosure.Redacted)
+    let diagnostic = SessionDiagnostic.new(
+        DiagnosticCategory.CameraRead,
+        camera,
+        "token=abc123; USB read failed; serial=XYZ; password=hunter2",
+    )
+    assert diagnostic.display_detail() == "[redacted]; USB read failed"
+    let entries: Vec<SessionDiagnostic> = [diagnostic.clone()]
+    let report = diagnostics_report(entries)
+    let text = diagnostics_report_text(report.clone())
+    assert text.contains("Acquisition health")
+    assert text.contains("Prophesee EVK4 · serial [redacted]")
+    assert text.contains("USB read failed")
+    assert !text.contains("abc123")
+    assert !text.contains("XYZ")
+    assert !text.contains("hunter2")
+    assert !text.contains("token=")
+
+    let payload = match copy_diagnostics_report(report.clone()) {
+        .Ok(value) => value
+        .Err(_) => { assert false; return }
+    }
+    assert payload.bytes == payload.text.len()
+    assert payload.text.contains("Acquisition health")
+    assert !payload.text.contains("abc123")
+    assert !payload.is_empty()
+
+    let empty_entries: Vec<SessionDiagnostic> = []
+    let empty_report = diagnostics_report(empty_entries)
+    assert empty_report.total == 0u64
+    assert !empty_report.has_data_integrity
+    match copy_diagnostics_report(empty_report.clone()) {
+        .Err(error) => assert error is DiagnosticsActionError.NoDiagnostics,
+        .Ok(_) => assert false
+    }
+    match open_diagnostics_report(empty_report) {
+        .Err(error) => assert error is DiagnosticsActionError.NoDiagnostics,
+        .Ok(_) => assert false
+    }
+
+    let valid_payload = match copy_diagnostic_details(diagnostic.clone()) {
+        .Ok(value) => value
+        .Err(_) => { assert false; return }
+    }
+    assert valid_payload.text.contains("Title: Camera communication failed")
+    assert valid_payload.text.contains("Group: Acquisition health")
+    assert valid_payload.text.contains("USB read failed")
+    assert !valid_payload.text.contains("abc123")
+    assert !valid_payload.text.contains("XYZ")
+    assert valid_payload.bytes == valid_payload.text.len()
+
+    let empty_detail = SessionDiagnostic.new(DiagnosticCategory.CameraRead, camera, "   ")
+    match copy_diagnostic_details(empty_detail) {
+        .Err(error) => assert error is DiagnosticsActionError.EmptyDetail,
+        .Ok(_) => assert false
+    }
+    assert DiagnosticsActionError.NoDiagnostics.label().len() > 0u64
+    assert DiagnosticsActionError.EmptyDetail.label().len() > 0u64
+    assert DiagnosticsActionError.MissingEntry { index: 4u64 }.label().contains("4")
+    assert DiagnosticsActionError.ReportTooLarge { bytes: 400_000u64, limit: MAX_DIAGNOSTICS_REPORT_BYTES }.label().contains("400000")
+    assert DiagnosticsActionError.DetailTooLarge { bytes: 400_000u64, limit: MAX_DIAGNOSTICS_REPORT_BYTES }.label().contains("400000")
+
+    let registry = DiagnosticRegistry.new()
+    match registry.record(diagnostic.clone()) {
+        DiagnosticAdmission.Recorded(_) => ()
+        _ => assert false
+    }
+    let registry_report = registry.report()
+    assert registry_report.total == 1u64
+    let registry_payload = match registry.copy_report() {
+        .Ok(value) => value
+        .Err(_) => { assert false; return }
+    }
+    assert registry_payload.text.contains("USB read failed")
+    match registry.copy_entry_details(5u64) {
+        .Err(error) => assert error == DiagnosticsActionError.MissingEntry { index: 5u64 },
+        .Ok(_) => assert false
+    }
+    let open_request = match open_diagnostics_report(report.clone()) {
+        .Ok(value) => value
+        .Err(_) => { assert false; return }
+    }
+    assert open_request.selected_group is DiagnosticGroup.Acquisition
+    assert open_request.selected_device == .Some(camera)
+    assert open_request.report.total == 1u64
+}

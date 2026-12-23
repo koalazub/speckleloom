@@ -538,6 +538,11 @@ pub enum DisabledReason {
     ReplayEmpty
     SupervisorUnavailable
     SafetyFaulted
+    CentreViewAlreadyActive
+    RerunUnavailable
+    RerunAlreadyActive
+    RerunNotActive
+    RerunNotFailed
 }
 
 pub fn DisabledReason.label(reason: DisabledReason) -> str {
@@ -561,6 +566,11 @@ pub fn DisabledReason.label(reason: DisabledReason) -> str {
         DisabledReason.ReplayEmpty => "Choose a recording with events"
         DisabledReason.SupervisorUnavailable => "Connect hardware first"
         DisabledReason.SafetyFaulted => "Resolve the shaker safety fault first"
+        DisabledReason.CentreViewAlreadyActive => "Already showing this centre view"
+        DisabledReason.RerunUnavailable => "Open a recording first"
+        DisabledReason.RerunAlreadyActive => "Rerun is already connected"
+        DisabledReason.RerunNotActive => "Open the recording in Rerun first"
+        DisabledReason.RerunNotFailed => "Rerun connection hasn't failed"
     }
 }
 
@@ -623,6 +633,25 @@ pub enum ShakerSafetyState {
 }
 
 @derive(Copy, Eq, Show)
+pub enum RerunState {
+    Unavailable
+    Disabled
+    Connecting
+    Connected
+    Failed
+}
+
+pub fn RerunState.label(state: RerunState) -> str {
+    match state {
+        RerunState.Unavailable => "Unavailable"
+        RerunState.Disabled => "Disabled"
+        RerunState.Connecting => "Connecting"
+        RerunState.Connected => "Connected"
+        RerunState.Failed => "Failed"
+    }
+}
+
+@derive(Copy, Eq, Show)
 pub struct CommandContext {
     pub hardware: HardwareAvailability = HardwareAvailability {}
     pub recording_phase: prophesee_capture.RecordingPhase = prophesee_capture.RecordingPhase.Idle
@@ -630,6 +659,11 @@ pub struct CommandContext {
     pub replay: ReplayStatus = ReplayStatus.Unavailable
     pub supervisor_online: bool = false
     pub safety: ShakerSafetyState = ShakerSafetyState.Unknown
+    pub focus_view: FocusViewMode = FocusViewMode.Standard
+    pub theme_light: bool = false
+    pub full_screen: bool = false
+    pub centre_view: Option<prophesee_capture.CentreView> = .None
+    pub rerun: RerunState = RerunState.Unavailable
 }
 
 @derive(Copy, Eq, Show)
@@ -1244,6 +1278,8 @@ pub enum ShortcutBindingError {
     UnsupportedUiKey { key: str }
     MissingBinding { action: ShortcutAction }
     Conflict { binding: str, existing: ShortcutAction, incoming: ShortcutAction }
+    ModifierRequired { binding: str }
+    Reserved { binding: str }
 }
 
 @derive(Copy, Eq, Show)
@@ -1418,6 +1454,8 @@ pub fn shortcut_binding_error_message(error: ShortcutBindingError) -> str {
         ShortcutBindingError.UnsupportedUiKey { .. } => "That shortcut key isn't supported. Choose another."
         ShortcutBindingError.MissingBinding { action } => "Choose a shortcut for ${action.label()}."
         ShortcutBindingError.Conflict { existing, incoming, .. } => "That shortcut is already assigned to ${existing.label()}. Choose another for ${incoming.label()}."
+        ShortcutBindingError.ModifierRequired { .. } => "Global shortcuts need Command, Option, or Control. Choose another."
+        ShortcutBindingError.Reserved { .. } => "That shortcut is reserved by macOS or the app. Choose another."
     }
 }
 
@@ -1660,12 +1698,22 @@ pub fn palette_command_table() -> [CommandId; 38] {
 pub fn menu_command_for(command: CommandId) -> Option<prophesee_capture.platform.MenuCommand> {
     match command {
         CommandId.SourceOpenRecording => .Some(prophesee_capture.platform.MenuCommand.OpenRecording)
+        CommandId.RecordingStart => .Some(prophesee_capture.platform.MenuCommand.StartRecording)
         CommandId.RecordingStop => .Some(prophesee_capture.platform.MenuCommand.StopRecording)
         CommandId.SettingsOpen => .Some(prophesee_capture.platform.MenuCommand.Settings)
+        CommandId.SettingsToggleTheme => .Some(prophesee_capture.platform.MenuCommand.ToggleTheme)
+        CommandId.SettingsEditShortcuts => .None
+        CommandId.SettingsOpenShortcutMenu => .Some(prophesee_capture.platform.MenuCommand.ShowShortcutMenu)
+        CommandId.SettingsOpenCommandPalette => .Some(prophesee_capture.platform.MenuCommand.ToggleCommandPalette)
         CommandId.SettingsToggleFocusView => .Some(prophesee_capture.platform.MenuCommand.ToggleFocus)
         CommandId.SettingsOpenAbout => .Some(prophesee_capture.platform.MenuCommand.About)
         CommandId.BenchReconnectAll => .Some(prophesee_capture.platform.MenuCommand.ReconnectAll)
+        CommandId.BenchRestoreDisplays => .Some(prophesee_capture.platform.MenuCommand.RestoreBenchDisplays)
+        CommandId.BenchApplyPreset => .None
         CommandId.SafetyDisarmShaker => .Some(prophesee_capture.platform.MenuCommand.DisarmShaker)
+        CommandId.SafetyOpenStatus => .Some(prophesee_capture.platform.MenuCommand.ShowSafetyStatus)
+        CommandId.DiagnosticsCopy => .None
+        CommandId.DiagnosticsOpen => .Some(prophesee_capture.platform.MenuCommand.OpenDiagnostics)
         _ => .None
     }
 }
@@ -1675,13 +1723,32 @@ pub fn command_for_menu_command(command: prophesee_capture.platform.MenuCommand)
         prophesee_capture.platform.MenuCommand.About => .Some(CommandId.SettingsOpenAbout)
         prophesee_capture.platform.MenuCommand.Settings => .Some(CommandId.SettingsOpen)
         prophesee_capture.platform.MenuCommand.OpenRecording => .Some(CommandId.SourceOpenRecording)
+        prophesee_capture.platform.MenuCommand.StartRecording => .Some(CommandId.RecordingStart)
         prophesee_capture.platform.MenuCommand.StopRecording => .Some(CommandId.RecordingStop)
         prophesee_capture.platform.MenuCommand.ToggleFocus => .Some(CommandId.SettingsToggleFocusView)
+        prophesee_capture.platform.MenuCommand.ToggleCommandPalette => .Some(CommandId.SettingsOpenCommandPalette)
+        prophesee_capture.platform.MenuCommand.ToggleTheme => .Some(CommandId.SettingsToggleTheme)
+        prophesee_capture.platform.MenuCommand.ShowShortcutMenu => .Some(CommandId.SettingsOpenShortcutMenu)
+        prophesee_capture.platform.MenuCommand.OpenDiagnostics => .Some(CommandId.DiagnosticsOpen)
+        prophesee_capture.platform.MenuCommand.ShowSafetyStatus => .Some(CommandId.SafetyOpenStatus)
         prophesee_capture.platform.MenuCommand.DisarmShaker => .Some(CommandId.SafetyDisarmShaker)
         prophesee_capture.platform.MenuCommand.ReconnectAll => .Some(CommandId.BenchReconnectAll)
-        prophesee_capture.platform.MenuCommand.Quit => .None
-        prophesee_capture.platform.MenuCommand.CloseWindow => .None
-        prophesee_capture.platform.MenuCommand.EnterFullScreen => .None
+        prophesee_capture.platform.MenuCommand.RestoreBenchDisplays => .Some(CommandId.BenchRestoreDisplays)
+        prophesee_capture.platform.MenuCommand.Quit
+        | prophesee_capture.platform.MenuCommand.HideApp
+        | prophesee_capture.platform.MenuCommand.HideOthers
+        | prophesee_capture.platform.MenuCommand.ShowAll
+        | prophesee_capture.platform.MenuCommand.CloseWindow
+        | prophesee_capture.platform.MenuCommand.MinimizeWindow
+        | prophesee_capture.platform.MenuCommand.ZoomWindow
+        | prophesee_capture.platform.MenuCommand.BringAllToFront
+        | prophesee_capture.platform.MenuCommand.Undo
+        | prophesee_capture.platform.MenuCommand.Redo
+        | prophesee_capture.platform.MenuCommand.Cut
+        | prophesee_capture.platform.MenuCommand.Copy
+        | prophesee_capture.platform.MenuCommand.Paste
+        | prophesee_capture.platform.MenuCommand.SelectAll
+        | prophesee_capture.platform.MenuCommand.EnterFullScreen => .None
     }
 }
 
@@ -2662,4 +2729,1290 @@ pub fn draw_shortcut_menu(
             )
         })
     })
+}
+
+pub const COMMAND_PALETTE_SLASH: str = "/"
+pub const COMMAND_PALETTE_SLASH_KEY: str = "/"
+pub const COMMAND_PALETTE_SLASH_CHAR: u32 = 47u32
+pub const COMMAND_PALETTE_SHORTCUT_CHAR: u32 = 107u32
+
+@derive(Copy, Eq, Show)
+pub enum PaletteOpenTrigger {
+    Shortcut
+    Slash
+}
+
+pub fn PaletteOpenTrigger.key_name(trigger: PaletteOpenTrigger) -> str {
+    match trigger {
+        PaletteOpenTrigger.Shortcut => "shortcut"
+        PaletteOpenTrigger.Slash => "slash"
+    }
+}
+
+pub fn PaletteOpenTrigger.label(trigger: PaletteOpenTrigger) -> str {
+    match trigger {
+        PaletteOpenTrigger.Shortcut => "Command-K"
+        PaletteOpenTrigger.Slash => "/"
+    }
+}
+
+pub const COMMAND_PALETTE_OPEN_TRIGGERS: [PaletteOpenTrigger; 2] = [
+    PaletteOpenTrigger.Shortcut,
+    PaletteOpenTrigger.Slash,
+]
+
+pub fn palette_open_trigger_for_key(
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    text_entry_focused: bool,
+    overlay: CommandOverlay,
+) -> Option<PaletteOpenTrigger> {
+    if mods.cmd && !mods.shift && !mods.opt && !mods.ctrl {
+        match key {
+            ui.KeyIn.Char { ch } => {
+                if ch == COMMAND_PALETTE_SHORTCUT_CHAR {
+                    return .Some(PaletteOpenTrigger.Shortcut)
+                }
+            }
+            _ => ()
+        }
+    }
+    if !mods.cmd && !mods.shift && !mods.opt && !mods.ctrl {
+        match key {
+            ui.KeyIn.Char { ch } => {
+                if ch == COMMAND_PALETTE_SLASH_CHAR
+                    && !text_entry_focused
+                    && !(overlay is CommandOverlay.Palette)
+                {
+                    return .Some(PaletteOpenTrigger.Slash)
+                }
+            }
+            _ => ()
+        }
+    }
+    .None
+}
+
+pub fn apply_palette_open_trigger(
+    mut state: CommandsState,
+    trigger: PaletteOpenTrigger,
+    text_entry_focused: bool,
+) -> CommandOutcome {
+    match trigger {
+        PaletteOpenTrigger.Slash => {
+            if text_entry_focused || state.overlay is CommandOverlay.Palette {
+                CommandOutcome.Noop
+            } else {
+                open_palette_state(mut state)
+                CommandOutcome.PaletteOpened
+            }
+        }
+        PaletteOpenTrigger.Shortcut => {
+            if state.overlay is CommandOverlay.Palette {
+                close_palette_state(mut state)
+                CommandOutcome.PaletteClosed
+            } else {
+                open_palette_state(mut state)
+                CommandOutcome.PaletteOpened
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PaletteScrollWindow {
+    pub selected: u64
+    pub scroll_top: u64
+    pub visible_start: u64
+    pub visible_end: u64
+    pub visible_rows: u64
+    pub result_count: u64
+}
+
+pub fn palette_scroll_after_selection(
+    selected: u64,
+    scroll_top: u64,
+    visible_rows: u64,
+    result_count: u64,
+) -> (u64, u64) {
+    if result_count == 0u64 {
+        return (0u64, 0u64)
+    }
+    let visible = if visible_rows == 0u64 { 1u64 } else { visible_rows }
+    let last = result_count - 1u64
+    let selected_clamped = if selected > last { last } else { selected }
+    let mut_top = if scroll_top > last { last } else { scroll_top }
+    let top = if selected_clamped < mut_top {
+        selected_clamped
+    } else if selected_clamped >= mut_top + visible {
+        selected_clamped - visible + 1u64
+    } else {
+        mut_top
+    }
+    let max_top = if result_count > visible { result_count - visible } else { 0u64 }
+    let clamped_top = if top > max_top { max_top } else { top }
+    (selected_clamped, clamped_top)
+}
+
+pub fn palette_scroll_window(palette: PaletteState, result_count: u64) -> PaletteScrollWindow {
+    let (selected, scroll_top) = palette_scroll_after_selection(
+        palette.selected,
+        palette.scroll_top,
+        palette.visible_rows,
+        result_count,
+    )
+    let window_palette = PaletteState {
+        selected: selected
+        scroll_top: scroll_top
+        visible_rows: palette.visible_rows
+    }
+    let (start, end) = palette_visible_range(window_palette, result_count)
+    PaletteScrollWindow {
+        selected
+        scroll_top
+        visible_start: start
+        visible_end: end
+        visible_rows: palette.visible_rows
+        result_count
+    }
+}
+
+@derive(Eq, Show)
+pub struct PaletteRowDescriptor {
+    pub index: u64
+    pub command: CommandId
+    pub title: str
+    pub detail: str
+    pub availability: CommandAvailability
+    pub selected: bool
+}
+
+pub fn palette_row_descriptor(
+    index: u64,
+    command: CommandId,
+    context: CommandContext,
+    selected: bool,
+) -> PaletteRowDescriptor {
+    PaletteRowDescriptor {
+        index
+        command
+        title: command.title()
+        detail: command.detail()
+        availability: command_availability(command, context)
+        selected
+    }
+}
+
+pub fn palette_row_descriptors(
+    query: str,
+    state: CommandsState,
+    context: CommandContext,
+) -> Vec<PaletteRowDescriptor> {
+    let results = palette_results(query, context)
+    let window = palette_scroll_window(state.palette, results.len())
+    let rows: Vec<PaletteRowDescriptor> = []
+    let index = window.visible_start
+    while index < window.visible_end {
+        match results.get_cloned(index) {
+            .Some(command) => rows.push(palette_row_descriptor(
+                index,
+                command,
+                context,
+                index == window.selected,
+            )),
+            .None => ()
+        }
+        index += 1u64
+    }
+    rows
+}
+
+pub fn settings_group_detail(group: prophesee_capture.SettingsGroup) -> str {
+    match group {
+        prophesee_capture.SettingsGroup.Startup => "Default source and window size used on launch."
+        prophesee_capture.SettingsGroup.Recordings => "Destination folder and voice commands."
+        prophesee_capture.SettingsGroup.Preview => "Theme, fit, accumulation, centre view and needle options."
+        prophesee_capture.SettingsGroup.Playback => "Bindings for replay controls."
+        prophesee_capture.SettingsGroup.Bench => "Waveform generator and oscilloscope presets, auto-setup and display darkening."
+        prophesee_capture.SettingsGroup.Developer => "Development metrics and counters."
+    }
+}
+
+pub fn settings_group_keywords(group: prophesee_capture.SettingsGroup) -> str {
+    match group {
+        prophesee_capture.SettingsGroup.Startup => "settings startup launch source window preferences"
+        prophesee_capture.SettingsGroup.Recordings => "settings recordings output destination folder voice commands"
+        prophesee_capture.SettingsGroup.Preview => "settings preview needle accumulation theme fit centre view channel limits calibration"
+        prophesee_capture.SettingsGroup.Playback => "settings playback shortcuts bindings keyboard keybindings"
+        prophesee_capture.SettingsGroup.Bench => "settings bench presets waveform generator oscilloscope scope auto setup displays"
+        prophesee_capture.SettingsGroup.Developer => "settings developer metrics counters diagnostics"
+    }
+}
+
+pub fn settings_group_at(index: u64) -> Option<prophesee_capture.SettingsGroup> {
+    match index {
+        0u64 => .Some(prophesee_capture.SettingsGroup.Startup)
+        1u64 => .Some(prophesee_capture.SettingsGroup.Recordings)
+        2u64 => .Some(prophesee_capture.SettingsGroup.Preview)
+        3u64 => .Some(prophesee_capture.SettingsGroup.Playback)
+        4u64 => .Some(prophesee_capture.SettingsGroup.Bench)
+        5u64 => .Some(prophesee_capture.SettingsGroup.Developer)
+        _ => .None
+    }
+}
+
+pub fn settings_group_step(
+    group: prophesee_capture.SettingsGroup,
+    delta: i64,
+) -> prophesee_capture.SettingsGroup {
+    let current: i64 = match group {
+        prophesee_capture.SettingsGroup.Startup => 0i64
+        prophesee_capture.SettingsGroup.Recordings => 1i64
+        prophesee_capture.SettingsGroup.Preview => 2i64
+        prophesee_capture.SettingsGroup.Playback => 3i64
+        prophesee_capture.SettingsGroup.Bench => 4i64
+        prophesee_capture.SettingsGroup.Developer => 5i64
+    }
+    let last = (prophesee_capture.SETTINGS_GROUPS.len() - 1u64).to_i64()
+    let next = current + delta
+    let clamped = if next < 0i64 { 0i64 } else if next > last { last } else { next }
+    match settings_group_at(clamped.to_u64()) {
+        .Some(value) => value,
+        .None => prophesee_capture.SettingsGroup.Startup
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewPaletteAction {
+    Start
+    Stop
+}
+
+@derive(Copy, Eq, Show)
+pub enum RerunPaletteAction {
+    Enable
+    Disable
+    Reconnect
+}
+
+@derive(Copy, Eq, Show)
+pub enum CapturePaletteAction {
+    Start
+    Stop
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaletteAction {
+    Command(CommandId)
+    SettingsGroup(prophesee_capture.SettingsGroup)
+    CentreView(prophesee_capture.CentreView)
+    Preview(PreviewPaletteAction)
+    Rerun(RerunPaletteAction)
+    Capture(CapturePaletteAction)
+    DisarmShaker
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaletteActionEffect {
+    Command { command: CommandId, effect: CommandEffect }
+    OpenSettingsGroup { group: prophesee_capture.SettingsGroup }
+    SetCentreView { view: prophesee_capture.CentreView }
+    StartPreview
+    StopPreview
+    EnableRerun
+    DisableRerun
+    ReconnectRerun
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaletteActionDecision {
+    Disabled(DisabledReason)
+    Allowed(PaletteActionEffect)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaletteActionOutcome {
+    Disabled { action: PaletteAction, reason: DisabledReason }
+    Allowed { action: PaletteAction, effect: PaletteActionEffect }
+    SafetyDisarmRequested { action: PaletteAction, generation: u64, source: DisarmRequestSource }
+}
+
+pub fn PaletteAction.key_name(action: PaletteAction) -> str {
+    match action {
+        PaletteAction.Command(command) => "command:${command.key_name()}"
+        PaletteAction.SettingsGroup(group) => "settings:${group.key()}"
+        PaletteAction.CentreView(view) => "centre_view:${view.as_str()}"
+        PaletteAction.Preview(PreviewPaletteAction.Start) => "preview_start"
+        PaletteAction.Preview(PreviewPaletteAction.Stop) => "preview_stop"
+        PaletteAction.Rerun(RerunPaletteAction.Enable) => "rerun_enable"
+        PaletteAction.Rerun(RerunPaletteAction.Disable) => "rerun_disable"
+        PaletteAction.Rerun(RerunPaletteAction.Reconnect) => "rerun_reconnect"
+        PaletteAction.Capture(CapturePaletteAction.Start) => "capture_start"
+        PaletteAction.Capture(CapturePaletteAction.Stop) => "capture_stop"
+        PaletteAction.DisarmShaker => "disarm_shaker"
+    }
+}
+
+pub fn PaletteAction.title(action: PaletteAction) -> str {
+    match action {
+        PaletteAction.Command(command) => command.title()
+        PaletteAction.SettingsGroup(group) => "Open settings: ${group.label()}"
+        PaletteAction.CentreView(view) => "Show ${view.label()} view"
+        PaletteAction.Preview(PreviewPaletteAction.Start) => "Start preview"
+        PaletteAction.Preview(PreviewPaletteAction.Stop) => "Stop preview"
+        PaletteAction.Rerun(RerunPaletteAction.Enable) => "Open in Rerun"
+        PaletteAction.Rerun(RerunPaletteAction.Disable) => "Disconnect Rerun"
+        PaletteAction.Rerun(RerunPaletteAction.Reconnect) => "Reconnect Rerun"
+        PaletteAction.Capture(CapturePaletteAction.Start) => "Start capture"
+        PaletteAction.Capture(CapturePaletteAction.Stop) => "Stop capture"
+        PaletteAction.DisarmShaker => DISARM_SHAKER_LABEL
+    }
+}
+
+pub fn PaletteAction.detail(action: PaletteAction) -> str {
+    match action {
+        PaletteAction.Command(command) => command.detail()
+        PaletteAction.SettingsGroup(group) => settings_group_detail(group)
+        PaletteAction.CentreView(view) => "Switch the centre workspace to the ${view.label()} view."
+        PaletteAction.Preview(PreviewPaletteAction.Start) => "Start rendering the selected source without recording."
+        PaletteAction.Preview(PreviewPaletteAction.Stop) => "Stop preview rendering without changing recording."
+        PaletteAction.Rerun(RerunPaletteAction.Enable) => "Connect the Rerun viewer to the active capture or replay stream."
+        PaletteAction.Rerun(RerunPaletteAction.Disable) => "Close the Rerun viewer connection without affecting capture."
+        PaletteAction.Rerun(RerunPaletteAction.Reconnect) => "Retry the failed Rerun viewer connection."
+        PaletteAction.Capture(CapturePaletteAction.Start) => "Arm the bench and begin writing the raw event recording."
+        PaletteAction.Capture(CapturePaletteAction.Stop) => "Flush, finalize and close the recording; preview keeps running."
+        PaletteAction.DisarmShaker => CommandId.SafetyDisarmShaker.detail()
+    }
+}
+
+pub fn PaletteAction.keywords(action: PaletteAction) -> str {
+    match action {
+        PaletteAction.Command(command) => command.keywords()
+        PaletteAction.SettingsGroup(group) => settings_group_keywords(group)
+        PaletteAction.CentreView(view) => "centre center view ${view.as_str()} ${view.label()} workspace pane"
+        PaletteAction.Preview(PreviewPaletteAction.Start) => "preview start run open camera test source replay"
+        PaletteAction.Preview(PreviewPaletteAction.Stop) => "preview stop close end pause"
+        PaletteAction.Rerun(RerunPaletteAction.Enable) => "rerun connect enable open viewer visualization"
+        PaletteAction.Rerun(RerunPaletteAction.Disable) => "rerun disconnect close disable viewer visualization"
+        PaletteAction.Rerun(RerunPaletteAction.Reconnect) => "rerun reconnect retry viewer visualization"
+        PaletteAction.Capture(CapturePaletteAction.Start) => "capture start record recording mcap acquire trial"
+        PaletteAction.Capture(CapturePaletteAction.Stop) => "capture stop record recording mcap finalize flush"
+        PaletteAction.DisarmShaker => "disarm shaker output off wavegen safety stop capture"
+    }
+}
+
+pub fn PaletteAction.category(action: PaletteAction) -> CommandCategory {
+    match action {
+        PaletteAction.Command(command) => command.category()
+        PaletteAction.SettingsGroup(_) => CommandCategory.Settings
+        PaletteAction.CentreView(_) => CommandCategory.Preview
+        PaletteAction.Preview(_) => CommandCategory.Preview
+        PaletteAction.Rerun(_) => CommandCategory.Preview
+        PaletteAction.Capture(_) => CommandCategory.Recording
+        PaletteAction.DisarmShaker => CommandCategory.Safety
+    }
+}
+
+pub fn palette_action_title(action: PaletteAction) -> str {
+    action.title()
+}
+
+pub fn palette_action_detail(action: PaletteAction) -> str {
+    action.detail()
+}
+
+pub fn palette_action_keywords(action: PaletteAction) -> str {
+    action.keywords()
+}
+
+pub fn palette_action_category(action: PaletteAction) -> CommandCategory {
+    action.category()
+}
+
+pub fn palette_action_key_name(action: PaletteAction) -> str {
+    action.key_name()
+}
+
+pub fn palette_action_availability(action: PaletteAction, context: CommandContext) -> CommandAvailability {
+    match action {
+        PaletteAction.Command(command) => command_availability(command, context)
+        PaletteAction.SettingsGroup(_) => CommandAvailability.Enabled
+        PaletteAction.CentreView(view) => match context.centre_view {
+            .Some(current) => {
+                if current == view {
+                    CommandAvailability.Disabled(DisabledReason.CentreViewAlreadyActive)
+                } else {
+                    CommandAvailability.Enabled
+                }
+            }
+            .None => CommandAvailability.Enabled
+        }
+        PaletteAction.Preview(PreviewPaletteAction.Start) => match context.preview {
+            PreviewStatus.Unavailable => CommandAvailability.Disabled(DisabledReason.PreviewUnavailable)
+            PreviewStatus.Running => CommandAvailability.Disabled(DisabledReason.PreviewAlreadyRunning)
+            PreviewStatus.Stopped | PreviewStatus.Paused => CommandAvailability.Enabled
+        }
+        PaletteAction.Preview(PreviewPaletteAction.Stop) => match context.preview {
+            PreviewStatus.Unavailable => CommandAvailability.Disabled(DisabledReason.PreviewUnavailable)
+            PreviewStatus.Stopped => CommandAvailability.Disabled(DisabledReason.PreviewNotRunning)
+            PreviewStatus.Running | PreviewStatus.Paused => CommandAvailability.Enabled
+        }
+        PaletteAction.Rerun(RerunPaletteAction.Enable) => match context.rerun {
+            RerunState.Unavailable => CommandAvailability.Disabled(DisabledReason.RerunUnavailable)
+            RerunState.Disabled | RerunState.Failed => CommandAvailability.Enabled
+            RerunState.Connecting | RerunState.Connected => CommandAvailability.Disabled(DisabledReason.RerunAlreadyActive)
+        }
+        PaletteAction.Rerun(RerunPaletteAction.Disable) => match context.rerun {
+            RerunState.Unavailable => CommandAvailability.Disabled(DisabledReason.RerunUnavailable)
+            RerunState.Disabled => CommandAvailability.Disabled(DisabledReason.RerunNotActive)
+            RerunState.Connecting | RerunState.Connected | RerunState.Failed => CommandAvailability.Enabled
+        }
+        PaletteAction.Rerun(RerunPaletteAction.Reconnect) => match context.rerun {
+            RerunState.Unavailable => CommandAvailability.Disabled(DisabledReason.RerunUnavailable)
+            RerunState.Failed => CommandAvailability.Enabled
+            RerunState.Disabled | RerunState.Connecting | RerunState.Connected => CommandAvailability.Disabled(DisabledReason.RerunNotFailed)
+        }
+        PaletteAction.Capture(CapturePaletteAction.Start) => command_availability(CommandId.RecordingStart, context)
+        PaletteAction.Capture(CapturePaletteAction.Stop) => command_availability(CommandId.RecordingStop, context)
+        PaletteAction.DisarmShaker => CommandAvailability.Enabled
+    }
+}
+
+pub fn palette_action_dispatch(action: PaletteAction, context: CommandContext) -> PaletteActionDecision {
+    match palette_action_availability(action, context) {
+        CommandAvailability.Disabled(reason) => PaletteActionDecision.Disabled(reason)
+        CommandAvailability.Enabled => PaletteActionDecision.Allowed(match action {
+            PaletteAction.Command(command) => PaletteActionEffect.Command {
+                command
+                effect: command_effect(command)
+            }
+            PaletteAction.SettingsGroup(group) => PaletteActionEffect.OpenSettingsGroup { group }
+            PaletteAction.CentreView(view) => PaletteActionEffect.SetCentreView { view }
+            PaletteAction.Preview(PreviewPaletteAction.Start) => PaletteActionEffect.StartPreview
+            PaletteAction.Preview(PreviewPaletteAction.Stop) => PaletteActionEffect.StopPreview
+            PaletteAction.Rerun(RerunPaletteAction.Enable) => PaletteActionEffect.EnableRerun
+            PaletteAction.Rerun(RerunPaletteAction.Disable) => PaletteActionEffect.DisableRerun
+            PaletteAction.Rerun(RerunPaletteAction.Reconnect) => PaletteActionEffect.ReconnectRerun
+            PaletteAction.Capture(CapturePaletteAction.Start) => PaletteActionEffect.Command {
+                command: CommandId.RecordingStart
+                effect: CommandEffect.StartRecording
+            }
+            PaletteAction.Capture(CapturePaletteAction.Stop) => PaletteActionEffect.Command {
+                command: CommandId.RecordingStop
+                effect: CommandEffect.StopRecording
+            }
+            PaletteAction.DisarmShaker => PaletteActionEffect.Command {
+                command: CommandId.SafetyDisarmShaker
+                effect: CommandEffect.RequestDisarm
+            }
+        })
+    }
+}
+
+pub fn palette_catalog_actions() -> Vec<PaletteAction> {
+    let actions: Vec<PaletteAction> = []
+    for command in COMMAND_IDS {
+        if !(command is CommandId.RecordingStart)
+            && !(command is CommandId.RecordingStop)
+            && !(command is CommandId.SafetyDisarmShaker)
+        {
+            actions.push(PaletteAction.Command(command))
+        }
+    }
+    for group in prophesee_capture.SETTINGS_GROUPS {
+        actions.push(PaletteAction.SettingsGroup(group))
+    }
+    let views: [prophesee_capture.CentreView; 4] = [
+        prophesee_capture.CentreView.Events,
+        prophesee_capture.CentreView.Split,
+        prophesee_capture.CentreView.Piezo,
+        prophesee_capture.CentreView.Needle,
+    ]
+    for view in views {
+        actions.push(PaletteAction.CentreView(view))
+    }
+    actions.push(PaletteAction.Preview(PreviewPaletteAction.Start))
+    actions.push(PaletteAction.Preview(PreviewPaletteAction.Stop))
+    actions.push(PaletteAction.Rerun(RerunPaletteAction.Enable))
+    actions.push(PaletteAction.Rerun(RerunPaletteAction.Disable))
+    actions.push(PaletteAction.Rerun(RerunPaletteAction.Reconnect))
+    actions.push(PaletteAction.Capture(CapturePaletteAction.Start))
+    actions.push(PaletteAction.Capture(CapturePaletteAction.Stop))
+    actions.push(PaletteAction.DisarmShaker)
+    actions
+}
+
+@derive(Copy, Eq, Show)
+priv struct RankedPaletteAction {
+    action: PaletteAction
+    tier: u64
+    title_len: u64
+    order: u64
+}
+
+priv fn palette_action_all_terms_in(haystack: str, terms: Vec<str>) -> bool {
+    for term in terms {
+        if !haystack.contains(term) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn palette_action_rank(
+    action: PaletteAction,
+    lower_query: str,
+    terms: Vec<str>,
+    order: u64,
+) -> Option<RankedPaletteAction> {
+    let title_lower = std.text.ascii_lower_str(action.title())
+    let detail_lower = std.text.ascii_lower_str(action.detail())
+    let category_lower = std.text.ascii_lower_str(action.category().label())
+    let keywords = action.keywords()
+    let title_detail = "${title_lower} ${detail_lower}"
+    let haystack = "${title_detail} ${keywords} ${category_lower}"
+    for term in terms {
+        if !haystack.contains(term) {
+            return .None
+        }
+    }
+    let tier: u64 = if terms.len() == 0u64 {
+        0u64
+    } else if title_lower == lower_query {
+        1000u64
+    } else if title_lower.starts_with(lower_query) {
+        700u64
+    } else if title_lower.contains(lower_query) {
+        500u64
+    } else if palette_action_all_terms_in(title_lower, terms) {
+        400u64
+    } else if palette_action_all_terms_in(keywords, terms) {
+        300u64
+    } else if palette_action_all_terms_in(title_detail, terms) {
+        200u64
+    } else {
+        100u64
+    }
+    .Some(RankedPaletteAction {
+        action
+        tier
+        title_len: if terms.len() == 0u64 { 0u64 } else { title_lower.len() }
+        order
+    })
+}
+
+priv fn ranked_palette_action_before(a: RankedPaletteAction, b: RankedPaletteAction) -> bool {
+    if a.tier != b.tier {
+        return a.tier > b.tier
+    }
+    if a.title_len != b.title_len {
+        return a.title_len < b.title_len
+    }
+    a.order < b.order
+}
+
+pub fn palette_action_results(query: str, _context: CommandContext) -> Vec<PaletteAction> {
+    let trimmed = query.trim()
+    let lower_query = std.text.ascii_lower_str(trimmed)
+    let terms: Vec<str> = []
+    for part in lower_query.split(" ") {
+        let term = part.trim()
+        if term.len() > 0u64 {
+            terms.push(term)
+        }
+    }
+    let catalog = palette_catalog_actions()
+    let ranked: Vec<RankedPaletteAction> = []
+    for i in 0..catalog.len() {
+        match catalog.get_cloned(i) {
+            .Some(action) => match palette_action_rank(action, lower_query, terms.clone(), i) {
+                .Some(entry) => ranked.push(entry),
+                .None => ()
+            }
+            .None => ()
+        }
+    }
+    let chosen: Vec<PaletteAction> = []
+    let ordered: Vec<PaletteAction> = []
+    while ordered.len() < ranked.len() {
+        let best: Option<RankedPaletteAction> = .None
+        let i = 0u64
+        while i < ranked.len() {
+            match ranked.get_cloned(i) {
+                .Some(candidate) => {
+                    if !chosen.contains(candidate.action) {
+                        let take = match best.clone() {
+                            .Some(current) => ranked_palette_action_before(candidate.clone(), current),
+                            .None => true
+                        }
+                        if take {
+                            best = .Some(candidate.clone())
+                        }
+                    }
+                }
+                .None => ()
+            }
+            i += 1u64
+        }
+        match best {
+            .Some(best_item) => {
+                chosen.push(best_item.action)
+                ordered.push(best_item.action)
+            }
+            .None => break
+        }
+    }
+    ordered
+}
+
+@derive(Eq, Show)
+pub struct PaletteActionRowDescriptor {
+    pub index: u64
+    pub action: PaletteAction
+    pub title: str
+    pub detail: str
+    pub category: CommandCategory
+    pub availability: CommandAvailability
+    pub selected: bool
+}
+
+pub fn palette_action_row_descriptor(
+    index: u64,
+    action: PaletteAction,
+    context: CommandContext,
+    selected: bool,
+) -> PaletteActionRowDescriptor {
+    PaletteActionRowDescriptor {
+        index
+        action
+        title: action.title()
+        detail: action.detail()
+        category: action.category()
+        availability: palette_action_availability(action, context)
+        selected
+    }
+}
+
+pub fn palette_action_rows(
+    query: str,
+    state: CommandsState,
+    context: CommandContext,
+) -> Vec<PaletteActionRowDescriptor> {
+    let results = palette_action_results(query, context)
+    let window = palette_scroll_window(state.palette, results.len())
+    let rows: Vec<PaletteActionRowDescriptor> = []
+    let index = window.visible_start
+    while index < window.visible_end {
+        match results.get_cloned(index) {
+            .Some(action) => rows.push(palette_action_row_descriptor(
+                index,
+                action,
+                context,
+                index == window.selected,
+            )),
+            .None => ()
+        }
+        index += 1u64
+    }
+    rows
+}
+
+pub fn apply_palette_action(
+    mut state: CommandsState,
+    action: PaletteAction,
+    context: CommandContext,
+) -> PaletteActionOutcome {
+    match palette_action_dispatch(action, context) {
+        PaletteActionDecision.Disabled(reason) => PaletteActionOutcome.Disabled { action, reason }
+        PaletteActionDecision.Allowed(effect) => {
+            let is_disarm = match effect {
+                PaletteActionEffect.Command { effect: inner, .. } => inner is CommandEffect.RequestDisarm
+                _ => false
+            }
+            if is_disarm {
+                close_palette_state(mut state)
+                let outcome = request_shaker_disarm(mut state, DisarmRequestSource.CommandPalette)
+                match outcome {
+                    CommandOutcome.SafetyDisarmRequested { generation, .. } => {
+                        PaletteActionOutcome.SafetyDisarmRequested {
+                            action
+                            generation
+                            source: DisarmRequestSource.CommandPalette
+                        }
+                    }
+                    _ => PaletteActionOutcome.Allowed { action, effect }
+                }
+            } else {
+                close_palette_state(mut state)
+                PaletteActionOutcome.Allowed { action, effect }
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReservedShortcut {
+    Dismiss
+    FocusTraversal
+    Quit
+    CloseWindow
+    HideApp
+    MinimizeWindow
+}
+
+pub fn ReservedShortcut.label(shortcut: ReservedShortcut) -> str {
+    match shortcut {
+        ReservedShortcut.Dismiss => "Escape"
+        ReservedShortcut.FocusTraversal => "Tab"
+        ReservedShortcut.Quit => "Quit"
+        ReservedShortcut.CloseWindow => "Close window"
+        ReservedShortcut.HideApp => "Hide app"
+        ReservedShortcut.MinimizeWindow => "Minimize window"
+    }
+}
+
+pub fn shortcut_chord_has_command_modifier(chord: KeyChord) -> bool {
+    chord.cmd || chord.ctrl || chord.alt
+}
+
+pub fn shortcut_chord_has_modifier(chord: KeyChord) -> bool {
+    chord.cmd || chord.ctrl || chord.alt || chord.function
+}
+
+pub fn shortcut_chord_reserved(chord: KeyChord) -> Option<ReservedShortcut> {
+    match chord.key {
+        ShortcutKey.Escape => return .Some(ReservedShortcut.Dismiss),
+        ShortcutKey.Tab => return .Some(ReservedShortcut.FocusTraversal),
+        ShortcutKey.Char { ch } => {
+            if chord.cmd && !chord.ctrl && !chord.alt && !chord.function {
+                if ch == 113u32 {
+                    return .Some(ReservedShortcut.Quit)
+                }
+                if ch == 119u32 {
+                    return .Some(ReservedShortcut.CloseWindow)
+                }
+                if ch == 104u32 {
+                    return .Some(ReservedShortcut.HideApp)
+                }
+                if ch == 109u32 {
+                    return .Some(ReservedShortcut.MinimizeWindow)
+                }
+            }
+        }
+        _ => ()
+    }
+    .None
+}
+
+pub fn shortcut_section_allows_modifierless(section: ShortcutSection) -> bool {
+    match section {
+        ShortcutSection.Playback => true
+        ShortcutSection.Global | ShortcutSection.Safety => false
+    }
+}
+
+pub fn shortcut_action_allows_chord(action: ShortcutAction, chord: KeyChord) -> bool {
+    if shortcut_section_allows_modifierless(action.section()) {
+        return true
+    }
+    shortcut_chord_has_modifier(chord)
+}
+
+pub fn shortcut_ui_key_token(key: ui.KeyIn) -> str {
+    match key {
+        ui.KeyIn.Char { ch } => std.text.from_scalar(ch)
+        ui.KeyIn.Tab => "tab"
+        ui.KeyIn.Enter => "enter"
+        ui.KeyIn.Escape => "escape"
+        ui.KeyIn.Backspace => "backspace"
+        ui.KeyIn.Space => "space"
+        ui.KeyIn.Delete => "delete"
+        ui.KeyIn.Home => "home"
+        ui.KeyIn.End => "end"
+        ui.KeyIn.PageUp => "pageup"
+        ui.KeyIn.PageDown => "pagedown"
+        ui.KeyIn.Left => "left"
+        ui.KeyIn.Right => "right"
+        ui.KeyIn.Up => "up"
+        ui.KeyIn.Down => "down"
+        ui.KeyIn.F { n } => {
+            let out = "f"
+            out.push_u64(n.to_u64())
+            out
+        }
+        ui.KeyIn.Hotkey { id: _ } => "hotkey"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ShortcutEditorState {
+    pub capturing: Option<ShortcutAction> = .None
+    pub status_message: str = ""
+    pub last_error: Option<ShortcutBindingError> = .None
+    pub last_action: Option<ShortcutAction> = .None
+}
+
+@derive(Eq, Show)
+pub enum ShortcutEditOutcome {
+    Noop
+    CaptureStarted { action: ShortcutAction }
+    CaptureCancelled { action: ShortcutAction }
+    CaptureRejected { action: ShortcutAction, error: ShortcutBindingError }
+    BindingApplied { action: ShortcutAction, binding: str }
+    DefaultsRestored { total_bindings: u64 }
+}
+
+pub fn ShortcutEditorState.is_capturing(editor: ShortcutEditorState) -> bool {
+    editor.capturing is .Some(_)
+}
+
+pub fn ShortcutEditorState.capturing_action(editor: ShortcutEditorState) -> Option<ShortcutAction> {
+    editor.capturing
+}
+
+priv fn shortcut_editor_reject(
+    mut editor: ShortcutEditorState,
+    action: ShortcutAction,
+    error: ShortcutBindingError,
+) -> ShortcutEditOutcome {
+    editor.last_action = .Some(action)
+    editor.last_error = .Some(error.clone())
+    editor.status_message = shortcut_binding_error_message(error.clone())
+    ShortcutEditOutcome.CaptureRejected { action, error: error.clone() }
+}
+
+pub fn ShortcutEditorState.begin_capture(
+    mut editor: ShortcutEditorState,
+    action: ShortcutAction,
+) -> ShortcutEditOutcome {
+    editor.capturing = .Some(action)
+    editor.last_action = .Some(action)
+    editor.last_error = .None
+    editor.status_message = "Press a shortcut for ${action.label()}. Press Escape to cancel."
+    ShortcutEditOutcome.CaptureStarted { action }
+}
+
+pub fn ShortcutEditorState.cancel_capture(mut editor: ShortcutEditorState) -> ShortcutEditOutcome {
+    match editor.capturing {
+        .Some(action) => {
+            editor.capturing = .None
+            editor.last_action = .Some(action)
+            editor.last_error = .None
+            editor.status_message = "Shortcut editing cancelled."
+            ShortcutEditOutcome.CaptureCancelled { action }
+        }
+        .None => ShortcutEditOutcome.Noop
+    }
+}
+
+pub fn ShortcutEditorState.apply_chord(
+    mut editor: ShortcutEditorState,
+    mut config: ShortcutConfiguration,
+    chord: KeyChord,
+) -> ShortcutEditOutcome {
+    let action = match editor.capturing {
+        .Some(value) => value
+        .None => return ShortcutEditOutcome.Noop
+    }
+    let normalized = chord.normalized()
+    match chord.to_ui_key() {
+        .Some(_) => ()
+        .None => {
+            return shortcut_editor_reject(
+                mut editor,
+                action,
+                ShortcutBindingError.UnsupportedUiKey { key: normalized.clone() },
+            )
+        }
+    }
+    match shortcut_chord_reserved(chord) {
+        .Some(_) => {
+            return shortcut_editor_reject(
+                mut editor,
+                action,
+                ShortcutBindingError.Reserved { binding: normalized.clone() },
+            )
+        }
+        .None => ()
+    }
+    if !shortcut_action_allows_chord(action, chord) {
+        return shortcut_editor_reject(
+            mut editor,
+            action,
+            ShortcutBindingError.ModifierRequired { binding: normalized.clone() },
+        )
+    }
+    let candidate = config.clone()
+    let bindings: Vec<str> = [normalized.clone()]
+    let failed: Option<ShortcutBindingError> = try {
+        candidate.set_binding(action, bindings)?
+        .None
+    } catch {
+        error => .Some(error)
+    }
+    match failed {
+        .Some(error) => shortcut_editor_reject(mut editor, action, error),
+        .None => {
+            config = candidate
+            editor.capturing = .None
+            editor.last_action = .Some(action)
+            editor.last_error = .None
+            editor.status_message = "Set ${action.label()} to ${normalized.clone()}."
+            ShortcutEditOutcome.BindingApplied { action, binding: normalized }
+        }
+    }
+}
+
+pub fn ShortcutEditorState.apply_ui_key(
+    mut editor: ShortcutEditorState,
+    mut config: ShortcutConfiguration,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) -> ShortcutEditOutcome {
+    let action = match editor.capturing {
+        .Some(value) => value
+        .None => return ShortcutEditOutcome.Noop
+    }
+    let key_token = shortcut_ui_key_token(key)
+    match KeyChord.from_ui_key(key, mods) {
+        .Some(chord) => editor.apply_chord(mut config, chord),
+        .None => shortcut_editor_reject(
+            mut editor,
+            action,
+            ShortcutBindingError.UnsupportedUiKey { key: key_token },
+        )
+    }
+}
+
+pub fn ShortcutEditorState.reset_defaults(
+    mut editor: ShortcutEditorState,
+    mut config: ShortcutConfiguration,
+) -> ShortcutEditOutcome fails { ShortcutBindingError } {
+    let candidate = ShortcutConfiguration {
+        commands: CommandShortcuts.new()
+        playback: prophesee_capture.PlaybackShortcuts.new()
+    }
+    candidate.validate()?
+    let total = 0u64
+    for action in command_shortcut_actions_all() {
+        total += candidate.bindings(action).len()
+    }
+    config = candidate
+    editor.capturing = .None
+    editor.last_action = .None
+    editor.last_error = .None
+    editor.status_message = "Shortcuts reset to defaults."
+    ShortcutEditOutcome.DefaultsRestored { total_bindings: total }
+}
+
+pub fn ShortcutEditOutcome.status_message(outcome: ShortcutEditOutcome) -> str {
+    match outcome {
+        ShortcutEditOutcome.Noop => ""
+        ShortcutEditOutcome.CaptureStarted { action } => "Press a shortcut for ${action.label()}. Press Escape to cancel."
+        ShortcutEditOutcome.CaptureCancelled { .. } => "Shortcut editing cancelled."
+        ShortcutEditOutcome.CaptureRejected { error, .. } => shortcut_binding_error_message(error)
+        ShortcutEditOutcome.BindingApplied { action, binding } => "Set ${action.label()} to ${binding.clone()}."
+        ShortcutEditOutcome.DefaultsRestored { .. } => "Shortcuts reset to defaults."
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShortcutScope {
+    Global
+    ReplayPlayback
+}
+
+pub fn ShortcutScope.label(scope: ShortcutScope) -> str {
+    match scope {
+        ShortcutScope.Global => "global"
+        ShortcutScope.ReplayPlayback => "replay playback"
+    }
+}
+
+pub fn ShortcutAction.scope(action: ShortcutAction) -> ShortcutScope {
+    match action {
+        ShortcutAction.Playback(_) => ShortcutScope.ReplayPlayback
+        ShortcutAction.ToggleCommandPalette
+        | ShortcutAction.ToggleFocusView
+        | ShortcutAction.OpenShortcutMenu
+        | ShortcutAction.OpenRecording
+        | ShortcutAction.DisarmShaker => ShortcutScope.Global
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShortcutInputState {
+    pub text_entry_focused: bool = false
+    pub timecode_editing: bool = false
+    pub recording_picker_open: bool = false
+    pub dialog_open: bool = false
+    pub replay_ready: bool = false
+    pub capturing_shortcut: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShortcutBlockReason {
+    CapturingShortcut
+    TextEntryFocused
+    TimecodeEditing
+    RecordingPickerOpen
+    DialogOpen
+    ReplayUnavailable
+}
+
+pub fn ShortcutBlockReason.label(reason: ShortcutBlockReason) -> str {
+    match reason {
+        ShortcutBlockReason.CapturingShortcut => "shortcut editing is capturing input"
+        ShortcutBlockReason.TextEntryFocused => "text entry is focused"
+        ShortcutBlockReason.TimecodeEditing => "timecode is being edited"
+        ShortcutBlockReason.RecordingPickerOpen => "recording picker is open"
+        ShortcutBlockReason.DialogOpen => "dialog is open"
+        ShortcutBlockReason.ReplayUnavailable => "replay is not ready"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShortcutDispatchDecision {
+    Allowed
+    Blocked(ShortcutBlockReason)
+}
+
+pub fn ShortcutDispatchDecision.is_allowed(decision: ShortcutDispatchDecision) -> bool {
+    decision is ShortcutDispatchDecision.Allowed
+}
+
+pub fn shortcut_dispatch_decision(
+    action: ShortcutAction,
+    chord: KeyChord,
+    input: ShortcutInputState,
+) -> ShortcutDispatchDecision {
+    if input.capturing_shortcut {
+        return ShortcutDispatchDecision.Blocked(ShortcutBlockReason.CapturingShortcut)
+    }
+    match action.scope() {
+        ShortcutScope.Global => {
+            if input.recording_picker_open {
+                ShortcutDispatchDecision.Blocked(ShortcutBlockReason.RecordingPickerOpen)
+            } else if input.dialog_open {
+                ShortcutDispatchDecision.Blocked(ShortcutBlockReason.DialogOpen)
+            } else if (input.text_entry_focused || input.timecode_editing)
+                && !shortcut_chord_has_command_modifier(chord)
+            {
+                let reason = if input.text_entry_focused {
+                    ShortcutBlockReason.TextEntryFocused
+                } else {
+                    ShortcutBlockReason.TimecodeEditing
+                }
+                ShortcutDispatchDecision.Blocked(reason)
+            } else {
+                ShortcutDispatchDecision.Allowed
+            }
+        }
+        ShortcutScope.ReplayPlayback => {
+            if input.recording_picker_open {
+                ShortcutDispatchDecision.Blocked(ShortcutBlockReason.RecordingPickerOpen)
+            } else if input.dialog_open {
+                ShortcutDispatchDecision.Blocked(ShortcutBlockReason.DialogOpen)
+            } else if input.text_entry_focused {
+                ShortcutDispatchDecision.Blocked(ShortcutBlockReason.TextEntryFocused)
+            } else if input.timecode_editing {
+                ShortcutDispatchDecision.Blocked(ShortcutBlockReason.TimecodeEditing)
+            } else if !input.replay_ready {
+                ShortcutDispatchDecision.Blocked(ShortcutBlockReason.ReplayUnavailable)
+            } else {
+                ShortcutDispatchDecision.Allowed
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MenuEditAction {
+    Undo
+    Redo
+    Cut
+    Copy
+    Paste
+    SelectAll
+}
+
+pub fn MenuEditAction.label(action: MenuEditAction) -> str {
+    match action {
+        MenuEditAction.Undo => "Undo"
+        MenuEditAction.Redo => "Redo"
+        MenuEditAction.Cut => "Cut"
+        MenuEditAction.Copy => "Copy"
+        MenuEditAction.Paste => "Paste"
+        MenuEditAction.SelectAll => "Select All"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MenuWindowAction {
+    Close
+    Minimize
+    Zoom
+    BringAllToFront
+}
+
+pub fn MenuWindowAction.label(action: MenuWindowAction) -> str {
+    match action {
+        MenuWindowAction.Close => "Close Window"
+        MenuWindowAction.Minimize => "Minimize"
+        MenuWindowAction.Zoom => "Zoom"
+        MenuWindowAction.BringAllToFront => "Bring All to Front"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MenuApplicationAction {
+    HideApp
+    HideOthers
+    ShowAll
+    Quit
+}
+
+pub fn MenuApplicationAction.label(action: MenuApplicationAction) -> str {
+    match action {
+        MenuApplicationAction.HideApp => "Hide Prophesee Capture"
+        MenuApplicationAction.HideOthers => "Hide Others"
+        MenuApplicationAction.ShowAll => "Show All"
+        MenuApplicationAction.Quit => "Quit Prophesee Capture"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MenuDispatchAction {
+    Command(CommandId)
+    Edit(MenuEditAction)
+    Window(MenuWindowAction)
+    Application(MenuApplicationAction)
+    ToggleFullScreen
+}
+
+pub fn menu_dispatch_action(command: prophesee_capture.platform.MenuCommand) -> MenuDispatchAction {
+    match command {
+        prophesee_capture.platform.MenuCommand.About => MenuDispatchAction.Command(CommandId.SettingsOpenAbout)
+        prophesee_capture.platform.MenuCommand.Settings => MenuDispatchAction.Command(CommandId.SettingsOpen)
+        prophesee_capture.platform.MenuCommand.OpenRecording => MenuDispatchAction.Command(CommandId.SourceOpenRecording)
+        prophesee_capture.platform.MenuCommand.StartRecording => MenuDispatchAction.Command(CommandId.RecordingStart)
+        prophesee_capture.platform.MenuCommand.StopRecording => MenuDispatchAction.Command(CommandId.RecordingStop)
+        prophesee_capture.platform.MenuCommand.ToggleFocus => MenuDispatchAction.Command(CommandId.SettingsToggleFocusView)
+        prophesee_capture.platform.MenuCommand.ToggleCommandPalette => MenuDispatchAction.Command(CommandId.SettingsOpenCommandPalette)
+        prophesee_capture.platform.MenuCommand.ToggleTheme => MenuDispatchAction.Command(CommandId.SettingsToggleTheme)
+        prophesee_capture.platform.MenuCommand.ShowShortcutMenu => MenuDispatchAction.Command(CommandId.SettingsOpenShortcutMenu)
+        prophesee_capture.platform.MenuCommand.OpenDiagnostics => MenuDispatchAction.Command(CommandId.DiagnosticsOpen)
+        prophesee_capture.platform.MenuCommand.ShowSafetyStatus => MenuDispatchAction.Command(CommandId.SafetyOpenStatus)
+        prophesee_capture.platform.MenuCommand.DisarmShaker => MenuDispatchAction.Command(CommandId.SafetyDisarmShaker)
+        prophesee_capture.platform.MenuCommand.ReconnectAll => MenuDispatchAction.Command(CommandId.BenchReconnectAll)
+        prophesee_capture.platform.MenuCommand.RestoreBenchDisplays => MenuDispatchAction.Command(CommandId.BenchRestoreDisplays)
+        prophesee_capture.platform.MenuCommand.Undo => MenuDispatchAction.Edit(MenuEditAction.Undo)
+        prophesee_capture.platform.MenuCommand.Redo => MenuDispatchAction.Edit(MenuEditAction.Redo)
+        prophesee_capture.platform.MenuCommand.Cut => MenuDispatchAction.Edit(MenuEditAction.Cut)
+        prophesee_capture.platform.MenuCommand.Copy => MenuDispatchAction.Edit(MenuEditAction.Copy)
+        prophesee_capture.platform.MenuCommand.Paste => MenuDispatchAction.Edit(MenuEditAction.Paste)
+        prophesee_capture.platform.MenuCommand.SelectAll => MenuDispatchAction.Edit(MenuEditAction.SelectAll)
+        prophesee_capture.platform.MenuCommand.CloseWindow => MenuDispatchAction.Window(MenuWindowAction.Close)
+        prophesee_capture.platform.MenuCommand.MinimizeWindow => MenuDispatchAction.Window(MenuWindowAction.Minimize)
+        prophesee_capture.platform.MenuCommand.ZoomWindow => MenuDispatchAction.Window(MenuWindowAction.Zoom)
+        prophesee_capture.platform.MenuCommand.BringAllToFront => MenuDispatchAction.Window(MenuWindowAction.BringAllToFront)
+        prophesee_capture.platform.MenuCommand.HideApp => MenuDispatchAction.Application(MenuApplicationAction.HideApp)
+        prophesee_capture.platform.MenuCommand.HideOthers => MenuDispatchAction.Application(MenuApplicationAction.HideOthers)
+        prophesee_capture.platform.MenuCommand.ShowAll => MenuDispatchAction.Application(MenuApplicationAction.ShowAll)
+        prophesee_capture.platform.MenuCommand.Quit => MenuDispatchAction.Application(MenuApplicationAction.Quit)
+        prophesee_capture.platform.MenuCommand.EnterFullScreen => MenuDispatchAction.ToggleFullScreen
+    }
+}
+
+pub fn menu_command_availability(
+    command: prophesee_capture.platform.MenuCommand,
+    context: CommandContext,
+) -> CommandAvailability {
+    match command_for_menu_command(command) {
+        .Some(id) => command_availability(id, context)
+        .None => CommandAvailability.Enabled
+    }
+}
+
+pub fn menu_command_checked(
+    command: prophesee_capture.platform.MenuCommand,
+    context: CommandContext,
+) -> bool {
+    match command {
+        prophesee_capture.platform.MenuCommand.ToggleFocus => context.focus_view is FocusViewMode.Focus
+        prophesee_capture.platform.MenuCommand.EnterFullScreen => context.full_screen
+        prophesee_capture.platform.MenuCommand.ToggleTheme => context.theme_light
+        _ => false
+    }
+}
+
+pub fn menu_command_state(
+    command: prophesee_capture.platform.MenuCommand,
+    context: CommandContext,
+) -> prophesee_capture.platform.MenuCommandState {
+    let availability = menu_command_availability(command, context)
+    let enabled = match availability {
+        CommandAvailability.Enabled => true
+        CommandAvailability.Disabled(_) => false
+    }
+    prophesee_capture.platform.MenuCommandState {
+        enabled
+        checked: menu_command_checked(command, context)
+    }
+}
+
+pub fn menu_command_disabled_reason(
+    command: prophesee_capture.platform.MenuCommand,
+    context: CommandContext,
+) -> Option<DisabledReason> {
+    menu_command_availability(command, context).reason()
+}
+
+pub fn menu_command_dynamic_title(
+    command: prophesee_capture.platform.MenuCommand,
+    context: CommandContext,
+) -> str {
+    match command {
+        prophesee_capture.platform.MenuCommand.EnterFullScreen => {
+            if context.full_screen { "Exit Full Screen" } else { "Enter Full Screen" }
+        }
+        _ => command.label()
+    }
+}
+
+pub fn menu_command_state_entries(context: CommandContext) -> Vec<prophesee_capture.platform.MenuCommandStateEntry> {
+    let entries: Vec<prophesee_capture.platform.MenuCommandStateEntry> = []
+    for command in prophesee_capture.platform.native_menu_commands_in_order() {
+        entries.push(prophesee_capture.platform.MenuCommandStateEntry {
+            command
+            state: menu_command_state(command, context)
+        })
+    }
+    entries
+}
+
+pub fn native_menu_install_plan(context: CommandContext) -> prophesee_capture.platform.NativeMenuInstallDescriptor {
+    prophesee_capture.platform.native_menu_install_descriptor(menu_command_state_entries(context))
+}
+
+pub fn menu_action_for(
+    command: prophesee_capture.platform.MenuCommand,
+) -> MenuDispatchAction {
+    menu_dispatch_action(command)
+}
+
+pub fn menu_install_descriptor(
+    context: CommandContext,
+) -> prophesee_capture.platform.NativeMenuInstallDescriptor {
+    native_menu_install_plan(context)
+}
+
+pub fn menu_command_enabled(
+    command: prophesee_capture.platform.MenuCommand,
+    context: CommandContext,
+) -> bool {
+    match menu_command_availability(command, context) {
+        CommandAvailability.Enabled => true
+        CommandAvailability.Disabled(_) => false
+    }
 }

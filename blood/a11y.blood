@@ -9,6 +9,10 @@ pub const A11Y_FOCUS_RING_MIN_CONTRAST: f32 = 3.0
 pub const A11Y_FOCUS_RING_WIDTH_REM: f32 = 0.125
 pub const A11Y_FOCUS_RING_INCREASED_WIDTH_REM: f32 = 0.1875
 pub const A11Y_MAX_LIVE_ANNOUNCEMENTS: u64 = 16u64
+pub const A11Y_TEXT_CONTRAST_MIN: f32 = 4.5
+pub const A11Y_LARGE_TEXT_CONTRAST_MIN: f32 = 3.0
+pub const A11Y_UI_CONTRAST_MIN: f32 = 3.0
+pub const A11Y_DISABLED_TEXT_CONTRAST_MIN: f32 = 4.5
 
 @derive(Copy, Eq, Show)
 pub enum A11yRole {
@@ -396,6 +400,27 @@ pub fn CheckedState.label(state: CheckedState) -> str {
 }
 
 @derive(Copy, Eq, Show)
+pub enum ToggledDescriptor {
+    NotToggleable
+    Off
+    On
+    Mixed
+}
+
+pub fn ToggledDescriptor.label(descriptor: ToggledDescriptor) -> str {
+    match descriptor {
+        ToggledDescriptor.NotToggleable => "not toggleable"
+        ToggledDescriptor.Off => "off"
+        ToggledDescriptor.On => "on"
+        ToggledDescriptor.Mixed => "mixed"
+    }
+}
+
+pub fn ToggledDescriptor.is_on(descriptor: ToggledDescriptor) -> bool {
+    descriptor is .On
+}
+
+@derive(Copy, Eq, Show)
 pub struct A11yState {
     pub availability: Availability = Availability.Enabled
     pub selection: SelectionState = SelectionState.NotSelectable
@@ -561,6 +586,24 @@ pub fn A11yAnnotation.with_checked(annotation: A11yAnnotation, checked: CheckedS
     updated
 }
 
+pub fn A11yAnnotation.with_toggled(annotation: A11yAnnotation, toggled: bool) -> A11yAnnotation {
+    let checked: CheckedState = if toggled {
+        CheckedState.Checked
+    } else {
+        CheckedState.Unchecked
+    }
+    annotation.with_checked(checked)
+}
+
+pub fn A11yAnnotation.toggled_descriptor(annotation: A11yAnnotation) -> ToggledDescriptor {
+    match annotation.state.checked {
+        CheckedState.NotCheckable => ToggledDescriptor.NotToggleable
+        CheckedState.Unchecked => ToggledDescriptor.Off
+        CheckedState.Checked => ToggledDescriptor.On
+        CheckedState.Mixed => ToggledDescriptor.Mixed
+    }
+}
+
 pub fn A11yAnnotation.read_only(annotation: A11yAnnotation) -> A11yAnnotation {
     let updated = annotation.clone()
     let state = updated.state
@@ -611,6 +654,53 @@ pub fn validate_annotation(annotation: A11yAnnotation) -> Vec<A11yIssue> {
 
 pub fn annotation_is_valid(annotation: A11yAnnotation) -> bool {
     validate_annotation(annotation).is_empty()
+}
+
+@derive(Eq, Show)
+pub struct AccessibleDescriptor {
+    pub role: A11yRole
+    pub name: str
+    pub description: str
+    pub value: str
+    pub selection: SelectionState
+    pub expansion: ExpansionState
+    pub toggled: ToggledDescriptor
+    pub availability: Availability
+    pub requirement: FieldRequirement
+    pub heading_level: Option<HeadingLevel>
+    pub flags: u8
+}
+
+pub fn accessible_descriptor(annotation: A11yAnnotation) -> AccessibleDescriptor {
+    AccessibleDescriptor {
+        role: annotation.role
+        name: annotation.name.text.clone()
+        description: annotation.description.clone()
+        value: annotation.value.clone()
+        selection: annotation.state.selection
+        expansion: annotation.state.expansion
+        toggled: annotation.toggled_descriptor()
+        availability: annotation.state.availability
+        requirement: annotation.requirement
+        heading_level: annotation.heading_level
+        flags: annotation.state.ui_flags()
+    }
+}
+
+pub fn AccessibleDescriptor.is_selected(descriptor: AccessibleDescriptor) -> bool {
+    descriptor.selection is .Selected
+}
+
+pub fn AccessibleDescriptor.is_expanded(descriptor: AccessibleDescriptor) -> bool {
+    descriptor.expansion is .Expanded
+}
+
+pub fn AccessibleDescriptor.is_toggled_on(descriptor: AccessibleDescriptor) -> bool {
+    descriptor.toggled.is_on()
+}
+
+pub fn AccessibleDescriptor.is_disabled(descriptor: AccessibleDescriptor) -> bool {
+    !descriptor.availability.is_enabled()
 }
 
 pub fn A11yAnnotation.describe_value(annotation: A11yAnnotation) -> str {
@@ -745,6 +835,10 @@ pub fn HitTargetStatus.label(status: HitTargetStatus) -> str {
     }
 }
 
+pub fn HitTargetStatus.meets_minimum(status: HitTargetStatus) -> bool {
+    !(status is .BelowMinimum)
+}
+
 @derive(Copy, Eq, Show)
 pub struct HitTargetMetrics {
     pub rem_size: f32
@@ -799,6 +893,10 @@ pub fn hit_target_metrics(rem: f32) -> HitTargetMetrics {
         preferred_max_pts: A11Y_PREFERRED_HIT_TARGET_MAX_PTS
         status: hit_target_status(height_pts, height_pts)
     }
+}
+
+pub fn hit_target_meets_minimum(width_pts: f32, height_pts: f32) -> bool {
+    hit_target_status(width_pts, height_pts).meets_minimum()
 }
 
 pub fn hit_target_min_height(rem: f32) -> f32 {
@@ -896,6 +994,182 @@ pub fn focus_ring_snapshot(selection: FocusRingSelection) -> str {
     let width_text = std.text.fmt_f32_fixed(selection.width_rem, 4u64)
     let status_text = selection.status.label()
     "token=${token_text};background=${background_text};bound=${bound_text};meets=${meets_text};width=${width_text};status=${status_text}"
+}
+
+@derive(Copy, Eq, Show)
+pub enum FocusInputModality {
+    Keyboard
+    Pointer
+}
+
+pub fn FocusInputModality.label(modality: FocusInputModality) -> str {
+    match modality {
+        FocusInputModality.Keyboard => "keyboard"
+        FocusInputModality.Pointer => "pointer"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FocusRingVisibility {
+    HiddenBlurred
+    HiddenPointer
+    Visible
+    MissingTarget
+    InsufficientContrast
+}
+
+pub fn FocusRingVisibility.label(visibility: FocusRingVisibility) -> str {
+    match visibility {
+        FocusRingVisibility.HiddenBlurred => "hidden_blurred"
+        FocusRingVisibility.HiddenPointer => "hidden_pointer"
+        FocusRingVisibility.Visible => "visible"
+        FocusRingVisibility.MissingTarget => "missing_target"
+        FocusRingVisibility.InsufficientContrast => "insufficient_contrast"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FocusVisibleRing {
+    pub visibility: FocusRingVisibility
+    pub visible: bool
+    pub selection: FocusRingSelection
+}
+
+pub fn focus_visible_ring(
+    palette: Palette,
+    background: PaletteToken,
+    focus_for: ui.Id,
+    focused: bool,
+    modality: FocusInputModality,
+    increased_contrast: bool,
+) -> FocusVisibleRing {
+    let selection: FocusRingSelection = evaluate_focus_ring(
+        palette,
+        background,
+        focus_for,
+        increased_contrast,
+    )
+    let visibility: FocusRingVisibility = if !focused {
+        FocusRingVisibility.HiddenBlurred
+    } else if modality is .Pointer {
+        FocusRingVisibility.HiddenPointer
+    } else {
+        match selection.status {
+            FocusRingStatus.Ready => FocusRingVisibility.Visible
+            FocusRingStatus.MissingFocusFor => FocusRingVisibility.MissingTarget
+            FocusRingStatus.InsufficientContrast => FocusRingVisibility.InsufficientContrast
+        }
+    }
+    FocusVisibleRing {
+        visibility
+        visible: visibility is .Visible
+        selection
+    }
+}
+
+pub fn focus_visible_ring_for_theme(
+    theme: PaletteTheme,
+    background: PaletteToken,
+    focus_for: ui.Id,
+    focused: bool,
+    modality: FocusInputModality,
+    increased_contrast: bool = false,
+) -> FocusVisibleRing {
+    focus_visible_ring(
+        Palette.for_theme(theme),
+        background,
+        focus_for,
+        focused,
+        modality,
+        increased_contrast,
+    )
+}
+
+@derive(Copy, Eq, Show)
+pub enum WcagContrastTarget {
+    NormalText
+    LargeText
+    UiComponent
+    FocusIndicator
+}
+
+pub fn WcagContrastTarget.minimum(target: WcagContrastTarget) -> f32 {
+    match target {
+        WcagContrastTarget.NormalText => A11Y_TEXT_CONTRAST_MIN
+        WcagContrastTarget.LargeText => A11Y_LARGE_TEXT_CONTRAST_MIN
+        WcagContrastTarget.UiComponent => A11Y_UI_CONTRAST_MIN
+        WcagContrastTarget.FocusIndicator => A11Y_FOCUS_RING_MIN_CONTRAST
+    }
+}
+
+pub fn WcagContrastTarget.label(target: WcagContrastTarget) -> str {
+    match target {
+        WcagContrastTarget.NormalText => "normal_text"
+        WcagContrastTarget.LargeText => "large_text"
+        WcagContrastTarget.UiComponent => "ui_component"
+        WcagContrastTarget.FocusIndicator => "focus_indicator"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WcagContrastResult {
+    pub target: WcagContrastTarget
+    pub ratio: f32
+    pub required: f32
+    pub passes: bool
+}
+
+pub fn wcag_contrast(
+    foreground: Color,
+    background: Color,
+    target: WcagContrastTarget,
+) -> WcagContrastResult {
+    let required: f32 = target.minimum()
+    let ratio: f32 = contrast_ratio(foreground, background)
+    WcagContrastResult {
+        target
+        ratio
+        required
+        passes: contrast_meets(foreground, background, required)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WcagContrastFailure {
+    pub foreground: PaletteToken
+    pub background: PaletteToken
+    pub target: WcagContrastTarget
+    pub required: f32
+    pub actual: f32
+}
+
+pub fn wcag_palette_audit(palette: Palette) -> Vec<WcagContrastFailure> {
+    let failures: Vec<WcagContrastFailure> = []
+    for requirement in contrast_requirements() {
+        let target: WcagContrastTarget = match requirement.kind {
+            ContrastKind.Text => WcagContrastTarget.NormalText
+            ContrastKind.Boundary => WcagContrastTarget.UiComponent
+        }
+        let result: WcagContrastResult = wcag_contrast(
+            palette.color(requirement.foreground),
+            palette.color(requirement.background),
+            target,
+        )
+        if !result.passes {
+            failures.push(WcagContrastFailure {
+                foreground: requirement.foreground
+                background: requirement.background
+                target
+                required: result.required
+                actual: result.ratio
+            })
+        }
+    }
+    failures
+}
+
+pub fn wcag_palette_accessible(palette: Palette) -> bool {
+    wcag_palette_audit(palette).is_empty()
 }
 
 @derive(Copy, Eq, Show)
@@ -1522,6 +1796,7 @@ pub enum FocusMoveReason {
     End
     TypeAhead
     Escape
+    Tab
 }
 
 @derive(Copy, Eq, Show)
@@ -1906,6 +2181,113 @@ pub fn skip_focus_traversal(
     }
 }
 
+pub fn focusable_focus_ids(items: Vec<RovingItem>) -> Vec<ui.Id> {
+    let ids: Vec<ui.Id> = []
+    for i in 0..items.len() {
+        match items.get_view(i) {
+            .Some(item) => {
+                if item.availability.is_focusable() {
+                    ids.push(item.id)
+                }
+            }
+            .None => {}
+        }
+    }
+    ids
+}
+
+pub fn focus_order_step(
+    items: Vec<RovingItem>,
+    from: Option<ui.Id>,
+    forward: bool,
+    wrap: bool,
+) -> FocusTransition {
+    let count: u64 = items.len()
+    if count == 0u64 {
+        return FocusTransition {
+            previous: from
+            current: from
+            moved: false
+            consumed: false
+            exits_group: false
+            skipped: 0u64
+            reason: FocusMoveReason.Tab
+        }
+    }
+    let from_index = match from {
+        .Some(id) => roving_index_of_id(items, id),
+        .None => Option<u64>.None,
+    }
+    let (target, skipped) = match from_index {
+        .Some(index) => roving_next_index(items, index, forward, wrap),
+        .None => roving_edge_index(items, !forward),
+    }
+    let current: Option<ui.Id> = match target {
+        .Some(index) => match roving_id_at(items, index) {
+            .Some(id) => .Some(id),
+            .None => from,
+        },
+        .None => from,
+    }
+    let moved: bool = current != from
+    let consumed: bool = target is .Some(_) || from is .Some(_)
+    FocusTransition {
+        previous: from
+        current
+        moved
+        consumed
+        exits_group: false
+        skipped
+        reason: FocusMoveReason.Tab
+    }
+}
+
+@derive(Eq, Show)
+pub struct FocusOrder {
+    pub items: Vec<RovingItem>
+    pub focused: Option<ui.Id>
+}
+
+pub fn FocusOrder.new(items: Vec<RovingItem>) -> FocusOrder {
+    let initial: Option<ui.Id> = .None
+    for i in 0..items.len() {
+        if initial is .None {
+            match items.get_view(i) {
+                .Some(item) => {
+                    if item.availability.is_focusable() {
+                        initial = .Some(item.id)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    FocusOrder {
+        items: items.clone()
+        focused: initial
+    }
+}
+
+pub fn FocusOrder.ids(order: FocusOrder) -> Vec<ui.Id> {
+    focusable_focus_ids(order.items)
+}
+
+pub fn FocusOrder.focus(mut order: FocusOrder, id: ui.Id) -> bool {
+    if !roving_item_focusable(order.items, id) {
+        return false
+    }
+    let previous: Option<ui.Id> = order.focused
+    order.focused = .Some(id)
+    let target: Option<ui.Id> = .Some(id)
+    previous != target
+}
+
+pub fn FocusOrder.step(mut order: FocusOrder, forward: bool, wrap: bool) -> FocusTransition {
+    let transition: FocusTransition = focus_order_step(order.items, order.focused, forward, wrap)
+    order.focused = transition.current
+    transition
+}
+
 @derive(Copy, Eq, Show)
 pub enum AnnouncementPriority {
     Polite
@@ -2006,6 +2388,77 @@ pub fn DismissOutcome.label(outcome: DismissOutcome) -> str {
         DismissOutcome.NotDismissible { id } => "not_dismissible:${id}"
         DismissOutcome.Missing { id } => "missing:${id}"
         DismissOutcome.Nothing => "nothing"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OverlayEscapeAction {
+    Ignored
+    Blocked
+    Dismissed { focus_return: ui.Id }
+}
+
+pub fn OverlayEscapeAction.label(action: OverlayEscapeAction) -> str {
+    match action {
+        OverlayEscapeAction.Ignored => "ignored"
+        OverlayEscapeAction.Blocked => "blocked"
+        OverlayEscapeAction.Dismissed { focus_return } => {
+            let focus_text = if focus_return.is_none() { "none" } else { "set" }
+            "dismissed:focus=${focus_text}"
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct OverlayEscapeTransition {
+    pub open: bool
+    pub consumed: bool
+    pub action: OverlayEscapeAction
+    pub focus_target: Option<ui.Id>
+}
+
+pub fn overlay_escape_transition(
+    open: bool,
+    dismiss_on_escape: bool,
+    return_focus: ui.Id,
+    key: A11yKey,
+    modifiers: ShortcutModifiers,
+) -> OverlayEscapeTransition {
+    let is_escape: bool = key is .Escape
+    if !is_escape || !modifiers.is_none() {
+        return OverlayEscapeTransition {
+            open
+            consumed: false
+            action: OverlayEscapeAction.Ignored
+            focus_target: Option<ui.Id>.None
+        }
+    }
+    if !open {
+        return OverlayEscapeTransition {
+            open: false
+            consumed: false
+            action: OverlayEscapeAction.Ignored
+            focus_target: Option<ui.Id>.None
+        }
+    }
+    if !dismiss_on_escape {
+        return OverlayEscapeTransition {
+            open: true
+            consumed: true
+            action: OverlayEscapeAction.Blocked
+            focus_target: Option<ui.Id>.None
+        }
+    }
+    let focus_target: Option<ui.Id> = if return_focus.is_none() {
+        .None
+    } else {
+        .Some(return_focus)
+    }
+    OverlayEscapeTransition {
+        open: false
+        consumed: true
+        action: OverlayEscapeAction.Dismissed { focus_return: return_focus }
+        focus_target
     }
 }
 

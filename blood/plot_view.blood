@@ -8,6 +8,110 @@ pub const PLOT_TICK_GAP_REM: f32 = 0.125
 pub const PLOT_AXIS_TITLE_HEIGHT_REM: f32 = 0.875
 pub const PLOT_GRID_ALPHA: f32 = 0.55
 pub const PLOT_BAND_ALPHA: f32 = 0.22
+pub const PLOT_SELECTION_BAND_ALPHA: f32 = 0.18
+pub const PLOT_CURSOR_WIDTH_REM: f32 = 0.125
+pub const PLOT_HOVER_WIDTH_REM: f32 = 0.0625
+pub const PLOT_CURSOR_ALPHA: f32 = 0.85
+pub const PLOT_HOVER_ALPHA: f32 = 0.75
+
+@derive(Copy, Eq)
+pub struct PlotViewOverlayGeometry {
+    pub cursor: Option<PlotBounds>
+    pub range: Option<PlotBounds>
+    pub hover: Option<PlotBounds>
+}
+
+pub fn plot_view_width(available_width_pt: f32, rem: f32) -> f32 {
+    let metrics = plot_layout_metrics(rem)
+    let maximum = metrics.rem * PLOT_VIEW_WIDTH_REM
+    if std.f32.is_finite(available_width_pt) && available_width_pt > 0.0 && available_width_pt < maximum {
+        available_width_pt
+    } else {
+        maximum
+    }
+}
+
+pub fn plot_view_bounds(available_width_pt: f32, rem: f32) -> PlotBounds {
+    let metrics = plot_layout_metrics(rem)
+    PlotBounds {
+        x: 0.0
+        y: 0.0
+        w: plot_view_width(available_width_pt, metrics.rem)
+        h: metrics.rem * PLOT_CANVAS_HEIGHT_REM
+    }
+}
+
+pub fn plot_view_overlay_geometry(
+    model: PlotModel,
+    scene: PlotScene,
+    rem: f32,
+    hover_sensor_time_us: Option<u64>,
+) -> PlotViewOverlayGeometry {
+    let area = scene.layout.plot_area
+    let metrics = scene.layout.metrics
+    let active_rem = if metrics.rem > 0.0 { metrics.rem } else { rem }
+    let cursor_width = active_rem * PLOT_CURSOR_WIDTH_REM
+    let hover_width = active_rem * PLOT_HOVER_WIDTH_REM
+    let cursor: Option<PlotBounds> = .None
+    let range: Option<PlotBounds> = .None
+    let hover: Option<PlotBounds> = .None
+    match scene.cursor_overlay {
+        .Some(point) => {
+            let x = area.x + point.u * area.w
+            let left = plot_view_clamp(x - cursor_width * 0.5, area.x, area.x + area.w)
+            cursor = .Some(PlotBounds { x: left, y: area.y, w: cursor_width, h: area.h })
+        }
+        .None => {}
+    }
+    match scene.range_overlay {
+        .Some(span) => {
+            let start = area.x + span.start_u * area.w
+            let end = area.x + span.end_u * area.w
+            let width = end - start
+            if width > 0.0 {
+                range = .Some(PlotBounds { x: start, y: area.y, w: width, h: area.h })
+            }
+        }
+        .None => {}
+    }
+    match hover_sensor_time_us {
+        .Some(sensor_time_us) => match plot_overlay_time_fraction(model.x_axis, sensor_time_us) {
+            .Some(u) => {
+                let x = area.x + u * area.w
+                let left = plot_view_clamp(x - hover_width * 0.5, area.x, area.x + area.w)
+                hover = .Some(PlotBounds { x: left, y: area.y, w: hover_width, h: area.h })
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    PlotViewOverlayGeometry { cursor: cursor, range: range, hover: hover }
+}
+
+pub fn plot_view_selection_label(model: PlotModel) -> str {
+    match model.range_overlay {
+        .Some(span) => {
+            let start_ms = std.text.fmt_f64_fixed(span.start_us.to_f64() / 1000.0, 3u64)
+            let end_ms = std.text.fmt_f64_fixed(span.end_us_exclusive.to_f64() / 1000.0, 3u64)
+            "Selection ${start_ms} - ${end_ms} ms"
+        }
+        .None => ""
+    }
+}
+
+pub fn plot_view_hover_label(model: PlotModel, hover_sensor_time_us: Option<u64>) -> str {
+    match hover_sensor_time_us {
+        .Some(sensor_time_us) => match plot_model_series_cursor_readout(model, 0u64, sensor_time_us) {
+            .Value { label, sensor_time_us: sample_us, value, .. } => {
+                let ms = std.text.fmt_f64_fixed(sample_us.to_f64() / 1000.0, 3u64)
+                let value_text = std.text.fmt_f64_fixed(value, 3u64)
+                "Hover ${label} @ ${ms} ms: ${value_text}"
+            }
+            .Unavailable { reason } => "Hover unavailable: ${reason.label()}"
+        }
+        .None => ""
+    }
+}
 
 pub fn plot_badge_ink(theme: ui.Theme, tone: PlotBadgeTone) -> ui.Color {
     match tone {
@@ -199,6 +303,7 @@ priv fn plot_view_draw_surface<Msg>(
     rem: f32,
     display_state: PlotState,
     display_message: str,
+    overlay: PlotViewOverlayGeometry,
 ) {
     let bounds = scene.layout.bounds
     let area = scene.layout.plot_area
@@ -223,6 +328,22 @@ priv fn plot_view_draw_surface<Msg>(
             ui.Color.clear(),
             0.0,
         )
+        match overlay.range {
+            .Some(rect) => {
+                plot_view_push_rect(
+                    mut v,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    0.0,
+                    ui.Color.with_alpha(brand_accent(theme), PLOT_SELECTION_BAND_ALPHA),
+                    ui.Color.clear(),
+                    0.0,
+                )
+            }
+            .None => {}
+        }
         for band in scene.bands {
             let ink = ui.Color.with_alpha(plot_band_ink(theme, band.kind), PLOT_BAND_ALPHA)
             if band.axis is PlotAxisId.Y {
@@ -306,19 +427,52 @@ priv fn plot_view_draw_surface<Msg>(
         v.canvas_static("plot-strokes", ui.Size { w: view_w, h: view_h }, |mut c| {
             plot_view_paint_strokes(scene, theme, mut c)
         })
+        match overlay.cursor {
+            .Some(rect) => {
+                plot_view_push_rect(
+                    mut v,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    0.0,
+                    ui.Color.with_alpha(text_color(theme), PLOT_CURSOR_ALPHA),
+                    ui.Color.clear(),
+                    0.0,
+                )
+            }
+            .None => {}
+        }
+        match overlay.hover {
+            .Some(rect) => {
+                plot_view_push_rect(
+                    mut v,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    0.0,
+                    ui.Color.with_alpha(muted_color(theme), PLOT_HOVER_ALPHA),
+                    ui.Color.clear(),
+                    0.0,
+                )
+            }
+            .None => {}
+        }
     })
 }
 
-pub fn draw_plot_model<Msg>(
+priv fn plot_view_draw_model<Msg>(
     mut v: ui.View<Msg>,
     key: str,
     model: PlotModel,
     theme: ui.Theme,
     rem: f32,
+    width: f32,
+    hover_sensor_time_us: Option<u64>,
 ) {
     let metrics = plot_layout_metrics(rem)
     let active_rem = metrics.rem
-    let width = active_rem * PLOT_VIEW_WIDTH_REM
     let height = active_rem * PLOT_CANVAS_HEIGHT_REM
     let bounds = PlotBounds { x: 0.0, y: 0.0, w: width, h: height }
     let model_valid = try {
@@ -334,6 +488,7 @@ pub fn draw_plot_model<Msg>(
         PlotRange { min: 0.0, max: 1.0 },
         PlotRange { min: 0.0, max: 1.0 },
     )
+    let overlay_model: PlotModel = if model_valid { model } else { fallback }
     let scene: PlotScene = try {
         if model_valid {
             plot_scene(model, bounds, active_rem)?
@@ -343,6 +498,9 @@ pub fn draw_plot_model<Msg>(
     } catch {
         _ => return
     }
+    let overlay_geometry = plot_view_overlay_geometry(overlay_model, scene, active_rem, hover_sensor_time_us)
+    let selection_label = plot_view_selection_label(overlay_model)
+    let hover_label = plot_view_hover_label(overlay_model, hover_sensor_time_us)
     let display_state: PlotState = if model_valid { model.state } else { PlotState.Unavailable }
     let display_message: str = if model_valid { model.state.message() } else { "Plot unavailable" }
     let provenance_badge = model.provenance.badge()
@@ -394,7 +552,22 @@ pub fn draw_plot_model<Msg>(
             v.text("plot-status", status_label, status_style)
         })
         v.text_box("plot-axes", plot_model_axis_summary(model), .Fill, .Hug, axis_style)
-        plot_view_draw_surface(mut v, "plot-surface", scene, theme, active_rem, display_state, display_message)
+        plot_view_draw_surface(
+            mut v,
+            "plot-surface",
+            scene,
+            theme,
+            active_rem,
+            display_state,
+            display_message,
+            overlay_geometry,
+        )
+        if selection_label.len() > 0u64 {
+            v.text_box("plot-selection", selection_label, .Fill, .Hug, legend_style)
+        }
+        if hover_label.len() > 0u64 {
+            v.text_box("plot-hover-label", hover_label, .Fill, .Hug, legend_style)
+        }
         if display_message.len() > 0u64 {
             v.text_box("plot-state", display_message, .Fill, .Hug, state_style)
         }
@@ -410,4 +583,29 @@ pub fn draw_plot_model<Msg>(
             })
         }
     })
+}
+
+pub fn draw_plot_model<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    model: PlotModel,
+    theme: ui.Theme,
+    rem: f32,
+) {
+    let metrics = plot_layout_metrics(rem)
+    let width = metrics.rem * PLOT_VIEW_WIDTH_REM
+    plot_view_draw_model(mut v, key, model, theme, rem, width, Option<u64>.None)
+}
+
+pub fn draw_plot_model_with_interaction<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    model: PlotModel,
+    theme: ui.Theme,
+    rem: f32,
+    available_width_pt: f32,
+    hover_sensor_time_us: Option<u64>,
+) {
+    let width = plot_view_width(available_width_pt, rem)
+    plot_view_draw_model(mut v, key, model, theme, rem, width, hover_sensor_time_us)
 }

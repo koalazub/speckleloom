@@ -642,3 +642,99 @@ test "plot model validation bounds labels bands markers and formatting" {
     assert PlotLegendRole.SoftLimit.label() == "Soft limit"
     assert PlotProvenance.Synthetic.label() == "Test events"
 }
+
+test "plot overlays carry cursor range geometry and truthful cursor readouts" {
+    let bounds = PlotBounds { x: 0.0, y: 0.0, w: 480.0, h: 260.0 }
+    let model = plot_test_ready_model(PlotKind.NeedleDisplacement, PlotProvenance.Replay)?
+    assert model.cursor_us is .None
+    assert model.range_overlay is .None
+    let scene_without_overlay = plot_scene(model, bounds, 14.0)?
+    assert scene_without_overlay.cursor_overlay is .None
+    assert scene_without_overlay.range_overlay is .None
+    let span = match PlotTimeSpan.new(500u64, 1_500u64) {
+        .Some(value) => value
+        .None => {
+            assert false
+            return
+        }
+    }
+    model.cursor_us = Option.Some(1_000u64)
+    model.range_overlay = Option.Some(span)
+    model.validate()?
+    let scene = plot_scene(model, bounds, 14.0)?
+    match scene.cursor_overlay {
+        .Some(point) => {
+            assert point.sensor_time_us == 1_000u64
+            assert std.f32.abs(point.u - 0.5) < 0.0001
+        }
+        .None => assert false,
+    }
+    match scene.range_overlay {
+        .Some(overlay) => {
+            assert overlay.start_us == 500u64 && overlay.end_us_exclusive == 1_500u64
+            assert std.f32.abs(overlay.start_u - 0.25) < 0.0001
+            assert std.f32.abs(overlay.end_u - 0.75) < 0.0001
+        }
+        .None => assert false,
+    }
+    match plot_overlay_time_fraction(model.x_axis, 1_000u64) {
+        .Some(u) => assert std.f32.abs(u - 0.5) < 0.0001,
+        .None => assert false,
+    }
+    assert plot_overlay_time_fraction(model.x_axis, 5_000u64) is .None
+    model.cursor_us = Option.Some(5_000u64)
+    let offscale = plot_scene(model, bounds, 14.0)?
+    assert offscale.cursor_overlay is .None
+    match offscale.range_overlay {
+        .Some(overlay) => {
+            assert overlay.start_us == 500u64 && overlay.end_us_exclusive == 1_500u64
+        }
+        .None => assert false,
+    }
+    model.cursor_us = Option.Some(1_100u64)
+    model.range_overlay = Option.None
+    let readout = model.cursor_value_readout(0u64)
+    match readout {
+        .Value { series_index, label, sensor_time_us, value } => {
+            assert series_index == 0u64
+            assert label == "Signal"
+            assert sensor_time_us == 1_000u64
+            assert std.f64.abs(value - 0.5) < 0.000001
+        }
+        .Unavailable { .. } => assert false,
+    }
+    let readout_text = model.cursor_value_readout_label(0u64)
+    assert readout_text.contains("Series 0")
+    assert readout_text.contains("Signal")
+    assert readout_text.contains("1.000 ms")
+    assert readout_text.contains("0.500")
+    assert plot_value_readout_label(plot_model_series_cursor_readout(model, 0u64, 2_100u64)).contains("2.000 ms")
+    match plot_model_series_cursor_readout(model, 5u64, 1_000u64) {
+        .Unavailable { reason } => assert reason is .SeriesUnavailable,
+        .Value { .. } => assert false,
+    }
+    model.cursor_us = Option.None
+    match model.cursor_value_readout(0u64) {
+        .Unavailable { reason } => assert reason is .CursorUnset,
+        .Value { .. } => assert false,
+    }
+    let empty = PlotModel.for_kind(
+        PlotKind.NeedleDisplacement,
+        PlotState.Empty,
+        PlotProvenance.Replay,
+        PlotRange { min: 0.0, max: 2.0 },
+        PlotRange { min: 0.0, max: 1.0 },
+    )
+    empty.cursor_us = Option.Some(1_000u64)
+    match empty.cursor_value_readout(0u64) {
+        .Unavailable { reason } => assert reason is .StateUnavailable,
+        .Value { .. } => assert false,
+    }
+    let invalid_overlay = plot_test_ready_model(PlotKind.NeedleDisplacement, PlotProvenance.Replay)?
+    invalid_overlay.range_overlay = Option.Some(PlotTimeSpan { start_us: 200u64, end_us_exclusive: 100u64 })
+    let .Err(overlay_error) = try { invalid_overlay.validate()? } else { assert false; return }
+    assert overlay_error == PlotError.InvalidOverlayRange
+    assert PlotError.InvalidOverlayRange.message() == "Plot overlay range is invalid."
+    assert PlotReadoutUnavailable.CursorUnset.label() == "Cursor not set"
+    assert PlotReadoutUnavailable.CursorOutsideData.label() == "Cursor outside data"
+}

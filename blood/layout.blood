@@ -9,6 +9,9 @@ pub const COLUMN_GUTTER_WIDTH_REM: f32 = 0.625
 pub const COLLAPSED_RAIL_WIDTH_REM: f32 = 1.875
 pub const SHELL_MIN_CENTRE_WIDTH_REM: f32 = 32.0
 pub const MIN_SHELL_VIEWPORT_HEIGHT: f32 = 460.0
+pub const SHELL_COMPACT_WIDTH_PTS: f32 = 740.0
+pub const RAIL_KEYBOARD_STEP_REM: f32 = 1.0
+pub const RAIL_KEYBOARD_LARGE_STEP_REM: f32 = 2.0
 pub const BORDER_WIDTH_REM: f32 = 0.0625
 pub const CONTROL_BORDER_WIDTH_REM: f32 = 0.125
 pub const PANE_PAD_REM: f32 = 0.625
@@ -209,4 +212,678 @@ pub fn resolve_focus_layout(viewport_width: f32, viewport_height: f32) -> ShellL
 
 pub fn ShellLayoutDecision.docks_rails(d: ShellLayoutDecision) -> bool {
     d.mode is .Rails
+}
+
+@derive(Copy, Eq, Show)
+pub enum RailSide { Left, Right }
+
+pub fn RailSide.label(side: RailSide) -> str {
+    match side {
+        RailSide.Left => "left"
+        RailSide.Right => "right"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShellRailDrag {
+    None
+    Dragging { side: RailSide, start_width_rem: f32, start_pointer_x_pts: f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShellRailsState {
+    pub left_width_rem: f32
+    pub right_width_rem: f32
+    pub left_collapsed: bool
+    pub right_collapsed: bool
+    pub auto_collapsed: bool
+    pub drag: ShellRailDrag
+    pub viewport_width_pts: f32
+    pub viewport_height_pts: f32
+}
+
+pub fn ShellRailsState.new() -> ShellRailsState {
+    ShellRailsState {
+        left_width_rem: RAIL_DEFAULT_WIDTH_REM
+        right_width_rem: RAIL_DEFAULT_WIDTH_REM
+        left_collapsed: false
+        right_collapsed: false
+        auto_collapsed: false
+        drag: ShellRailDrag.None
+        viewport_width_pts: 0.0
+        viewport_height_pts: 0.0
+    }
+}
+
+pub fn ShellRailsState.left_effectively_collapsed(state: ShellRailsState) -> bool {
+    state.auto_collapsed || state.left_collapsed
+}
+
+pub fn ShellRailsState.right_effectively_collapsed(state: ShellRailsState) -> bool {
+    state.auto_collapsed || state.right_collapsed
+}
+
+pub fn ShellRailsState.left_effective_rem(state: ShellRailsState) -> f32 {
+    effective_rail_width_rem(state.left_width_rem, state.left_effectively_collapsed())
+}
+
+pub fn ShellRailsState.right_effective_rem(state: ShellRailsState) -> f32 {
+    effective_rail_width_rem(state.right_width_rem, state.right_effectively_collapsed())
+}
+
+pub fn shell_rails_rem(state: ShellRailsState) -> f32 {
+    rem_size_for_width(state.viewport_width_pts)
+}
+
+pub fn ShellRailsState.left_width_pts(state: ShellRailsState) -> f32 {
+    state.left_effective_rem() * shell_rails_rem(state)
+}
+
+pub fn ShellRailsState.right_width_pts(state: ShellRailsState) -> f32 {
+    state.right_effective_rem() * shell_rails_rem(state)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RailResizeDirection { Narrower, Wider }
+
+pub fn RailResizeDirection.label(direction: RailResizeDirection) -> str {
+    match direction {
+        RailResizeDirection.Narrower => "narrower"
+        RailResizeDirection.Wider => "wider"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShellRailsEvent {
+    ViewportChanged { width_pts: f32, height_pts: f32 }
+    DragStart { side: RailSide, pointer_x_pts: f32 }
+    DragMove { pointer_x_pts: f32 }
+    DragEnd
+    DoubleClickReset { side: RailSide }
+    ToggleCollapse { side: RailSide }
+    SetCollapsed { side: RailSide, collapsed: bool }
+    KeyboardResize { side: RailSide, direction: RailResizeDirection, large: bool }
+    KeyboardReset { side: RailSide }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShellRailsOutcome {
+    Unchanged
+    ViewportUpdated
+    DragStarted { side: RailSide }
+    DragEnded { side: RailSide }
+    Resized { side: RailSide, width_rem: f32, clamped: bool }
+    Collapsed { side: RailSide }
+    Expanded { side: RailSide }
+    Reset { side: RailSide }
+    AutoCollapsed
+    AutoExpanded
+    BlockedAutoCollapsed { side: RailSide }
+    BlockedCollapsed { side: RailSide }
+    IgnoredNoDrag
+    IgnoredInvalidPointer
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShellRailsTransition {
+    pub state: ShellRailsState
+    pub outcome: ShellRailsOutcome
+    pub changed: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct RailWidthBounds {
+    pub min_rem: f32
+    pub max_rem: f32
+    pub default_rem: f32
+    pub collapsed_rem: f32
+}
+
+pub fn shell_rails_available_width_rem(
+    viewport_width_pts: f32,
+    rem: f32,
+    left_collapsed: bool,
+    right_collapsed: bool,
+) -> f32 {
+    let safe_rem: f32 = if std.f32.is_finite(rem) && rem > 0.0 { rem } else { MIN_REM }
+    let width: f32 = if std.f32.is_finite(viewport_width_pts) && viewport_width_pts > 0.0 {
+        viewport_width_pts
+    } else {
+        0.0
+    }
+    let expanded: u64 = (if left_collapsed { 0u64 } else { 1u64 })
+        + (if right_collapsed { 0u64 } else { 1u64 })
+    width / safe_rem - 2.0 * VIEWPORT_INSET_REM - expanded.to_f32() * COLUMN_GUTTER_WIDTH_REM
+}
+
+pub fn ShellRailsState.rail_width_bounds(state: ShellRailsState, side: RailSide) -> RailWidthBounds {
+    let rem: f32 = shell_rails_rem(state)
+    let left_collapsed: bool = state.left_effectively_collapsed()
+    let right_collapsed: bool = state.right_effectively_collapsed()
+    let available_rem: f32 = shell_rails_available_width_rem(
+        state.viewport_width_pts,
+        rem,
+        left_collapsed,
+        right_collapsed,
+    )
+    let other_rem: f32 = if side is .Left {
+        state.right_effective_rem()
+    } else {
+        state.left_effective_rem()
+    }
+    let raw_max: f32 = available_rem - other_rem - SHELL_MIN_CENTRE_WIDTH_REM - 0.0001
+    let max_rem: f32 = if std.f32.is_finite(raw_max) && raw_max > RAIL_MIN_WIDTH_REM {
+        raw_max
+    } else {
+        RAIL_MIN_WIDTH_REM
+    }
+    RailWidthBounds {
+        min_rem: RAIL_MIN_WIDTH_REM
+        max_rem: max_rem
+        default_rem: RAIL_DEFAULT_WIDTH_REM
+        collapsed_rem: COLLAPSED_RAIL_WIDTH_REM
+    }
+}
+
+pub fn clamp_rail_width_rem(width_rem: f32, bounds: RailWidthBounds) -> f32 {
+    if !std.f32.is_finite(width_rem) {
+        return bounds.default_rem
+    }
+    if width_rem < bounds.min_rem {
+        bounds.min_rem
+    } else if width_rem > bounds.max_rem {
+        bounds.max_rem
+    } else {
+        width_rem
+    }
+}
+
+priv fn rail_side_collapsed(state: ShellRailsState, side: RailSide) -> bool {
+    if side is .Left { state.left_collapsed } else { state.right_collapsed }
+}
+
+priv fn set_rail_side_collapsed(mut state: ShellRailsState, side: RailSide, collapsed: bool) {
+    if side is .Left {
+        state.left_collapsed = collapsed
+    } else {
+        state.right_collapsed = collapsed
+    }
+}
+
+priv fn set_rail_side_width_rem(mut state: ShellRailsState, side: RailSide, width_rem: f32) {
+    if side is .Left {
+        state.left_width_rem = width_rem
+    } else {
+        state.right_width_rem = width_rem
+    }
+}
+
+priv fn rail_side_effective_width_rem(state: ShellRailsState, side: RailSide) -> f32 {
+    if side is .Left { state.left_effective_rem() } else { state.right_effective_rem() }
+}
+
+pub fn shell_rails_compact(viewport_width_pts: f32, viewport_height_pts: f32) -> bool {
+    if !std.f32.is_finite(viewport_width_pts)
+        || !std.f32.is_finite(viewport_height_pts)
+        || viewport_width_pts <= 0.0
+        || viewport_height_pts <= 0.0
+    {
+        return true
+    }
+    viewport_width_pts < SHELL_COMPACT_WIDTH_PTS || viewport_height_pts <= MIN_SHELL_VIEWPORT_HEIGHT
+}
+
+pub fn shell_rails_auto_collapse_for(
+    viewport_width_pts: f32,
+    viewport_height_pts: f32,
+    left_width_rem: f32,
+    left_collapsed: bool,
+    right_width_rem: f32,
+    right_collapsed: bool,
+) -> bool {
+    if shell_rails_compact(viewport_width_pts, viewport_height_pts) {
+        return true
+    }
+    let rem: f32 = rem_size_for_width(viewport_width_pts)
+    let left_rem: f32 = effective_rail_width_rem(left_width_rem, left_collapsed)
+    let right_rem: f32 = effective_rail_width_rem(right_width_rem, right_collapsed)
+    let available_rem: f32 = shell_rails_available_width_rem(
+        viewport_width_pts,
+        rem,
+        left_collapsed,
+        right_collapsed,
+    )
+    let centre_rem: f32 = available_rem - left_rem - right_rem
+    centre_rem + 0.000001 < SHELL_MIN_CENTRE_WIDTH_REM
+}
+
+priv fn rail_reset_side(mut state: ShellRailsState, side: RailSide) {
+    set_rail_side_width_rem(mut state, side, RAIL_DEFAULT_WIDTH_REM)
+    set_rail_side_collapsed(mut state, side, false)
+    state.drag = ShellRailDrag.None
+}
+
+pub fn apply_shell_rails_event(state: ShellRailsState, event: ShellRailsEvent) -> ShellRailsTransition {
+    let before: ShellRailsState = state
+    let next: ShellRailsState = state
+    let outcome: ShellRailsOutcome = ShellRailsOutcome.Unchanged
+    match event {
+        ShellRailsEvent.ViewportChanged { width_pts, height_pts } => {
+            next.viewport_width_pts = if std.f32.is_finite(width_pts) && width_pts > 0.0 { width_pts } else { 0.0 }
+            next.viewport_height_pts = if std.f32.is_finite(height_pts) && height_pts > 0.0 { height_pts } else { 0.0 }
+            next.drag = ShellRailDrag.None
+            outcome = ShellRailsOutcome.ViewportUpdated
+        }
+        ShellRailsEvent.DragStart { side, pointer_x_pts } => {
+            if next.auto_collapsed {
+                outcome = ShellRailsOutcome.BlockedAutoCollapsed { side }
+            } else if rail_side_collapsed(next, side) {
+                outcome = ShellRailsOutcome.BlockedCollapsed { side }
+            } else if !std.f32.is_finite(pointer_x_pts) {
+                outcome = ShellRailsOutcome.IgnoredInvalidPointer
+            } else {
+                let start_width_rem: f32 = rail_side_effective_width_rem(next, side)
+                next.drag = ShellRailDrag.Dragging {
+                    side
+                    start_width_rem
+                    start_pointer_x_pts: pointer_x_pts
+                }
+                outcome = ShellRailsOutcome.DragStarted { side }
+            }
+        }
+        ShellRailsEvent.DragMove { pointer_x_pts } => {
+            match next.drag {
+                ShellRailDrag.Dragging { side, start_width_rem, start_pointer_x_pts } => {
+                    if !std.f32.is_finite(pointer_x_pts) {
+                        outcome = ShellRailsOutcome.IgnoredInvalidPointer
+                    } else {
+                        let rem: f32 = shell_rails_rem(next)
+                        let delta_pts: f32 = pointer_x_pts - start_pointer_x_pts
+                        let signed_delta_rem: f32 = if side is .Left {
+                            delta_pts / rem
+                        } else {
+                            -delta_pts / rem
+                        }
+                        let bounds: RailWidthBounds = next.rail_width_bounds(side)
+                        let raw_width_rem: f32 = start_width_rem + signed_delta_rem
+                        let clamped_width_rem: f32 = clamp_rail_width_rem(raw_width_rem, bounds)
+                        let was_clamped: bool = raw_width_rem < bounds.min_rem || raw_width_rem > bounds.max_rem
+                        set_rail_side_width_rem(mut next, side, clamped_width_rem)
+                        outcome = ShellRailsOutcome.Resized {
+                            side
+                            width_rem: clamped_width_rem
+                            clamped: was_clamped
+                        }
+                    }
+                }
+                ShellRailDrag.None => {
+                    outcome = ShellRailsOutcome.IgnoredNoDrag
+                }
+            }
+        }
+        ShellRailsEvent.DragEnd => {
+            match next.drag {
+                ShellRailDrag.Dragging { side, start_width_rem: _, start_pointer_x_pts: _ } => {
+                    next.drag = ShellRailDrag.None
+                    outcome = ShellRailsOutcome.DragEnded { side }
+                }
+                ShellRailDrag.None => {
+                    outcome = ShellRailsOutcome.IgnoredNoDrag
+                }
+            }
+        }
+        ShellRailsEvent.DoubleClickReset { side } => {
+            rail_reset_side(mut next, side)
+            outcome = ShellRailsOutcome.Reset { side }
+        }
+        ShellRailsEvent.ToggleCollapse { side } => {
+            if next.auto_collapsed {
+                outcome = ShellRailsOutcome.BlockedAutoCollapsed { side }
+            } else if rail_side_collapsed(next, side) {
+                set_rail_side_collapsed(mut next, side, false)
+                outcome = ShellRailsOutcome.Expanded { side }
+            } else {
+                set_rail_side_collapsed(mut next, side, true)
+                next.drag = ShellRailDrag.None
+                outcome = ShellRailsOutcome.Collapsed { side }
+            }
+        }
+        ShellRailsEvent.SetCollapsed { side, collapsed } => {
+            if next.auto_collapsed {
+                outcome = ShellRailsOutcome.BlockedAutoCollapsed { side }
+            } else if rail_side_collapsed(next, side) == collapsed {
+                outcome = ShellRailsOutcome.Unchanged
+            } else {
+                set_rail_side_collapsed(mut next, side, collapsed)
+                next.drag = ShellRailDrag.None
+                outcome = if collapsed {
+                    ShellRailsOutcome.Collapsed { side }
+                } else {
+                    ShellRailsOutcome.Expanded { side }
+                }
+            }
+        }
+        ShellRailsEvent.KeyboardResize { side, direction, large } => {
+            if next.auto_collapsed {
+                outcome = ShellRailsOutcome.BlockedAutoCollapsed { side }
+            } else if rail_side_collapsed(next, side) {
+                outcome = ShellRailsOutcome.BlockedCollapsed { side }
+            } else {
+                let step_rem: f32 = if large {
+                    RAIL_KEYBOARD_LARGE_STEP_REM
+                } else {
+                    RAIL_KEYBOARD_STEP_REM
+                }
+                let signed_step: f32 = if direction is .Wider { step_rem } else { -step_rem }
+                let current_rem: f32 = rail_side_effective_width_rem(next, side)
+                let raw_width_rem: f32 = current_rem + signed_step
+                let bounds: RailWidthBounds = next.rail_width_bounds(side)
+                let clamped_width_rem: f32 = clamp_rail_width_rem(raw_width_rem, bounds)
+                let was_clamped: bool = raw_width_rem < bounds.min_rem || raw_width_rem > bounds.max_rem
+                set_rail_side_width_rem(mut next, side, clamped_width_rem)
+                outcome = ShellRailsOutcome.Resized {
+                    side
+                    width_rem: clamped_width_rem
+                    clamped: was_clamped
+                }
+            }
+        }
+        ShellRailsEvent.KeyboardReset { side } => {
+            rail_reset_side(mut next, side)
+            outcome = ShellRailsOutcome.Reset { side }
+        }
+    }
+    let next_auto: bool = shell_rails_auto_collapse_for(
+        next.viewport_width_pts,
+        next.viewport_height_pts,
+        next.left_width_rem,
+        next.left_collapsed,
+        next.right_width_rem,
+        next.right_collapsed,
+    )
+    let auto_changed: bool = next_auto != next.auto_collapsed
+    next.auto_collapsed = next_auto
+    if next_auto {
+        next.drag = ShellRailDrag.None
+    }
+    let final_outcome: ShellRailsOutcome = if auto_changed {
+        if next_auto {
+            ShellRailsOutcome.AutoCollapsed
+        } else {
+            ShellRailsOutcome.AutoExpanded
+        }
+    } else {
+        outcome
+    }
+    let changed: bool = next != before
+    ShellRailsTransition {
+        state: next
+        outcome: final_outcome
+        changed
+    }
+}
+
+pub fn shell_rail_key_event(side: RailSide, key: ui.KeyIn, modifiers: ui.Mods) -> Option<ShellRailsEvent> {
+    if modifiers.cmd || modifiers.opt || modifiers.ctrl {
+        return .None
+    }
+    let large: bool = modifiers.shift
+    match key {
+        ui.KeyIn.Left => {
+            if side is .Left {
+                .Some(ShellRailsEvent.KeyboardResize { side, direction: RailResizeDirection.Narrower, large })
+            } else {
+                .Some(ShellRailsEvent.KeyboardResize { side, direction: RailResizeDirection.Wider, large })
+            }
+        }
+        ui.KeyIn.Right => {
+            if side is .Left {
+                .Some(ShellRailsEvent.KeyboardResize { side, direction: RailResizeDirection.Wider, large })
+            } else {
+                .Some(ShellRailsEvent.KeyboardResize { side, direction: RailResizeDirection.Narrower, large })
+            }
+        }
+        ui.KeyIn.Enter | ui.KeyIn.Space => .Some(ShellRailsEvent.ToggleCollapse { side }),
+        ui.KeyIn.Home => .Some(ShellRailsEvent.KeyboardReset { side }),
+        _ => .None,
+    }
+}
+
+pub fn apply_shell_rail_key(
+    state: ShellRailsState,
+    side: RailSide,
+    key: ui.KeyIn,
+    modifiers: ui.Mods,
+) -> Option<ShellRailsTransition> {
+    match shell_rail_key_event(side, key, modifiers) {
+        .Some(event) => .Some(apply_shell_rails_event(state, event)),
+        .None => .None,
+    }
+}
+
+pub fn sync_shell_rails_viewport(
+    state: ShellRailsState,
+    viewport_width_pts: f32,
+    viewport_height_pts: f32,
+) -> ShellRailsState {
+    let transition = apply_shell_rails_event(
+        state,
+        ShellRailsEvent.ViewportChanged {
+            width_pts: viewport_width_pts
+            height_pts: viewport_height_pts
+        },
+    )
+    transition.state
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShellRailHandleKind { SplitHandle, CollapseButton }
+
+pub fn ShellRailHandleKind.label(kind: ShellRailHandleKind) -> str {
+    match kind {
+        ShellRailHandleKind.SplitHandle => "split handle"
+        ShellRailHandleKind.CollapseButton => "collapse button"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ShellRailFocusDescriptor {
+    pub side: RailSide
+    pub kind: ShellRailHandleKind
+    pub focus_for: ui.Id
+    pub label: str
+    pub collapsed: bool
+    pub visible: bool
+    pub hit_target_pts: f32
+    pub keyboard_step_rem: f32
+    pub keyboard_large_step_rem: f32
+}
+
+pub fn shell_rail_focus_id(scope: ui.Id, side: RailSide, kind: ShellRailHandleKind) -> ui.Id {
+    let key: str = match kind {
+        ShellRailHandleKind.SplitHandle => {
+            if side is .Left { "rail-split-left" } else { "rail-split-right" }
+        }
+        ShellRailHandleKind.CollapseButton => {
+            if side is .Left { "rail-collapse-left" } else { "rail-collapse-right" }
+        }
+    }
+    scope.child(key)
+}
+
+pub fn shell_rail_handle_hit_pts(rem: f32) -> f32 {
+    let safe_rem: f32 = if std.f32.is_finite(rem) && rem > 0.0 { rem } else { MIN_REM }
+    safe_rem * CONTROL_HEIGHT_REM
+}
+
+pub fn shell_rail_focus_descriptor(
+    state: ShellRailsState,
+    scope: ui.Id,
+    side: RailSide,
+    kind: ShellRailHandleKind,
+    rem: f32,
+) -> ShellRailFocusDescriptor {
+    let collapsed: bool = if side is .Left {
+        state.left_effectively_collapsed()
+    } else {
+        state.right_effectively_collapsed()
+    }
+    let side_name: str = side.label()
+    let label: str = match kind {
+        ShellRailHandleKind.SplitHandle => "Resize ${side_name} rail"
+        ShellRailHandleKind.CollapseButton => {
+            if collapsed {
+                "Expand ${side_name} rail"
+            } else {
+                "Collapse ${side_name} rail"
+            }
+        }
+    }
+    let visible: bool = match kind {
+        ShellRailHandleKind.SplitHandle => !state.auto_collapsed && !collapsed
+        ShellRailHandleKind.CollapseButton => !state.auto_collapsed
+    }
+    ShellRailFocusDescriptor {
+        side
+        kind
+        focus_for: shell_rail_focus_id(scope, side, kind)
+        label
+        collapsed
+        visible
+        hit_target_pts: shell_rail_handle_hit_pts(rem)
+        keyboard_step_rem: RAIL_KEYBOARD_STEP_REM
+        keyboard_large_step_rem: RAIL_KEYBOARD_LARGE_STEP_REM
+    }
+}
+
+pub fn shell_rail_focus_descriptors(
+    state: ShellRailsState,
+    scope: ui.Id,
+    rem: f32,
+) -> Vec<ShellRailFocusDescriptor> {
+    let descriptors: Vec<ShellRailFocusDescriptor> = []
+    descriptors.push(shell_rail_focus_descriptor(state, scope, RailSide.Left, ShellRailHandleKind.SplitHandle, rem))
+    descriptors.push(shell_rail_focus_descriptor(state, scope, RailSide.Right, ShellRailHandleKind.SplitHandle, rem))
+    descriptors.push(shell_rail_focus_descriptor(state, scope, RailSide.Left, ShellRailHandleKind.CollapseButton, rem))
+    descriptors.push(shell_rail_focus_descriptor(state, scope, RailSide.Right, ShellRailHandleKind.CollapseButton, rem))
+    descriptors
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShellStackedOrder { RailsFirst, PreviewFirst }
+
+@derive(Copy, Eq, Show)
+pub enum ShellPaneKind { LeftRail, Preview, RightRail }
+
+@derive(Copy, Eq, Show)
+pub enum ShellLayoutStackedReason {
+    NotStacked
+    CompactWidth
+    CompactHeight
+    CentreFloor
+    InvalidViewport
+}
+
+pub fn ShellLayoutStackedReason.label(reason: ShellLayoutStackedReason) -> str {
+    match reason {
+        ShellLayoutStackedReason.NotStacked => "not_stacked"
+        ShellLayoutStackedReason.CompactWidth => "compact_width"
+        ShellLayoutStackedReason.CompactHeight => "compact_height"
+        ShellLayoutStackedReason.CentreFloor => "centre_floor"
+        ShellLayoutStackedReason.InvalidViewport => "invalid_viewport"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShellLayoutResolution {
+    pub decision: ShellLayoutDecision
+    pub stacked_order: ShellStackedOrder
+    pub compact: bool
+    pub stacked_reason: ShellLayoutStackedReason
+}
+
+pub fn resolve_shell_layout_preview_first(
+    viewport_width: f32,
+    viewport_height: f32,
+    left_width_rem: f32,
+    left_collapsed: bool,
+    right_width_rem: f32,
+    right_collapsed: bool,
+) -> ShellLayoutResolution {
+    let decision: ShellLayoutDecision = resolve_shell_layout(
+        viewport_width,
+        viewport_height,
+        left_width_rem,
+        left_collapsed,
+        right_width_rem,
+        right_collapsed,
+    )
+    let valid: bool = std.f32.is_finite(viewport_width)
+        && std.f32.is_finite(viewport_height)
+        && viewport_width > 0.0
+        && viewport_height > 0.0
+    let compact: bool = shell_rails_compact(viewport_width, viewport_height)
+    let stacked_reason: ShellLayoutStackedReason = if decision.mode is .Rails {
+        ShellLayoutStackedReason.NotStacked
+    } else if !valid {
+        ShellLayoutStackedReason.InvalidViewport
+    } else if viewport_width < SHELL_COMPACT_WIDTH_PTS {
+        ShellLayoutStackedReason.CompactWidth
+    } else if viewport_height <= MIN_SHELL_VIEWPORT_HEIGHT {
+        ShellLayoutStackedReason.CompactHeight
+    } else {
+        ShellLayoutStackedReason.CentreFloor
+    }
+    let stacked_order: ShellStackedOrder = if decision.mode is .Stacked {
+        ShellStackedOrder.PreviewFirst
+    } else {
+        ShellStackedOrder.RailsFirst
+    }
+    ShellLayoutResolution {
+        decision
+        stacked_order
+        compact
+        stacked_reason
+    }
+}
+
+pub fn resolve_shell_layout_from_rails(
+    viewport_width: f32,
+    viewport_height: f32,
+    rails: ShellRailsState,
+) -> ShellLayoutResolution {
+    let synced: ShellRailsState = sync_shell_rails_viewport(rails, viewport_width, viewport_height)
+    resolve_shell_layout_preview_first(
+        viewport_width,
+        viewport_height,
+        synced.left_width_rem,
+        synced.left_effectively_collapsed(),
+        synced.right_width_rem,
+        synced.right_effectively_collapsed(),
+    )
+}
+
+pub fn shell_pane_order(
+    mode: ShellMode,
+    stacked_order: ShellStackedOrder,
+) -> [ShellPaneKind; 3] {
+    match mode {
+        ShellMode.Rails => [
+            ShellPaneKind.LeftRail,
+            ShellPaneKind.Preview,
+            ShellPaneKind.RightRail,
+        ]
+        ShellMode.Stacked => match stacked_order {
+            ShellStackedOrder.RailsFirst => [
+                ShellPaneKind.LeftRail,
+                ShellPaneKind.Preview,
+                ShellPaneKind.RightRail,
+            ]
+            ShellStackedOrder.PreviewFirst => [
+                ShellPaneKind.Preview,
+                ShellPaneKind.LeftRail,
+                ShellPaneKind.RightRail,
+            ]
+        }
+    }
 }

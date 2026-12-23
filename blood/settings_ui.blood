@@ -1,0 +1,2542 @@
+namespace prophesee_capture
+
+@derive(Copy, Eq, Show)
+pub enum SettingsUiAction {
+    EditField(SettingsField)
+    ChooseDestinationFolder
+    CopyDestinationPath
+    EditShortcuts
+    ResetShortcuts
+    ConfigureWavegen
+    ConfigureScope
+    ApplyGroup(SettingsGroup)
+    DiscardGroup(SettingsGroup)
+    ResetGroup(SettingsGroup)
+    ApplyAll
+    DiscardAll
+    Save
+    Close
+    KeepEditing
+    DiscardAndClose
+    RetrySave
+    OpenRecoveryBackup
+    ResetDefaults
+    OpenErrorDetails
+    DismissNotice
+}
+
+pub fn SettingsUiAction.key(action: SettingsUiAction) -> str {
+    match action {
+        SettingsUiAction.EditField(field) => "settings.edit.${field.key()}"
+        SettingsUiAction.ChooseDestinationFolder => "settings.choose-destination"
+        SettingsUiAction.CopyDestinationPath => "settings.copy-destination"
+        SettingsUiAction.EditShortcuts => "settings.edit-shortcuts"
+        SettingsUiAction.ResetShortcuts => "settings.reset-shortcuts"
+        SettingsUiAction.ConfigureWavegen => "settings.configure-wavegen"
+        SettingsUiAction.ConfigureScope => "settings.configure-scope"
+        SettingsUiAction.ApplyGroup(group) => "settings.apply.${group.key()}"
+        SettingsUiAction.DiscardGroup(group) => "settings.discard.${group.key()}"
+        SettingsUiAction.ResetGroup(group) => "settings.reset.${group.key()}"
+        SettingsUiAction.ApplyAll => "settings.apply.all"
+        SettingsUiAction.DiscardAll => "settings.discard.all"
+        SettingsUiAction.Save => "settings.save"
+        SettingsUiAction.Close => "settings.close"
+        SettingsUiAction.KeepEditing => "settings.keep-editing"
+        SettingsUiAction.DiscardAndClose => "settings.discard-close"
+        SettingsUiAction.RetrySave => "settings.retry-save"
+        SettingsUiAction.OpenRecoveryBackup => "settings.recovery.backup"
+        SettingsUiAction.ResetDefaults => "settings.recovery.reset"
+        SettingsUiAction.OpenErrorDetails => "settings.recovery.details"
+        SettingsUiAction.DismissNotice => "settings.dismiss-notice"
+    }
+}
+
+pub fn SettingsUiAction.label(action: SettingsUiAction) -> str {
+    match action {
+        SettingsUiAction.EditField(field) => field.label()
+        SettingsUiAction.ChooseDestinationFolder => "Choose folder"
+        SettingsUiAction.CopyDestinationPath => "Copy path"
+        SettingsUiAction.EditShortcuts => "Edit playback shortcuts"
+        SettingsUiAction.ResetShortcuts => "Reset shortcuts"
+        SettingsUiAction.ConfigureWavegen => "Configure waveform generator"
+        SettingsUiAction.ConfigureScope => "Configure oscilloscope"
+        SettingsUiAction.ApplyGroup(group) => "Apply ${group.label()}"
+        SettingsUiAction.DiscardGroup(group) => "Discard ${group.label()}"
+        SettingsUiAction.ResetGroup(group) => "Reset ${group.label()} to defaults"
+        SettingsUiAction.ApplyAll => "Apply all settings"
+        SettingsUiAction.DiscardAll => "Discard all changes"
+        SettingsUiAction.Save => "Save settings"
+        SettingsUiAction.Close => "Close settings"
+        SettingsUiAction.KeepEditing => "Keep Editing"
+        SettingsUiAction.DiscardAndClose => "Discard"
+        SettingsUiAction.RetrySave => "Retry save"
+        SettingsUiAction.OpenRecoveryBackup => "Restore backup"
+        SettingsUiAction.ResetDefaults => "Reset to defaults"
+        SettingsUiAction.OpenErrorDetails => "Details"
+        SettingsUiAction.DismissNotice => "Dismiss"
+    }
+}
+
+pub fn SettingsUiAction.description(action: SettingsUiAction) -> str {
+    match action {
+        SettingsUiAction.EditField(field) => field.description()
+        SettingsUiAction.ChooseDestinationFolder => "Choose the folder for new recordings."
+        SettingsUiAction.CopyDestinationPath => "Copy the destination folder path."
+        SettingsUiAction.EditShortcuts => "Edit playback keyboard bindings."
+        SettingsUiAction.ResetShortcuts => "Restore default playback bindings."
+        SettingsUiAction.ConfigureWavegen => "Open the waveform generator preset editor."
+        SettingsUiAction.ConfigureScope => "Open the oscilloscope preset editor."
+        SettingsUiAction.ApplyGroup(group) => "Apply ${group.label()} changes."
+        SettingsUiAction.DiscardGroup(group) => "Discard ${group.label()} changes."
+        SettingsUiAction.ResetGroup(group) => "Stage default ${group.label()} values."
+        SettingsUiAction.ApplyAll => "Apply every staged settings change."
+        SettingsUiAction.DiscardAll => "Discard every staged settings change."
+        SettingsUiAction.Save => "Save applied settings to disk."
+        SettingsUiAction.Close => "Close the settings surface."
+        SettingsUiAction.KeepEditing => "Return to the settings editor."
+        SettingsUiAction.DiscardAndClose => "Close without saving staged changes."
+        SettingsUiAction.RetrySave => "Try saving settings again."
+        SettingsUiAction.OpenRecoveryBackup => "Load the verified settings backup."
+        SettingsUiAction.ResetDefaults => "Replace settings with application defaults."
+        SettingsUiAction.OpenErrorDetails => "Show recovery details and issue causes."
+        SettingsUiAction.DismissNotice => "Dismiss this notice."
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsUiFieldKind { Choice, Toggle, Text, Numeric, ReadOnly }
+
+@derive(Copy, Eq, Show)
+pub enum SettingsUiIssueKind {
+    ValidationFailed
+    InvalidNumber
+    PersistenceFailed
+    StoreFailed
+    LoadRecovered
+    Conflict
+    OperationBlocked
+}
+
+@derive(Eq, Show)
+pub struct SettingsUiStoreFailure {
+    pub kind: SettingsFailureKind
+    pub path: str
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct SettingsUiIssue {
+    pub kind: SettingsUiIssueKind
+    pub field: Option<SettingsField> = .None
+    pub group: Option<SettingsGroup> = .None
+    pub detail: str = ""
+    pub source: Option<SettingsError> = .None
+    pub store_failure: Option<SettingsUiStoreFailure> = .None
+}
+
+pub fn settings_ui_field_group(field: SettingsField) -> SettingsGroup {
+    match field {
+        SettingsField.DefaultSource | SettingsField.WindowSize => SettingsGroup.Startup,
+        SettingsField.OutputDir | SettingsField.VoiceCommands => SettingsGroup.Recordings,
+        SettingsField.AccumulationMs
+        | SettingsField.Theme
+        | SettingsField.FitToWindow
+        | SettingsField.DefaultCentreView
+        | SettingsField.NeedleScopeChannel
+        | SettingsField.NeedleSoftLimits
+        | SettingsField.NeedleCalibration => SettingsGroup.Preview,
+        SettingsField.PlaybackShortcuts => SettingsGroup.Playback,
+        SettingsField.WavegenWaveform
+        | SettingsField.WavegenFrequency
+        | SettingsField.WavegenAmplitude
+        | SettingsField.WavegenOffset
+        | SettingsField.WavegenPhase
+        | SettingsField.WavegenSync
+        | SettingsField.ScopeCh4Scale
+        | SettingsField.ScopeTimebase
+        | SettingsField.AutoSetupBench
+        | SettingsField.AutoSetupCameraConnect
+        | SettingsField.AutoSetupHotPixelCalibration
+        | SettingsField.AutoSetupWavegen
+        | SettingsField.AutoSetupScope
+        | SettingsField.DarkenBenchDisplays => SettingsGroup.Bench,
+        SettingsField.DeveloperMode => SettingsGroup.Developer,
+    }
+}
+
+pub fn settings_ui_field_kind(field: SettingsField) -> SettingsUiFieldKind {
+    match field {
+        SettingsField.VoiceCommands
+        | SettingsField.FitToWindow
+        | SettingsField.WavegenSync
+        | SettingsField.AutoSetupBench
+        | SettingsField.AutoSetupCameraConnect
+        | SettingsField.AutoSetupHotPixelCalibration
+        | SettingsField.AutoSetupWavegen
+        | SettingsField.AutoSetupScope
+        | SettingsField.DarkenBenchDisplays
+        | SettingsField.DeveloperMode => SettingsUiFieldKind.Toggle,
+        SettingsField.DefaultSource
+        | SettingsField.WindowSize
+        | SettingsField.Theme
+        | SettingsField.DefaultCentreView
+        | SettingsField.NeedleScopeChannel
+        | SettingsField.WavegenWaveform => SettingsUiFieldKind.Choice,
+        SettingsField.OutputDir => SettingsUiFieldKind.Text,
+        SettingsField.AccumulationMs
+        | SettingsField.NeedleSoftLimits
+        | SettingsField.WavegenFrequency
+        | SettingsField.WavegenAmplitude
+        | SettingsField.WavegenOffset
+        | SettingsField.WavegenPhase
+        | SettingsField.ScopeCh4Scale
+        | SettingsField.ScopeTimebase => SettingsUiFieldKind.Numeric,
+        SettingsField.NeedleCalibration | SettingsField.PlaybackShortcuts => SettingsUiFieldKind.ReadOnly,
+    }
+}
+
+pub fn settings_ui_field_for_edit(edit: SettingsEdit) -> Option<SettingsField> {
+    match edit {
+        SettingsEdit.SetDefaultSource(_) => .Some(SettingsField.DefaultSource)
+        SettingsEdit.SetWindowSize(_) => .Some(SettingsField.WindowSize)
+        SettingsEdit.SetOutputDir(_) => .Some(SettingsField.OutputDir)
+        SettingsEdit.SetVoiceCommands(_) => .Some(SettingsField.VoiceCommands)
+        SettingsEdit.SetAccumulationMs(_) => .Some(SettingsField.AccumulationMs)
+        SettingsEdit.SetTheme(_) => .Some(SettingsField.Theme)
+        SettingsEdit.SetFitToWindow(_) => .Some(SettingsField.FitToWindow)
+        SettingsEdit.SetDefaultCentreView(_) => .Some(SettingsField.DefaultCentreView)
+        SettingsEdit.SetNeedleScopeChannel(_) => .Some(SettingsField.NeedleScopeChannel)
+        SettingsEdit.SetNeedleSoftLimits(_) => .Some(SettingsField.NeedleSoftLimits)
+        SettingsEdit.SetNeedleCalibration(_) => .Some(SettingsField.NeedleCalibration)
+        SettingsEdit.SetPlaybackShortcuts(_) => .Some(SettingsField.PlaybackShortcuts)
+        SettingsEdit.SetBenchPreset(_) => .Some(SettingsField.WavegenWaveform)
+        SettingsEdit.SetAutoSetupBench(_) => .Some(SettingsField.AutoSetupBench)
+        SettingsEdit.SetAutoSetupCameraConnect(_) => .Some(SettingsField.AutoSetupCameraConnect)
+        SettingsEdit.SetAutoSetupHotPixelCalibration(_) => .Some(SettingsField.AutoSetupHotPixelCalibration)
+        SettingsEdit.SetAutoSetupWavegen(_) => .Some(SettingsField.AutoSetupWavegen)
+        SettingsEdit.SetAutoSetupScope(_) => .Some(SettingsField.AutoSetupScope)
+        SettingsEdit.SetDarkenBenchDisplays(_) => .Some(SettingsField.DarkenBenchDisplays)
+        SettingsEdit.SetDeveloperMode(_) => .Some(SettingsField.DeveloperMode)
+    }
+}
+
+priv fn settings_ui_field_for_error(error: SettingsError) -> Option<SettingsField> {
+    match error {
+        SettingsError.AccumulationOutOfRange { .. } => .Some(SettingsField.AccumulationMs)
+        SettingsError.EmptyOutputDirectory
+        | SettingsError.InvalidOutputDirectory { .. } => .Some(SettingsField.OutputDir)
+        SettingsError.Shortcut { .. } => .Some(SettingsField.PlaybackShortcuts)
+        SettingsError.BenchPreset { source } => match source {
+            BenchPresetError.WavegenNonFinite
+            | BenchPresetError.WavegenFrequencyRange => .Some(SettingsField.WavegenFrequency)
+            BenchPresetError.WavegenPhaseRange => .Some(SettingsField.WavegenPhase)
+            BenchPresetError.WavegenOffsetRange => .Some(SettingsField.WavegenOffset)
+            BenchPresetError.WavegenAmplitudeRange => .Some(SettingsField.WavegenAmplitude)
+            BenchPresetError.ScopeScaleRange => .Some(SettingsField.ScopeCh4Scale)
+            BenchPresetError.ScopeTimebaseRange => .Some(SettingsField.ScopeTimebase)
+        }
+        SettingsError.NeedleSoftLimits { .. } => .Some(SettingsField.NeedleSoftLimits)
+        SettingsError.NeedleCalibration { .. } => .Some(SettingsField.NeedleCalibration)
+        SettingsError.Provenance { .. } => .None
+        SettingsError.InvalidContext { .. } => .None
+    }
+}
+
+pub fn settings_ui_issue_from_error(error: SettingsError) -> SettingsUiIssue {
+    let field = settings_ui_field_for_error(error.clone())
+    let group: Option<SettingsGroup> = match field {
+        Option.Some(value) => Option.Some(settings_ui_field_group(value))
+        Option.None => Option.None
+    }
+    SettingsUiIssue {
+        kind: SettingsUiIssueKind.ValidationFailed
+        field: field
+        group: group
+        detail: settings_error_detail(error.clone())
+        source: .Some(error.clone())
+        store_failure: .None
+    }
+}
+
+pub fn settings_ui_issue_from_store_failure(error: SettingsStoreError) -> SettingsUiIssue {
+    let failure = match error.clone() {
+        SettingsStoreError.Read { path, .. } => SettingsUiStoreFailure {
+            kind: SettingsFailureKind.StoreRead
+            path: path.clone()
+            detail: "Could not read settings at ${path}."
+        }
+        SettingsStoreError.Write { path, .. } => SettingsUiStoreFailure {
+            kind: SettingsFailureKind.StoreWrite
+            path: path.clone()
+            detail: "Could not write settings at ${path}."
+        }
+        SettingsStoreError.Validation { source } => SettingsUiStoreFailure {
+            kind: SettingsFailureKind.StoreValidation
+            path: ""
+            detail: settings_error_detail(source)
+        }
+        SettingsStoreError.Context { .. } => SettingsUiStoreFailure {
+            kind: SettingsFailureKind.StoreContext
+            path: ""
+            detail: "The saved context file is invalid."
+        }
+    }
+    let source: Option<SettingsError> = match error.clone() {
+        SettingsStoreError.Validation { source } => Option.Some(source)
+        SettingsStoreError.Read { .. }
+        | SettingsStoreError.Write { .. }
+        | SettingsStoreError.Context { .. } => Option.None
+    }
+    SettingsUiIssue {
+        kind: SettingsUiIssueKind.StoreFailed
+        field: .None
+        group: .None
+        detail: failure.detail.clone()
+        source: source
+        store_failure: .Some(failure)
+    }
+}
+
+pub fn settings_ui_parse_accumulation_text(text: str) -> Result<u32, SettingsUiIssue> {
+    match parse_accumulation_window_ms(text) {
+        .Some(value) => .Ok(value)
+        .None => .Err(SettingsUiIssue {
+            kind: SettingsUiIssueKind.InvalidNumber
+            field: .Some(SettingsField.AccumulationMs)
+            group: .Some(SettingsGroup.Preview)
+            detail: "Enter a whole number of milliseconds between ${MIN_ACCUMULATION_MS} and ${MAX_ACCUMULATION_MS}."
+            source: .None
+            store_failure: .None
+        })
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsUiBenchField {
+    FrequencyHz
+    AmplitudeVpp
+    OffsetV
+    PhaseDeg
+    ScopeCh4Scale
+    ScopeTimebase
+}
+
+pub fn SettingsUiBenchField.key(field: SettingsUiBenchField) -> str {
+    match field {
+        SettingsUiBenchField.FrequencyHz => "settings.bench.frequency"
+        SettingsUiBenchField.AmplitudeVpp => "settings.bench.amplitude"
+        SettingsUiBenchField.OffsetV => "settings.bench.offset"
+        SettingsUiBenchField.PhaseDeg => "settings.bench.phase"
+        SettingsUiBenchField.ScopeCh4Scale => "settings.bench.scope-scale"
+        SettingsUiBenchField.ScopeTimebase => "settings.bench.scope-timebase"
+    }
+}
+
+pub fn SettingsUiBenchField.settings_field(field: SettingsUiBenchField) -> SettingsField {
+    match field {
+        SettingsUiBenchField.FrequencyHz => SettingsField.WavegenFrequency
+        SettingsUiBenchField.AmplitudeVpp => SettingsField.WavegenAmplitude
+        SettingsUiBenchField.OffsetV => SettingsField.WavegenOffset
+        SettingsUiBenchField.PhaseDeg => SettingsField.WavegenPhase
+        SettingsUiBenchField.ScopeCh4Scale => SettingsField.ScopeCh4Scale
+        SettingsUiBenchField.ScopeTimebase => SettingsField.ScopeTimebase
+    }
+}
+
+pub fn SettingsUiBenchField.key_label(field: SettingsUiBenchField) -> str {
+    match field {
+        SettingsUiBenchField.FrequencyHz => "Waveform generator frequency (Hz)"
+        SettingsUiBenchField.AmplitudeVpp => "Waveform generator amplitude (Vpp)"
+        SettingsUiBenchField.OffsetV => "Waveform generator DC offset (V)"
+        SettingsUiBenchField.PhaseDeg => "Waveform generator phase (degrees)"
+        SettingsUiBenchField.ScopeCh4Scale => "Oscilloscope CH4 scale (V/div)"
+        SettingsUiBenchField.ScopeTimebase => "Oscilloscope timebase (s/div)"
+    }
+}
+
+@derive(Eq, Show)
+pub struct SettingsUiRecovery {
+    pub path: str = ""
+    pub backup_path: str = ""
+    pub recovered_corrupt: bool = false
+    pub issue_count: u64 = 0u64
+    pub backup_available: bool = false
+    pub details: Vec<str> = []
+}
+
+pub fn SettingsUiRecovery.summary(recovery: SettingsUiRecovery) -> str {
+    if recovery.path.len() == 0u64 {
+        if recovery.recovered_corrupt {
+            return "Settings were recovered with application defaults.".clone()
+        }
+        return "No settings file is selected.".clone()
+    }
+    if recovery.recovered_corrupt {
+        "Recovered ${recovery.issue_count} settings issue(s) from ${recovery.path}.".clone()
+    } else if recovery.issue_count > 0u64 {
+        "Loaded settings with ${recovery.issue_count} warning(s) from ${recovery.path}.".clone()
+    } else if recovery.backup_available {
+        "A settings backup is available at ${recovery.backup_path}.".clone()
+    } else {
+        "Settings loaded cleanly from ${recovery.path}.".clone()
+    }
+}
+
+pub fn SettingsUiRecovery.details_text(recovery: SettingsUiRecovery) -> str {
+    if recovery.details.is_empty() {
+        return SettingsUiRecovery.summary(recovery)
+    }
+    std.text.join(recovery.details.clone(), " | ")
+}
+
+priv fn settings_ui_load_issue_detail(issue: SettingsIssue) -> str {
+    match issue.kind {
+        SettingsIssueKind.UnknownKey { line, key } => "Line ${line}: unknown key ${key}."
+        SettingsIssueKind.LegacyKey { line, from, to } => "Line ${line}: replaced legacy key ${from} with ${to}."
+        SettingsIssueKind.InvalidValue { line, key, value } => "Line ${line}: invalid value ${value} for ${key}."
+        SettingsIssueKind.InvalidShortcut { line, key, defect } => "Line ${line}: ${key} rejected (${settings_shortcut_error_detail(defect)})."
+        SettingsIssueKind.MalformedLine { line } => "Line ${line}: malformed settings entry."
+        SettingsIssueKind.DuplicateKey { line, key } => "Line ${line}: duplicate key ${key}."
+        SettingsIssueKind.InvalidEncoding => "Settings file is not valid UTF-8."
+        SettingsIssueKind.IncompleteNeedleCalibration { missing } => "Needle calibration is missing ${missing.config_key()}."
+        SettingsIssueKind.InvalidBenchPreset { defect } => "Bench preset rejected: ${settings_bench_error_detail(defect)}"
+        SettingsIssueKind.InvalidNeedleSoftLimits { defect } => "Needle soft limits rejected: ${settings_needle_error_detail(defect)}"
+        SettingsIssueKind.InvalidNeedleCalibration { defect } => "Needle calibration rejected: ${settings_needle_error_detail(defect)}"
+        SettingsIssueKind.ValidationFailed { defect } => "Settings failed validation: ${settings_error_detail(defect)}"
+    }
+}
+
+pub fn settings_ui_recovery_from_load(
+    path: str,
+    backup_path: str,
+    outcome: SettingsLoadOutcome,
+) -> SettingsUiRecovery {
+    let details: Vec<str> = []
+    let issues = outcome.issues.clone()
+    for issue in issues {
+        details.push(settings_ui_load_issue_detail(issue))
+    }
+    SettingsUiRecovery {
+        path: path.clone()
+        backup_path: backup_path.clone()
+        recovered_corrupt: outcome.recovered_corrupt
+        issue_count: outcome.issues.len()
+        backup_available: backup_path.trim().len() > 0u64
+        details: details
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsUiPhase { Open, ClosePrompt, Closed }
+
+pub fn SettingsUiPhase.key(phase: SettingsUiPhase) -> str {
+    match phase {
+        SettingsUiPhase.Open => "open"
+        SettingsUiPhase.ClosePrompt => "close_prompt"
+        SettingsUiPhase.Closed => "closed"
+    }
+}
+
+@derive(Eq, Show)
+pub enum SettingsUiSaveState {
+    Clean
+    DirtyCommitted { revision: u64 }
+    AutoSavePending { revision: u64 }
+    Saving { revision: u64 }
+    Saved { revision: u64 }
+    Failed { revision: u64, detail: str }
+}
+
+pub fn SettingsUiSaveState.key(state: SettingsUiSaveState) -> str {
+    match state {
+        SettingsUiSaveState.Clean => "clean"
+        SettingsUiSaveState.DirtyCommitted { .. } => "dirty_committed"
+        SettingsUiSaveState.AutoSavePending { .. } => "auto_save_pending"
+        SettingsUiSaveState.Saving { .. } => "saving"
+        SettingsUiSaveState.Saved { .. } => "saved"
+        SettingsUiSaveState.Failed { .. } => "failed"
+    }
+}
+
+pub fn SettingsUiSaveState.label(state: SettingsUiSaveState) -> str {
+    match state {
+        SettingsUiSaveState.Clean => "Up to date"
+        SettingsUiSaveState.DirtyCommitted { .. } => "Not saved"
+        SettingsUiSaveState.AutoSavePending { .. } => "Auto-save pending"
+        SettingsUiSaveState.Saving { .. } => "Saving…"
+        SettingsUiSaveState.Saved { .. } => "Saved"
+        SettingsUiSaveState.Failed { .. } => "Save failed"
+    }
+}
+
+pub fn SettingsUiSaveState.tone(state: SettingsUiSaveState) -> ContextUiTone {
+    match state {
+        SettingsUiSaveState.Clean | SettingsUiSaveState.Saved { .. } => ContextUiTone.Neutral
+        SettingsUiSaveState.DirtyCommitted { .. } | SettingsUiSaveState.AutoSavePending { .. } => ContextUiTone.Warning,
+        SettingsUiSaveState.Saving { .. } => ContextUiTone.Status,
+        SettingsUiSaveState.Failed { .. } => ContextUiTone.Error,
+    }
+}
+
+@derive(Eq, Show)
+pub enum SettingsUiAutoSaveStatus {
+    Disabled
+    Clean
+    Pending { revision: u64 }
+    Saving { revision: u64 }
+    Saved { revision: u64 }
+    Failed { detail: str }
+}
+
+pub fn SettingsUiAutoSaveStatus.key(status: SettingsUiAutoSaveStatus) -> str {
+    match status {
+        SettingsUiAutoSaveStatus.Disabled => "disabled"
+        SettingsUiAutoSaveStatus.Clean => "clean"
+        SettingsUiAutoSaveStatus.Pending { .. } => "pending"
+        SettingsUiAutoSaveStatus.Saving { .. } => "saving"
+        SettingsUiAutoSaveStatus.Saved { .. } => "saved"
+        SettingsUiAutoSaveStatus.Failed { .. } => "failed"
+    }
+}
+
+pub fn SettingsUiAutoSaveStatus.label(status: SettingsUiAutoSaveStatus) -> str {
+    match status {
+        SettingsUiAutoSaveStatus.Disabled => "Auto-save off"
+        SettingsUiAutoSaveStatus.Clean => "No unsaved settings"
+        SettingsUiAutoSaveStatus.Pending { .. } => "Auto-save pending"
+        SettingsUiAutoSaveStatus.Saving { .. } => "Saving settings…"
+        SettingsUiAutoSaveStatus.Saved { .. } => "Settings saved"
+        SettingsUiAutoSaveStatus.Failed { .. } => "Auto-save failed"
+    }
+}
+
+pub fn SettingsUiAutoSaveStatus.tone(status: SettingsUiAutoSaveStatus) -> ContextUiTone {
+    match status {
+        SettingsUiAutoSaveStatus.Disabled | SettingsUiAutoSaveStatus.Clean => ContextUiTone.Neutral,
+        SettingsUiAutoSaveStatus.Pending { .. } => ContextUiTone.Warning,
+        SettingsUiAutoSaveStatus.Saving { .. } => ContextUiTone.Status,
+        SettingsUiAutoSaveStatus.Saved { .. } => ContextUiTone.Success,
+        SettingsUiAutoSaveStatus.Failed { .. } => ContextUiTone.Error,
+    }
+}
+
+pub struct SettingsUiModel {
+    pub path: str = ""
+    pub committed: Settings = Settings.default()
+    pub draft: Settings = Settings.default()
+    pub persisted: Settings = Settings.default()
+    pub revision: u64 = 1u64
+    pub phase: SettingsUiPhase = SettingsUiPhase.Open
+    pub save_state: SettingsUiSaveState = SettingsUiSaveState.Clean
+    pub auto_save: bool = true
+    pub focus_field: Option<SettingsField> = .None
+    pub focus_action: Option<SettingsUiAction> = .None
+    pub last_issue: Option<SettingsUiIssue> = .None
+    pub recovery: SettingsUiRecovery = SettingsUiRecovery {}
+}
+
+pub fn SettingsUiModel.set_auto_save(mut model: SettingsUiModel, enabled: bool) {
+    model.auto_save = enabled
+    if enabled && model.save_state is SettingsUiSaveState.DirtyCommitted { .. } && !model.committed.same_as(model.persisted) {
+        model.save_state = SettingsUiSaveState.AutoSavePending { revision: model.revision }
+    } else if !enabled && model.save_state is SettingsUiSaveState.AutoSavePending { .. } && !model.committed.same_as(model.persisted) {
+        model.save_state = SettingsUiSaveState.DirtyCommitted { revision: model.revision }
+    }
+}
+
+pub fn settings_ui_next_revision(value: u64) -> u64 {
+    let next = value.wrapping_add(1u64)
+    if next == 0u64 { 1u64 } else { next }
+}
+
+pub fn SettingsUiModel.new(settings: Settings) -> SettingsUiModel {
+    SettingsUiModel {
+        path: ""
+        committed: settings.clone()
+        draft: settings.clone()
+        persisted: settings.clone()
+        revision: 1u64
+        phase: SettingsUiPhase.Open
+        save_state: SettingsUiSaveState.Clean
+        auto_save: true
+        focus_field: .None
+        focus_action: .None
+        last_issue: .None
+        recovery: SettingsUiRecovery {}
+    }
+}
+
+pub fn SettingsUiModel.with_path(path: str, settings: Settings) -> SettingsUiModel {
+    let model = SettingsUiModel.new(settings)
+    model.path = path.clone()
+    model
+}
+
+pub fn SettingsUiModel.from_load_outcome(
+    path: str,
+    backup_path: str,
+    outcome: SettingsLoadOutcome,
+) -> SettingsUiModel {
+    let settings = outcome.settings.clone()
+    let recovery = settings_ui_recovery_from_load(path.clone(), backup_path, outcome)
+    let model = SettingsUiModel.new(settings)
+    model.path = path.clone()
+    model.recovery = recovery
+    model
+}
+
+pub fn settings_ui_dirty_groups(model: SettingsUiModel) -> Vec<SettingsGroup> {
+    let groups: Vec<SettingsGroup> = []
+    for group in SETTINGS_GROUPS {
+        if !model.draft.group_equal(model.committed, group) {
+            groups.push(group)
+        }
+    }
+    groups
+}
+
+pub fn settings_ui_group_dirty(model: SettingsUiModel, group: SettingsGroup) -> bool {
+    !model.draft.group_equal(model.committed, group)
+}
+
+pub fn settings_ui_dirty(model: SettingsUiModel) -> bool {
+    !settings_ui_dirty_groups(model).is_empty()
+}
+
+pub fn settings_ui_committed_unsaved(model: SettingsUiModel) -> bool {
+    !model.committed.same_as(model.persisted)
+}
+
+pub fn settings_ui_auto_save_status(model: SettingsUiModel) -> SettingsUiAutoSaveStatus {
+    if !model.auto_save {
+        match model.save_state.clone() {
+            SettingsUiSaveState.Saving { revision } => SettingsUiAutoSaveStatus.Saving { revision: revision }
+            SettingsUiSaveState.Failed { detail, .. } => SettingsUiAutoSaveStatus.Failed { detail: detail }
+            SettingsUiSaveState.Clean
+            | SettingsUiSaveState.DirtyCommitted { .. }
+            | SettingsUiSaveState.AutoSavePending { .. }
+            | SettingsUiSaveState.Saved { .. } => SettingsUiAutoSaveStatus.Disabled
+        }
+    } else {
+        match model.save_state.clone() {
+            SettingsUiSaveState.Clean => {
+                if model.committed.same_as(model.persisted) {
+                    SettingsUiAutoSaveStatus.Clean
+                } else {
+                    SettingsUiAutoSaveStatus.Pending { revision: model.revision }
+                }
+            }
+            SettingsUiSaveState.DirtyCommitted { revision } => SettingsUiAutoSaveStatus.Pending { revision: revision }
+            SettingsUiSaveState.AutoSavePending { revision } => SettingsUiAutoSaveStatus.Pending { revision: revision }
+            SettingsUiSaveState.Saving { revision } => SettingsUiAutoSaveStatus.Saving { revision: revision }
+            SettingsUiSaveState.Saved { revision } => SettingsUiAutoSaveStatus.Saved { revision: revision }
+            SettingsUiSaveState.Failed { detail, .. } => SettingsUiAutoSaveStatus.Failed { detail: detail }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsUiOutcomeKind {
+    Staged
+    Applied
+    Discarded
+    Reset
+    Saved
+    SavePending
+    SaveFailed
+    Blocked
+    ValidationRejected
+    RecoveryRestored
+    ClosePrompt
+    ConfirmationDismissed
+    Closed
+    NoChange
+}
+
+@derive(Eq, Show)
+pub struct SettingsUiOutcome {
+    pub kind: SettingsUiOutcomeKind
+    pub revision: u64
+    pub group: Option<SettingsGroup> = .None
+    pub field: Option<SettingsField> = .None
+    pub issue: Option<SettingsUiIssue> = .None
+    pub detail: str = ""
+}
+
+pub fn settings_ui_outcome_ok(outcome: SettingsUiOutcome) -> bool {
+    match outcome.kind {
+        SettingsUiOutcomeKind.Blocked
+        | SettingsUiOutcomeKind.ValidationRejected
+        | SettingsUiOutcomeKind.SaveFailed => false,
+        SettingsUiOutcomeKind.Staged
+        | SettingsUiOutcomeKind.Applied
+        | SettingsUiOutcomeKind.Discarded
+        | SettingsUiOutcomeKind.Reset
+        | SettingsUiOutcomeKind.Saved
+        | SettingsUiOutcomeKind.SavePending
+        | SettingsUiOutcomeKind.RecoveryRestored
+        | SettingsUiOutcomeKind.ClosePrompt
+        | SettingsUiOutcomeKind.ConfirmationDismissed
+        | SettingsUiOutcomeKind.Closed
+        | SettingsUiOutcomeKind.NoChange => true,
+    }
+}
+
+priv fn settings_ui_blocked_issue(
+    kind: SettingsUiIssueKind,
+    detail: str,
+    field: Option<SettingsField>,
+    group: Option<SettingsGroup>,
+) -> SettingsUiIssue {
+    SettingsUiIssue {
+        kind: kind
+        field: field.clone()
+        group: group.clone()
+        detail: detail.clone()
+        source: .None
+        store_failure: .None
+    }
+}
+
+priv fn settings_ui_reject(
+    mut model: SettingsUiModel,
+    issue: SettingsUiIssue,
+) -> SettingsUiOutcome {
+    model.last_issue = .Some(issue.clone())
+    SettingsUiOutcome {
+        kind: SettingsUiOutcomeKind.ValidationRejected
+        revision: model.revision
+        group: issue.group.clone()
+        field: issue.field.clone()
+        issue: .Some(issue.clone())
+        detail: "Settings change rejected.".clone()
+    }
+}
+
+priv fn settings_ui_block(
+    mut model: SettingsUiModel,
+    detail: str,
+    group: Option<SettingsGroup>,
+) -> SettingsUiOutcome {
+    let issue = settings_ui_blocked_issue(
+        SettingsUiIssueKind.OperationBlocked,
+        detail.clone(),
+        .None,
+        group,
+    )
+    model.last_issue = .Some(issue.clone())
+    SettingsUiOutcome {
+        kind: SettingsUiOutcomeKind.Blocked
+        revision: model.revision
+        group: group.clone()
+        field: .None
+        issue: .Some(issue.clone())
+        detail: detail.clone()
+    }
+}
+
+pub fn SettingsUiModel.stage_edit(mut model: SettingsUiModel, edit: SettingsEdit) -> SettingsUiOutcome {
+    let field = settings_ui_field_for_edit(edit.clone())
+    let group = settings_edit_group(edit.clone())
+    if !(model.phase is SettingsUiPhase.Open) {
+        return settings_ui_block(mut model, "Finish the close prompt before editing.", .Some(group))
+    }
+    let candidate = try { model.draft.apply(edit.clone())? } catch {
+        err => {
+            let issue = settings_ui_issue_from_error(err.clone())
+            return settings_ui_reject(mut model, issue)
+        }
+    }
+    model.draft = candidate
+    model.last_issue = .None
+    model.focus_field = field.clone()
+    model.focus_action = .None
+    SettingsUiOutcome {
+        kind: SettingsUiOutcomeKind.Staged
+        revision: model.revision
+        group: .Some(group)
+        field: field
+        issue: .None
+        detail: "Changes staged.".clone()
+    }
+}
+
+pub fn SettingsUiModel.stage_edits(mut model: SettingsUiModel, edits: Vec<SettingsEdit>) -> SettingsUiOutcome {
+    if edits.is_empty() {
+        return SettingsUiOutcome {
+            kind: SettingsUiOutcomeKind.NoChange
+            revision: model.revision
+            group: .None
+            field: .None
+            issue: .None
+            detail: "No changes to stage.".clone()
+        }
+    }
+    if !(model.phase is SettingsUiPhase.Open) {
+        return settings_ui_block(mut model, "Finish the close prompt before editing.", .None)
+    }
+    let candidate = try { apply_edits(model.draft.clone(), edits.clone())? } catch {
+        err => {
+            let issue = settings_ui_issue_from_error(err.clone())
+            return settings_ui_reject(mut model, issue)
+        }
+    }
+    model.draft = candidate
+    model.last_issue = .None
+    let count = edits.len()
+    for index in 0..count {
+        let edit = edits.get_cloned(index)
+        match edit {
+            .Some(value) => {
+                model.focus_field = settings_ui_field_for_edit(value.clone())
+                model.focus_action = .None
+            }
+            .None => ()
+        }
+    }
+    SettingsUiOutcome {
+        kind: SettingsUiOutcomeKind.Staged
+        revision: model.revision
+        group: .None
+        field: model.focus_field.clone()
+        issue: .None
+        detail: "Changes staged.".clone()
+    }
+}
+
+pub fn SettingsUiModel.set_default_source(mut model: SettingsUiModel, value: DefaultSource) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetDefaultSource(value))
+}
+
+pub fn SettingsUiModel.set_window_size(mut model: SettingsUiModel, value: WindowSize) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetWindowSize(value))
+}
+
+pub fn SettingsUiModel.set_output_dir(mut model: SettingsUiModel, value: str) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetOutputDir(value.clone()))
+}
+
+pub fn SettingsUiModel.set_voice_commands(mut model: SettingsUiModel, value: bool) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetVoiceCommands(value))
+}
+
+pub fn SettingsUiModel.set_accumulation_ms(mut model: SettingsUiModel, value: u32) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetAccumulationMs(value))
+}
+
+pub fn SettingsUiModel.set_accumulation_text(mut model: SettingsUiModel, text: str) -> SettingsUiOutcome {
+    match settings_ui_parse_accumulation_text(text) {
+        .Ok(value) => model.stage_edit(SettingsEdit.SetAccumulationMs(value))
+        .Err(issue) => settings_ui_reject(mut model, issue)
+    }
+}
+
+pub fn SettingsUiModel.set_theme(mut model: SettingsUiModel, value: ThemeMode) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetTheme(value))
+}
+
+pub fn SettingsUiModel.set_fit_to_window(mut model: SettingsUiModel, value: bool) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetFitToWindow(value))
+}
+
+pub fn SettingsUiModel.set_default_centre_view(mut model: SettingsUiModel, value: CentreView) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetDefaultCentreView(value))
+}
+
+pub fn SettingsUiModel.set_needle_scope_channel(mut model: SettingsUiModel, value: ScopeChannel) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetNeedleScopeChannel(value))
+}
+
+pub fn SettingsUiModel.set_needle_soft_limits(mut model: SettingsUiModel, value: NeedleSoftLimits) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetNeedleSoftLimits(value.clone()))
+}
+
+pub fn SettingsUiModel.set_needle_calibration(
+    mut model: SettingsUiModel,
+    value: Option<NeedleCalibration>,
+) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetNeedleCalibration(value.clone()))
+}
+
+pub fn SettingsUiModel.set_playback_shortcuts(mut model: SettingsUiModel, value: PlaybackShortcuts) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetPlaybackShortcuts(value.clone()))
+}
+
+pub fn SettingsUiModel.stage_shortcut_bindings(
+    mut model: SettingsUiModel,
+    action: PlaybackAction,
+    bindings: Vec<str>,
+) -> SettingsUiOutcome {
+    if !(model.phase is SettingsUiPhase.Open) {
+        return settings_ui_block(mut model, "Finish the close prompt before editing.", .Some(SettingsGroup.Playback))
+    }
+    let shortcuts = model.draft.playback_shortcuts.clone()
+    try {
+        shortcuts.set_bindings(action, bindings)?
+    } catch {
+        err => {
+            let issue = SettingsUiIssue {
+                kind: SettingsUiIssueKind.ValidationFailed
+                field: .Some(SettingsField.PlaybackShortcuts)
+                group: .Some(SettingsGroup.Playback)
+                detail: settings_shortcut_error_detail(err.clone())
+                source: .Some(SettingsError.Shortcut { source: err.clone() })
+                store_failure: .None
+            }
+            return settings_ui_reject(mut model, issue)
+        }
+    }
+    model.stage_edit(SettingsEdit.SetPlaybackShortcuts(shortcuts))
+}
+
+pub fn SettingsUiModel.reset_shortcuts(mut model: SettingsUiModel) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetPlaybackShortcuts(PlaybackShortcuts.new()))
+}
+
+pub fn SettingsUiModel.set_bench_preset(mut model: SettingsUiModel, value: BenchPreset) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetBenchPreset(value.clone()))
+}
+
+pub fn SettingsUiModel.set_wavegen_waveform(mut model: SettingsUiModel, value: WaveformFunction) -> SettingsUiOutcome {
+    let preset = model.draft.bench_preset.clone()
+    preset.wavegen.waveform = value
+    model.stage_edit(SettingsEdit.SetBenchPreset(preset.clone()))
+}
+
+pub fn SettingsUiModel.set_wavegen_sync(mut model: SettingsUiModel, value: bool) -> SettingsUiOutcome {
+    let preset = model.draft.bench_preset.clone()
+    preset.wavegen.sync = value
+    model.stage_edit(SettingsEdit.SetBenchPreset(preset.clone()))
+}
+
+pub fn SettingsUiModel.set_bench_number_text(
+    mut model: SettingsUiModel,
+    field: SettingsUiBenchField,
+    text: str,
+) -> SettingsUiOutcome {
+    if !(model.phase is SettingsUiPhase.Open) {
+        return settings_ui_block(mut model, "Finish the close prompt before editing.", .Some(SettingsGroup.Bench))
+    }
+    let trimmed = text.trim()
+    let parsed_option: Option<f64> = if trimmed.len() == 0u64 {
+        .None
+    } else {
+        try {
+            .Some(std.num.parse_f64(trimmed)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+    }
+    let parsed = match parsed_option {
+        .Some(value) if std.f64.is_finite(value) => value
+        _ => {
+            let settings_field = field.settings_field()
+            let issue = SettingsUiIssue {
+                kind: SettingsUiIssueKind.InvalidNumber
+                field: .Some(settings_field)
+                group: .Some(SettingsGroup.Bench)
+                detail: "Enter a finite number for ${field.key_label()}."
+                source: .None
+                store_failure: .None
+            }
+            return settings_ui_reject(mut model, issue)
+        }
+    }
+    let preset = model.draft.bench_preset.clone()
+    match field {
+        SettingsUiBenchField.FrequencyHz => preset.wavegen.frequency_hz = parsed,
+        SettingsUiBenchField.AmplitudeVpp => preset.wavegen.amplitude_vpp = parsed,
+        SettingsUiBenchField.OffsetV => preset.wavegen.offset_v = parsed,
+        SettingsUiBenchField.PhaseDeg => preset.wavegen.phase_deg = parsed,
+        SettingsUiBenchField.ScopeCh4Scale => preset.scope.ch4_scale_v_per_div = parsed,
+        SettingsUiBenchField.ScopeTimebase => preset.scope.timebase_scale_s_per_div = parsed,
+    }
+    model.stage_edit(SettingsEdit.SetBenchPreset(preset))
+}
+
+pub fn SettingsUiModel.set_scope_preset(mut model: SettingsUiModel, value: ScopePreset) -> SettingsUiOutcome {
+    let preset = model.draft.bench_preset.clone()
+    preset.scope = value.clone()
+    model.stage_edit(SettingsEdit.SetBenchPreset(preset))
+}
+
+pub fn SettingsUiModel.set_auto_setup_bench(mut model: SettingsUiModel, value: bool) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetAutoSetupBench(value))
+}
+
+pub fn SettingsUiModel.set_auto_setup_camera_connect(mut model: SettingsUiModel, value: bool) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetAutoSetupCameraConnect(value))
+}
+
+pub fn SettingsUiModel.set_auto_setup_hot_pixel_calibration(mut model: SettingsUiModel, value: bool) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetAutoSetupHotPixelCalibration(value))
+}
+
+pub fn SettingsUiModel.set_auto_setup_wavegen(mut model: SettingsUiModel, value: bool) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetAutoSetupWavegen(value))
+}
+
+pub fn SettingsUiModel.set_auto_setup_scope(mut model: SettingsUiModel, value: bool) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetAutoSetupScope(value))
+}
+
+pub fn SettingsUiModel.set_darken_bench_displays(mut model: SettingsUiModel, value: bool) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetDarkenBenchDisplays(value))
+}
+
+pub fn SettingsUiModel.set_developer_mode(mut model: SettingsUiModel, value: bool) -> SettingsUiOutcome {
+    model.stage_edit(SettingsEdit.SetDeveloperMode(value))
+}
+
+priv fn settings_ui_after_commit(mut model: SettingsUiModel, revision: u64) {
+    model.revision = revision
+    if model.committed.same_as(model.persisted) {
+        model.save_state = SettingsUiSaveState.Clean
+    } else if model.auto_save {
+        model.save_state = SettingsUiSaveState.AutoSavePending { revision: revision }
+    } else {
+        model.save_state = SettingsUiSaveState.DirtyCommitted { revision: revision }
+    }
+}
+
+pub fn SettingsUiModel.apply_group(mut model: SettingsUiModel, group: SettingsGroup) -> SettingsUiOutcome {
+    if !(model.phase is SettingsUiPhase.Open) {
+        return settings_ui_block(mut model, "Finish the close prompt before applying.", .Some(group))
+    }
+    if !model.draft.group_equal(model.committed, group) {
+        let candidate = model.committed.with_group_from(model.draft, group)
+        try { candidate.validate()? } catch {
+            err => {
+                let issue = settings_ui_issue_from_error(err.clone())
+                return settings_ui_reject(mut model, issue)
+            }
+        }
+        let revision = settings_ui_next_revision(model.revision)
+        model.committed = candidate
+        model.last_issue = .None
+        model.focus_field = .None
+        model.focus_action = .Some(SettingsUiAction.ApplyGroup(group))
+        settings_ui_after_commit(mut model, revision)
+        return SettingsUiOutcome {
+            kind: SettingsUiOutcomeKind.Applied
+            revision: revision
+            group: .Some(group)
+            field: .None
+            issue: .None
+            detail: "Applied ${group.label()} settings.".clone()
+        }
+    }
+    SettingsUiOutcome {
+        kind: SettingsUiOutcomeKind.NoChange
+        revision: model.revision
+        group: .Some(group)
+        field: .None
+        issue: .None
+        detail: "No ${group.label()} changes to apply.".clone()
+    }
+}
+
+pub fn SettingsUiModel.apply_all(mut model: SettingsUiModel) -> SettingsUiOutcome {
+    if !(model.phase is SettingsUiPhase.Open) {
+        return settings_ui_block(mut model, "Finish the close prompt before applying.", .None)
+    }
+    if model.draft.same_as(model.committed) {
+        return SettingsUiOutcome {
+            kind: SettingsUiOutcomeKind.NoChange
+            revision: model.revision
+            group: .None
+            field: .None
+            issue: .None
+            detail: "No changes to apply.".clone()
+        }
+    }
+    let candidate = model.draft.clone()
+    try { candidate.validate()? } catch {
+        err => {
+            let issue = settings_ui_issue_from_error(err.clone())
+            return settings_ui_reject(mut model, issue)
+        }
+    }
+    let revision = settings_ui_next_revision(model.revision)
+    model.committed = candidate
+    model.last_issue = .None
+    model.focus_field = .None
+    model.focus_action = .Some(SettingsUiAction.ApplyAll)
+    settings_ui_after_commit(mut model, revision)
+    SettingsUiOutcome {
+        kind: SettingsUiOutcomeKind.Applied
+        revision: revision
+        group: .None
+        field: .None
+        issue: .None
+        detail: "Applied all settings.".clone()
+    }
+}
+
+pub fn SettingsUiModel.discard_group(mut model: SettingsUiModel, group: SettingsGroup) -> SettingsUiOutcome {
+    if !(model.phase is SettingsUiPhase.Open) {
+        return settings_ui_block(mut model, "Finish the close prompt before discarding.", .Some(group))
+    }
+    if model.draft.group_equal(model.committed, group) {
+        return SettingsUiOutcome {
+            kind: SettingsUiOutcomeKind.NoChange
+            revision: model.revision
+            group: .Some(group)
+            field: .None
+            issue: .None
+            detail: "No ${group.label()} changes to discard.".clone()
+        }
+    }
+    model.draft = model.draft.with_group_from(model.committed, group)
+    model.last_issue = .None
+    model.focus_field = .None
+    model.focus_action = .Some(SettingsUiAction.DiscardGroup(group))
+    SettingsUiOutcome {
+        kind: SettingsUiOutcomeKind.Discarded
+        revision: model.revision
+        group: .Some(group)
+        field: .None
+        issue: .None
+        detail: "Discarded ${group.label()} changes.".clone()
+    }
+}
+
+pub fn SettingsUiModel.discard_all(mut model: SettingsUiModel) -> SettingsUiOutcome {
+    if !(model.phase is SettingsUiPhase.Open) {
+        return settings_ui_block(mut model, "Finish the close prompt before discarding.", .None)
+    }
+    if model.draft.same_as(model.committed) {
+        return SettingsUiOutcome {
+            kind: SettingsUiOutcomeKind.NoChange
+            revision: model.revision
+            group: .None
+            field: .None
+            issue: .None
+            detail: "No staged changes to discard.".clone()
+        }
+    }
+    model.draft = model.committed.clone()
+    model.last_issue = .None
+    model.focus_field = .None
+    model.focus_action = .Some(SettingsUiAction.DiscardAll)
+    SettingsUiOutcome {
+        kind: SettingsUiOutcomeKind.Discarded
+        revision: model.revision
+        group: .None
+        field: .None
+        issue: .None
+        detail: "Discarded all staged changes.".clone()
+    }
+}
+
+pub fn SettingsUiModel.reset_group_defaults(mut model: SettingsUiModel, group: SettingsGroup) -> SettingsUiOutcome {
+    if !(model.phase is SettingsUiPhase.Open) {
+        return settings_ui_block(mut model, "Finish the close prompt before resetting.", .Some(group))
+    }
+    let defaults = Settings.default()
+    model.draft = model.draft.with_group_from(defaults, group)
+    model.last_issue = .None
+    model.focus_field = .None
+    model.focus_action = .Some(SettingsUiAction.ResetGroup(group))
+    SettingsUiOutcome {
+        kind: SettingsUiOutcomeKind.Reset
+        revision: model.revision
+        group: .Some(group)
+        field: .None
+        issue: .None
+        detail: "Staged default ${group.label()} values.".clone()
+    }
+}
+
+pub fn SettingsUiModel.request_save(mut model: SettingsUiModel) -> SettingsUiOutcome {
+    if !(model.phase is SettingsUiPhase.Open) {
+        return settings_ui_block(mut model, "Finish the close prompt before saving.", .None)
+    }
+    if model.save_state is SettingsUiSaveState.Saving { .. } {
+        return settings_ui_block(mut model, "Settings are already saving.", .None)
+    }
+    if model.committed.same_as(model.persisted) {
+        return SettingsUiOutcome {
+            kind: SettingsUiOutcomeKind.NoChange
+            revision: model.revision
+            group: .None
+            field: .None
+            issue: .None
+            detail: "No applied settings need saving.".clone()
+        }
+    }
+    let revision = model.revision
+    model.save_state = SettingsUiSaveState.Saving { revision: revision }
+    model.last_issue = .None
+    model.focus_field = .None
+    model.focus_action = .Some(SettingsUiAction.Save)
+    SettingsUiOutcome {
+        kind: SettingsUiOutcomeKind.SavePending
+        revision: revision
+        group: .None
+        field: .None
+        issue: .None
+        detail: "Saving settings.".clone()
+    }
+}
+
+pub fn SettingsUiModel.confirm_saved(mut model: SettingsUiModel, saved: Settings) -> SettingsUiOutcome {
+    let active_revision = match model.save_state.clone() {
+        SettingsUiSaveState.Saving { revision } => revision,
+        _ => return settings_ui_block(mut model, "No settings save is pending.", .None),
+    }
+    if !saved.same_as(model.committed) {
+        let detail = "Saved settings do not match the applied settings.".clone()
+        let issue = SettingsUiIssue {
+            kind: SettingsUiIssueKind.Conflict
+            field: .None
+            group: .None
+            detail: detail.clone()
+            source: .None
+            store_failure: .None
+        }
+        model.save_state = SettingsUiSaveState.Failed { revision: active_revision, detail: detail.clone() }
+        model.last_issue = .Some(issue.clone())
+        return SettingsUiOutcome {
+            kind: SettingsUiOutcomeKind.SaveFailed
+            revision: active_revision
+            group: .None
+            field: .None
+            issue: .Some(issue)
+            detail: detail
+        }
+    }
+    model.persisted = saved.clone()
+    model.save_state = SettingsUiSaveState.Saved { revision: active_revision }
+    model.last_issue = .None
+    model.focus_field = .None
+    model.focus_action = .Some(SettingsUiAction.Save)
+    SettingsUiOutcome {
+        kind: SettingsUiOutcomeKind.Saved
+        revision: active_revision
+        group: .None
+        field: .None
+        issue: .None
+        detail: "Settings saved.".clone()
+    }
+}
+
+pub fn SettingsUiModel.reject_saved(mut model: SettingsUiModel, detail: str) -> SettingsUiOutcome {
+    let active_revision = match model.save_state.clone() {
+        SettingsUiSaveState.Saving { revision } => revision,
+        _ => return settings_ui_block(mut model, "No settings save is pending.", .None),
+    }
+    let issue = settings_ui_blocked_issue(SettingsUiIssueKind.PersistenceFailed, detail.clone(), .None, .None)
+    model.save_state = SettingsUiSaveState.Failed { revision: active_revision, detail: detail.clone() }
+    model.last_issue = .Some(issue.clone())
+    SettingsUiOutcome {
+        kind: SettingsUiOutcomeKind.SaveFailed
+        revision: active_revision
+        group: .None
+        field: .None
+        issue: .Some(issue)
+        detail: detail.clone()
+    }
+}
+
+pub fn SettingsUiModel.restore_backup(mut model: SettingsUiModel, backup: Settings) -> SettingsUiOutcome {
+    if !(model.phase is SettingsUiPhase.Open) {
+        return settings_ui_block(mut model, "Finish the close prompt before restoring a backup.", .None)
+    }
+    if !model.recovery.backup_available || model.recovery.backup_path.trim().len() == 0u64 {
+        let issue = settings_ui_blocked_issue(
+            SettingsUiIssueKind.OperationBlocked,
+            "No settings backup is available.",
+            .None,
+            .None,
+        )
+        return settings_ui_reject(mut model, issue)
+    }
+    try { backup.validate()? } catch {
+        err => {
+            let issue = settings_ui_issue_from_error(err.clone())
+            return settings_ui_reject(mut model, issue)
+        }
+    }
+    let revision = settings_ui_next_revision(model.revision)
+    model.committed = backup.clone()
+    model.draft = backup.clone()
+    model.persisted = backup.clone()
+    model.recovery.recovered_corrupt = false
+    model.recovery.backup_available = false
+    model.last_issue = .None
+    model.save_state = SettingsUiSaveState.Clean
+    model.focus_field = .None
+    model.focus_action = .Some(SettingsUiAction.OpenRecoveryBackup)
+    SettingsUiOutcome {
+        kind: SettingsUiOutcomeKind.RecoveryRestored
+        revision: revision
+        group: .None
+        field: .None
+        issue: .None
+        detail: "Restored settings from backup.".clone()
+    }
+}
+
+pub fn SettingsUiModel.request_close(mut model: SettingsUiModel) -> SettingsUiOutcome {
+    match model.phase {
+        SettingsUiPhase.Closed => SettingsUiOutcome {
+            kind: SettingsUiOutcomeKind.Closed
+            revision: model.revision
+            group: .None
+            field: .None
+            issue: .None
+            detail: "Settings are already closed.".clone()
+        }
+        SettingsUiPhase.ClosePrompt => {
+            model.phase = SettingsUiPhase.Open
+            model.focus_field = .None
+            model.focus_action = .Some(SettingsUiAction.Close)
+            SettingsUiOutcome {
+                kind: SettingsUiOutcomeKind.ConfirmationDismissed
+                revision: model.revision
+                group: .None
+                field: .None
+                issue: .None
+                detail: "Close cancelled.".clone()
+            }
+        }
+        SettingsUiPhase.Open => {
+            if settings_ui_dirty(model) || settings_ui_committed_unsaved(model) {
+                model.phase = SettingsUiPhase.ClosePrompt
+                model.focus_field = .None
+                model.focus_action = .Some(SettingsUiAction.KeepEditing)
+                return SettingsUiOutcome {
+                    kind: SettingsUiOutcomeKind.ClosePrompt
+                    revision: model.revision
+                    group: .None
+                    field: .None
+                    issue: .None
+                    detail: "Discard unsaved settings changes and close?".clone()
+                }
+            }
+            model.phase = SettingsUiPhase.Closed
+            model.draft = model.committed.clone()
+            model.focus_field = .None
+            model.focus_action = .None
+            SettingsUiOutcome {
+                kind: SettingsUiOutcomeKind.Closed
+                revision: model.revision
+                group: .None
+                field: .None
+                issue: .None
+                detail: "Settings closed.".clone()
+            }
+        }
+    }
+}
+
+pub fn SettingsUiModel.keep_editing(mut model: SettingsUiModel) {
+    model.phase = SettingsUiPhase.Open
+    model.focus_field = .None
+    model.focus_action = .Some(SettingsUiAction.Close)
+}
+
+pub fn SettingsUiModel.confirm_discard_and_close(mut model: SettingsUiModel) {
+    model.phase = SettingsUiPhase.Closed
+    model.draft = model.committed.clone()
+    model.last_issue = .None
+    model.focus_field = .None
+    model.focus_action = .None
+}
+
+pub fn SettingsUiModel.sync_from_settings(mut model: SettingsUiModel, settings: Settings) {
+    model.committed = settings.clone()
+    model.draft = settings.clone()
+    model.persisted = settings.clone()
+    model.revision = settings_ui_next_revision(model.revision)
+    model.phase = SettingsUiPhase.Open
+    model.save_state = SettingsUiSaveState.Clean
+    model.focus_field = .None
+    model.focus_action = .None
+    model.last_issue = .None
+    model.recovery = SettingsUiRecovery {}
+}
+
+pub fn SettingsUiModel.sync_from_load_outcome(
+    mut model: SettingsUiModel,
+    path: str,
+    backup_path: str,
+    outcome: SettingsLoadOutcome,
+) {
+    let settings = outcome.settings.clone()
+    let recovery = settings_ui_recovery_from_load(path.clone(), backup_path, outcome)
+    model.path = path.clone()
+    model.recovery = recovery
+    model.committed = settings.clone()
+    model.draft = settings.clone()
+    model.persisted = settings.clone()
+    model.revision = settings_ui_next_revision(model.revision)
+    model.phase = SettingsUiPhase.Open
+    model.save_state = SettingsUiSaveState.Clean
+    model.focus_field = .None
+    model.focus_action = .None
+    model.last_issue = .None
+}
+
+pub fn SettingsUiModel.recovery_descriptor(
+    model: SettingsUiModel,
+    rem: f32,
+) -> SettingsUiRecoveryDescriptor {
+    settings_ui_recovery_descriptor(model.recovery.clone(), context_ui_metrics(rem))
+}
+
+pub fn SettingsUiModel.committed_settings(model: SettingsUiModel) -> Settings {
+    model.committed.clone()
+}
+
+pub fn SettingsUiModel.draft_settings(model: SettingsUiModel) -> Settings {
+    model.draft.clone()
+}
+
+pub fn settings_ui_sync_interactive(
+    settings: Settings,
+    interactive: InteractiveSettingsState,
+) -> InteractiveSettingsState {
+    let result = interactive.clone()
+    result.sync_from_settings(settings)
+    result
+}
+
+pub fn settings_ui_shortcuts_compact(shortcuts: PlaybackShortcuts) -> str {
+    let out = ""
+    let index = 0u64
+    for action in PLAYBACK_ACTIONS {
+        if index > 0u64 {
+            out.push(";")
+        }
+        out.push(action.config_key())
+        out.push("=")
+        let bindings = shortcuts.bindings(action)
+        let binding_index = 0u64
+        for binding in bindings {
+            if binding_index > 0u64 {
+                out.push(",")
+            }
+            out.push(binding)
+            binding_index += 1u64
+        }
+        index += 1u64
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsUiShortcutStatus { Default, Custom }
+
+pub fn settings_ui_shortcut_status(settings: Settings) -> SettingsUiShortcutStatus {
+    let defaults = Settings.default()
+    if settings.group_equal(defaults, SettingsGroup.Playback) {
+        SettingsUiShortcutStatus.Default
+    } else {
+        SettingsUiShortcutStatus.Custom
+    }
+}
+
+pub fn SettingsUiShortcutStatus.label(status: SettingsUiShortcutStatus) -> str {
+    match status {
+        SettingsUiShortcutStatus.Default => "Default bindings"
+        SettingsUiShortcutStatus.Custom => "Custom bindings"
+    }
+}
+
+pub fn settings_ui_bench_summary(settings: Settings) -> str {
+    let wave = settings.bench_preset.wavegen.clone()
+    let scope = settings.bench_preset.scope.clone()
+    "${wave.waveform.label()} · ${std.text.fmt_f64_fixed(wave.frequency_hz, 2u64)} Hz · ${std.text.fmt_f64_fixed(wave.amplitude_vpp, 2u64)} Vpp · ${std.text.fmt_f64_fixed(wave.offset_v, 2u64)} V · sync ${if wave.sync { "On" } else { "Off" }} · CH4 ${std.text.fmt_f64_fixed(scope.ch4_scale_v_per_div, 2u64)} V/div · ${std.text.fmt_f64_fixed(scope.timebase_scale_s_per_div, 2u64)} s/div".clone()
+}
+
+pub fn settings_ui_interactive_values(settings: Settings) -> InteractiveSettingsValues {
+    let startup_source = match settings.default_source {
+        DefaultSource.Camera => InteractiveStartupSource.Camera
+        DefaultSource.Replay => InteractiveStartupSource.Replay
+    }
+    let startup_window = match settings.window_size {
+        WindowSize.MatchDisplay => InteractiveWindowPreset.Standard
+        WindowSize.Large => InteractiveWindowPreset.Wide
+        WindowSize.Medium => InteractiveWindowPreset.Standard
+        WindowSize.Compact => InteractiveWindowPreset.Compact
+    }
+    let destination = if settings.output_dir == DEFAULT_OUTPUT_DIR {
+        InteractiveDirectorySetting.Default
+    } else {
+        InteractiveDirectorySetting.Configured { path: settings.output_dir.clone() }
+    }
+    let voice_commands = if settings.voice_commands { InteractiveToggle.On } else { InteractiveToggle.Off }
+    let saved_appearance = match settings.theme {
+        ThemeMode.Dark => InteractiveAppearance.Dark
+        ThemeMode.Light => InteractiveAppearance.Light
+        ThemeMode.System => InteractiveAppearance.System
+    }
+    let fit_preview = if settings.fit_to_window { InteractiveToggle.On } else { InteractiveToggle.Off }
+    let default_centre_view = match settings.default_centre_view {
+        CentreView.Events => InteractiveCentreView.Events
+        CentreView.Split => InteractiveCentreView.Split
+        CentreView.Piezo => InteractiveCentreView.Contact
+        CentreView.Needle => InteractiveCentreView.Needle
+    }
+    let needle_channel = match settings.needle_scope_channel {
+        ScopeChannel.One => InteractiveScopeChannel.Ch1
+        ScopeChannel.Two => InteractiveScopeChannel.Ch2
+        ScopeChannel.Three => InteractiveScopeChannel.Ch3
+        ScopeChannel.Four => InteractiveScopeChannel.Ch4
+    }
+    let needle_limits = InteractiveNeedleLimits.Limited {
+        lower_um: (settings.needle_soft_limits.min_mm * 1_000.0f64).to_i64()
+        upper_um: (settings.needle_soft_limits.max_mm * 1_000.0f64).to_i64()
+    }
+    let shortcut_status = settings_ui_shortcut_status(settings)
+    let shortcut_profile = match shortcut_status {
+        SettingsUiShortcutStatus.Default => InteractiveShortcutProfile.Standard
+        SettingsUiShortcutStatus.Custom => InteractiveShortcutProfile.Custom { label: "Custom bindings" }
+    }
+    let auto_bench = if settings.auto_setup_bench { InteractiveToggle.On } else { InteractiveToggle.Off }
+    let auto_camera = if settings.auto_setup_camera_connect { InteractiveToggle.On } else { InteractiveToggle.Off }
+    let precalibrate_hot_pixels = if settings.auto_setup_hot_pixel_calibration { InteractiveToggle.On } else { InteractiveToggle.Off }
+    let darken_displays = if settings.darken_bench_displays { InteractiveToggle.On } else { InteractiveToggle.Off }
+    let wavegen_config = InteractiveConfigSetting.Configured {
+        summary: "Waveform generator: ${settings.bench_preset.wavegen.waveform.label()}, ${std.text.fmt_f64_fixed(settings.bench_preset.wavegen.frequency_hz, 2u64)} Hz, ${std.text.fmt_f64_fixed(settings.bench_preset.wavegen.amplitude_vpp, 2u64)} Vpp".clone()
+    }
+    let scope_config = InteractiveConfigSetting.Configured {
+        summary: "Oscilloscope: CH4 ${std.text.fmt_f64_fixed(settings.bench_preset.scope.ch4_scale_v_per_div, 2u64)} V/div, ${std.text.fmt_f64_fixed(settings.bench_preset.scope.timebase_scale_s_per_div, 2u64)} s/div".clone()
+    }
+    let development_metrics = if settings.developer_mode { InteractiveToggle.On } else { InteractiveToggle.Off }
+    InteractiveSettingsValues {
+        startup_source: startup_source
+        startup_window: startup_window
+        destination: destination
+        voice_commands: voice_commands
+        saved_appearance: saved_appearance
+        fit_preview: fit_preview
+        default_centre_view: default_centre_view
+        needle_channel: needle_channel
+        needle_limits: needle_limits
+        shortcut_profile: shortcut_profile
+        auto_bench: auto_bench
+        auto_camera: auto_camera
+        precalibrate_hot_pixels: precalibrate_hot_pixels
+        darken_displays: darken_displays
+        wavegen_config: wavegen_config
+        scope_config: scope_config
+        development_metrics: development_metrics
+    }
+}
+
+pub fn InteractiveSettingsState.sync_from_settings(mut s: InteractiveSettingsState, settings: Settings) {
+    let values = settings_ui_interactive_values(settings)
+    s.set_values(values)
+}
+
+@derive(Eq, Show)
+pub enum SettingsUiSyncError {
+    UnsupportedStartupSource
+    UnsupportedNeedleLimits
+    UnsupportedShortcutProfile
+    InvalidSettings { source: SettingsError }
+}
+
+pub fn SettingsUiSyncError.label(error: SettingsUiSyncError) -> str {
+    match error {
+        SettingsUiSyncError.UnsupportedStartupSource => "The startup source is not supported by saved settings."
+        SettingsUiSyncError.UnsupportedNeedleLimits => "Unrestricted needle limits are not supported by saved settings."
+        SettingsUiSyncError.UnsupportedShortcutProfile => "Custom shortcut profiles must be saved through playback bindings."
+        SettingsUiSyncError.InvalidSettings { source } => settings_error_detail(source)
+    }
+}
+
+priv fn settings_ui_toggle_value(toggle: InteractiveToggle) -> Option<bool> {
+    match toggle {
+        InteractiveToggle.On => .Some(true)
+        InteractiveToggle.Off => .Some(false)
+        InteractiveToggle.Unknown => .None
+    }
+}
+
+pub fn settings_ui_settings_with_interactive_values(
+    base: Settings,
+    values: InteractiveSettingsValues,
+) -> Result<Settings, SettingsUiSyncError> {
+    let candidate = base.clone()
+    match values.startup_source {
+        InteractiveStartupSource.Unknown => ()
+        InteractiveStartupSource.Camera => candidate.default_source = DefaultSource.Camera,
+        InteractiveStartupSource.Replay => candidate.default_source = DefaultSource.Replay,
+        InteractiveStartupSource.Synthetic => return .Err(SettingsUiSyncError.UnsupportedStartupSource),
+    }
+    match values.startup_window {
+        InteractiveWindowPreset.Unknown => ()
+        InteractiveWindowPreset.Standard => candidate.window_size = WindowSize.MatchDisplay,
+        InteractiveWindowPreset.Compact => candidate.window_size = WindowSize.Compact,
+        InteractiveWindowPreset.Wide => candidate.window_size = WindowSize.Large,
+    }
+    match values.destination.clone() {
+        InteractiveDirectorySetting.Unknown => ()
+        InteractiveDirectorySetting.Default => candidate.output_dir = DEFAULT_OUTPUT_DIR,
+        InteractiveDirectorySetting.Configured { path } => candidate.output_dir = path.clone(),
+    }
+    match settings_ui_toggle_value(values.voice_commands) {
+        .Some(value) => candidate.voice_commands = value
+        .None => ()
+    }
+    match values.saved_appearance {
+        InteractiveAppearance.Unknown => ()
+        InteractiveAppearance.System => candidate.theme = ThemeMode.System
+        InteractiveAppearance.Dark => candidate.theme = ThemeMode.Dark
+        InteractiveAppearance.Light => candidate.theme = ThemeMode.Light
+    }
+    match settings_ui_toggle_value(values.fit_preview) {
+        .Some(value) => candidate.fit_to_window = value
+        .None => ()
+    }
+    match values.default_centre_view {
+        InteractiveCentreView.Unknown => ()
+        InteractiveCentreView.Events => candidate.default_centre_view = CentreView.Events
+        InteractiveCentreView.Split => candidate.default_centre_view = CentreView.Split
+        InteractiveCentreView.Contact => candidate.default_centre_view = CentreView.Piezo
+        InteractiveCentreView.Needle => candidate.default_centre_view = CentreView.Needle
+    }
+    match values.needle_channel {
+        InteractiveScopeChannel.Unknown => ()
+        InteractiveScopeChannel.Ch1 => candidate.needle_scope_channel = ScopeChannel.One
+        InteractiveScopeChannel.Ch2 => candidate.needle_scope_channel = ScopeChannel.Two
+        InteractiveScopeChannel.Ch3 => candidate.needle_scope_channel = ScopeChannel.Three
+        InteractiveScopeChannel.Ch4 => candidate.needle_scope_channel = ScopeChannel.Four
+    }
+    match values.needle_limits {
+        InteractiveNeedleLimits.Unknown => ()
+        InteractiveNeedleLimits.Unrestricted => return .Err(SettingsUiSyncError.UnsupportedNeedleLimits),
+        InteractiveNeedleLimits.Limited { lower_um, upper_um } => {
+            candidate.needle_soft_limits = NeedleSoftLimits {
+                min_mm: lower_um.to_f64() / 1_000.0f64
+                max_mm: upper_um.to_f64() / 1_000.0f64
+            }
+        }
+    }
+    match values.shortcut_profile.clone() {
+        InteractiveShortcutProfile.Unknown => ()
+        InteractiveShortcutProfile.Standard => candidate.playback_shortcuts = PlaybackShortcuts.new(),
+        InteractiveShortcutProfile.Custom { .. } => return .Err(SettingsUiSyncError.UnsupportedShortcutProfile),
+    }
+    match settings_ui_toggle_value(values.auto_bench) {
+        .Some(value) => candidate.auto_setup_bench = value
+        .None => ()
+    }
+    match settings_ui_toggle_value(values.auto_camera) {
+        .Some(value) => candidate.auto_setup_camera_connect = value
+        .None => ()
+    }
+    match settings_ui_toggle_value(values.precalibrate_hot_pixels) {
+        .Some(value) => candidate.auto_setup_hot_pixel_calibration = value
+        .None => ()
+    }
+    match settings_ui_toggle_value(values.darken_displays) {
+        .Some(value) => candidate.darken_bench_displays = value
+        .None => ()
+    }
+    match settings_ui_toggle_value(values.development_metrics) {
+        .Some(value) => candidate.developer_mode = value
+        .None => ()
+    }
+    try { candidate.validate()? } catch {
+        source => return .Err(SettingsUiSyncError.InvalidSettings { source: source.clone() })
+    }
+    .Ok(candidate)
+}
+
+@derive(Eq, Show)
+pub struct SettingsUiControlDescriptor {
+    pub key: str
+    pub label: str
+    pub role: ContextUiControlRole
+    pub state: ContextUiControlState
+    pub focus_key: str
+    pub description: str
+    pub action: SettingsUiAction
+    pub min_target_height_pts: f32
+    pub min_target_width_pts: f32
+}
+
+@derive(Eq, Show)
+pub struct SettingsUiRow {
+    pub key: str
+    pub label: str
+    pub value: str
+    pub detail: str
+    pub tone: ContextUiTone
+    pub modified: bool
+    pub control: Option<SettingsUiControlDescriptor>
+}
+
+@derive(Eq, Show)
+pub struct SettingsUiSection {
+    pub key: str
+    pub group: Option<SettingsGroup>
+    pub title: str
+    pub detail: str
+    pub rows: Vec<SettingsUiRow>
+}
+
+@derive(Eq, Show)
+pub struct SettingsUiNotice {
+    pub key: str
+    pub severity: ContextUiNoticeSeverity
+    pub title: str
+    pub detail: str
+    pub actions: Vec<SettingsUiControlDescriptor>
+}
+
+@derive(Eq, Show)
+pub struct SettingsUiOutline {
+    pub title: str
+    pub subtitle: str
+    pub focus_key: str
+    pub phase: SettingsUiPhase
+    pub dirty_groups: Vec<SettingsGroup>
+    pub auto_save: SettingsUiAutoSaveStatus
+    pub metrics: ContextUiMetrics
+    pub sections: Vec<SettingsUiSection>
+    pub notices: Vec<SettingsUiNotice>
+}
+
+@derive(Eq, Show)
+pub struct SettingsUiRecoveryDescriptor {
+    pub title: str
+    pub summary: str
+    pub details: str
+    pub backup: SettingsUiControlDescriptor
+    pub reset: SettingsUiControlDescriptor
+    pub detail_action: SettingsUiControlDescriptor
+}
+
+pub fn settings_ui_control(
+    metrics: ContextUiMetrics,
+    key: str,
+    label: str,
+    role: ContextUiControlRole,
+    state: ContextUiControlState,
+    description: str,
+    action: SettingsUiAction,
+) -> SettingsUiControlDescriptor {
+    SettingsUiControlDescriptor {
+        key: key.clone()
+        label: label.clone()
+        role: role
+        state: state
+        focus_key: action.key()
+        description: description.clone()
+        action: action
+        min_target_height_pts: metrics.min_target_height_pts
+        min_target_width_pts: metrics.min_target_width_pts
+    }
+}
+
+pub fn settings_ui_recovery_descriptor(
+    recovery: SettingsUiRecovery,
+    metrics: ContextUiMetrics,
+) -> SettingsUiRecoveryDescriptor {
+    let backup_state: ContextUiControlState = if recovery.backup_available && recovery.backup_path.trim().len() > 0u64 {
+        ContextUiControlState.Enabled
+    } else {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoBackupAvailable)
+    }
+    let details_text = SettingsUiRecovery.details_text(recovery.clone())
+    let detail_state: ContextUiControlState = if details_text.trim().len() > 0u64 {
+        ContextUiControlState.Enabled
+    } else {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoDetailsAvailable)
+    }
+    let backup = settings_ui_control(
+        metrics,
+        "settings-recovery-backup",
+        "Restore backup",
+        ContextUiControlRole.Button,
+        backup_state,
+        if recovery.backup_available {
+            "Load the settings backup at ${recovery.backup_path}."
+        } else {
+            "No settings backup is available."
+        },
+        SettingsUiAction.OpenRecoveryBackup,
+    )
+    let reset = settings_ui_control(
+        metrics,
+        "settings-recovery-reset",
+        "Reset to defaults",
+        ContextUiControlRole.Button,
+        ContextUiControlState.Enabled,
+        "Stage application default settings.",
+        SettingsUiAction.ResetDefaults,
+    )
+    let detail_action = settings_ui_control(
+        metrics,
+        "settings-recovery-details",
+        "Details",
+        ContextUiControlRole.Button,
+        detail_state,
+        "Show settings recovery details.",
+        SettingsUiAction.OpenErrorDetails,
+    )
+    let title: str = if recovery.recovered_corrupt {
+        "Settings recovered".clone()
+    } else if recovery.issue_count > 0u64 {
+        "Settings loaded with warnings".clone()
+    } else if recovery.backup_available {
+        "Settings backup available".clone()
+    } else {
+        "Settings status".clone()
+    }
+    SettingsUiRecoveryDescriptor {
+        title: title
+        summary: SettingsUiRecovery.summary(recovery)
+        details: details_text
+        backup: backup
+        reset: reset
+        detail_action: detail_action
+    }
+}
+
+priv fn settings_ui_field_bool(settings: Settings, field: SettingsField) -> Option<bool> {
+    match field {
+        SettingsField.VoiceCommands => .Some(settings.voice_commands)
+        SettingsField.FitToWindow => .Some(settings.fit_to_window)
+        SettingsField.WavegenSync => .Some(settings.bench_preset.wavegen.sync)
+        SettingsField.AutoSetupBench => .Some(settings.auto_setup_bench)
+        SettingsField.AutoSetupCameraConnect => .Some(settings.auto_setup_camera_connect)
+        SettingsField.AutoSetupHotPixelCalibration => .Some(settings.auto_setup_hot_pixel_calibration)
+        SettingsField.AutoSetupWavegen => .Some(settings.auto_setup_wavegen)
+        SettingsField.AutoSetupScope => .Some(settings.auto_setup_scope)
+        SettingsField.DarkenBenchDisplays => .Some(settings.darken_bench_displays)
+        SettingsField.DeveloperMode => .Some(settings.developer_mode)
+        _ => .None,
+    }
+}
+
+priv fn settings_ui_field_state(
+    model: SettingsUiModel,
+    field: SettingsField,
+) -> ContextUiControlState {
+    if model.phase is SettingsUiPhase.ClosePrompt {
+        return ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+    }
+    if model.phase is SettingsUiPhase.Closed {
+        return ContextUiControlState.Disabled(ContextUiDisabledReason.EditorClosed)
+    }
+    match settings_ui_field_kind(field) {
+        SettingsUiFieldKind.Toggle => match settings_ui_field_bool(model.draft, field) {
+            .Some(true) => ContextUiControlState.On
+            .Some(false) => ContextUiControlState.Off
+            .None => ContextUiControlState.Enabled
+        }
+        SettingsUiFieldKind.Choice => ContextUiControlState.Selected
+        SettingsUiFieldKind.Text
+        | SettingsUiFieldKind.Numeric
+        | SettingsUiFieldKind.ReadOnly => ContextUiControlState.Enabled,
+    }
+}
+
+priv fn settings_ui_field_detail(model: SettingsUiModel, field: SettingsField) -> str {
+    let issue_opt: Option<SettingsUiIssue> = match model.last_issue.clone() {
+        Option.Some(issue) => match issue.field {
+            Option.Some(issue_field) if issue_field == field => Option.Some(issue)
+            _ => Option.None
+        }
+        Option.None => Option.None
+    }
+    match issue_opt {
+        .Some(issue) => issue.detail
+        .None => {
+            let base = field.description()
+            if field is SettingsField.AccumulationMs {
+                "${base} Allowed range: ${MIN_ACCUMULATION_MS} to ${MAX_ACCUMULATION_MS} ms."
+            } else {
+                base
+            }
+        }
+    }
+}
+
+priv fn settings_ui_field_row(
+    model: SettingsUiModel,
+    field: SettingsField,
+    metrics: ContextUiMetrics,
+) -> SettingsUiRow {
+    let modified = settings_field_value(model.draft, field) != settings_field_value(model.committed, field)
+    let field_issue = match model.last_issue.clone() {
+        .Some(issue) => match issue.field {
+            .Some(issue_field) if issue_field == field => true
+            _ => false
+        }
+        .None => false
+    }
+    let kind = settings_ui_field_kind(field)
+    let role = match kind {
+        SettingsUiFieldKind.Toggle => ContextUiControlRole.Toggle
+        SettingsUiFieldKind.Choice => ContextUiControlRole.Choice
+        SettingsUiFieldKind.Text | SettingsUiFieldKind.Numeric => ContextUiControlRole.TextInput
+        SettingsUiFieldKind.ReadOnly => ContextUiControlRole.ReadOnlyValue
+    }
+    let state = settings_ui_field_state(model, field)
+    let description = settings_ui_field_detail(model, field)
+    let key = "settings.field.${field.key()}"
+    let action = SettingsUiAction.EditField(field)
+    let control = settings_ui_control(
+        metrics,
+        key.clone(),
+        field.label(),
+        role,
+        state,
+        description.clone(),
+        action,
+    )
+    let value = settings_field_value(model.draft, field)
+    let tone = if field_issue {
+        ContextUiTone.Error
+    } else if modified {
+        ContextUiTone.Status
+    } else {
+        ContextUiTone.Neutral
+    }
+    SettingsUiRow {
+        key: key
+        label: field.label()
+        value: value
+        detail: description
+        tone: tone
+        modified: modified
+        control: .Some(control)
+    }
+}
+
+priv fn settings_ui_action_row(
+    metrics: ContextUiMetrics,
+    key: str,
+    label: str,
+    state: ContextUiControlState,
+    description: str,
+    action: SettingsUiAction,
+) -> SettingsUiRow {
+    let control = settings_ui_control(
+        metrics,
+        key.clone(),
+        label.clone(),
+        ContextUiControlRole.Button,
+        state,
+        description.clone(),
+        action,
+    )
+    SettingsUiRow {
+        key: key.clone()
+        label: label.clone()
+        value: state.label()
+        detail: description.clone()
+        tone: if state.is_disabled() { ContextUiTone.Status } else { ContextUiTone.Neutral }
+        modified: false
+        control: .Some(control)
+    }
+}
+
+priv fn settings_ui_readonly_row(key: str, label: str, value: str, detail: str, tone: ContextUiTone) -> SettingsUiRow {
+    SettingsUiRow {
+        key: key.clone()
+        label: label.clone()
+        value: value.clone()
+        detail: detail.clone()
+        tone: tone
+        modified: false
+        control: .None
+    }
+}
+
+priv fn settings_ui_section(
+    key: str,
+    group: Option<SettingsGroup>,
+    title: str,
+    detail: str,
+    rows: Vec<SettingsUiRow>,
+) -> SettingsUiSection {
+    SettingsUiSection {
+        key: key.clone()
+        group: group
+        title: title.clone()
+        detail: detail.clone()
+        rows: rows.clone()
+    }
+}
+
+priv fn settings_ui_action_state_open(model: SettingsUiModel) -> bool {
+    model.phase is SettingsUiPhase.Open
+}
+
+priv fn settings_ui_group_action_state(
+    model: SettingsUiModel,
+    group: SettingsGroup,
+    enabled: bool,
+) -> ContextUiControlState {
+    if model.phase is SettingsUiPhase.ClosePrompt {
+        return ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+    }
+    if model.phase is SettingsUiPhase.Closed {
+        return ContextUiControlState.Disabled(ContextUiDisabledReason.EditorClosed)
+    }
+    if !enabled {
+        return ContextUiControlState.Disabled(ContextUiDisabledReason.NoPendingChanges)
+    }
+    ContextUiControlState.Enabled
+}
+
+pub fn settings_ui_outline(model: SettingsUiModel, rem: f32) -> SettingsUiOutline {
+    let metrics = context_ui_metrics(rem)
+    let dirty_groups = settings_ui_dirty_groups(model)
+    let sections: Vec<SettingsUiSection> = []
+
+    let startup_rows: Vec<SettingsUiRow> = [
+        settings_ui_field_row(model, SettingsField.DefaultSource, metrics),
+        settings_ui_field_row(model, SettingsField.WindowSize, metrics),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-apply-startup",
+            "Apply Startup",
+            settings_ui_group_action_state(model, SettingsGroup.Startup, settings_ui_group_dirty(model, SettingsGroup.Startup)),
+            "Apply startup source and window changes.",
+            SettingsUiAction.ApplyGroup(SettingsGroup.Startup),
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-discard-startup",
+            "Discard Startup",
+            settings_ui_group_action_state(model, SettingsGroup.Startup, settings_ui_group_dirty(model, SettingsGroup.Startup)),
+            "Discard startup changes.",
+            SettingsUiAction.DiscardGroup(SettingsGroup.Startup),
+        ),
+    ]
+    sections.push(settings_ui_section(
+        "settings-startup",
+        .Some(SettingsGroup.Startup),
+        "Startup",
+        "Source and window used on launch.",
+        startup_rows,
+    ))
+
+    let destination = model.draft.output_dir.clone()
+    let destination_trimmed = destination.trim()
+    let copy_state: ContextUiControlState = if model.phase is SettingsUiPhase.ClosePrompt {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+    } else if model.phase is SettingsUiPhase.Closed {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.EditorClosed)
+    } else if destination_trimmed.len() == 0u64 {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoDestinationPath)
+    } else {
+        ContextUiControlState.Enabled
+    }
+    let folder_state: ContextUiControlState = if model.phase is SettingsUiPhase.ClosePrompt {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+    } else if model.phase is SettingsUiPhase.Closed {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.EditorClosed)
+    } else {
+        ContextUiControlState.Enabled
+    }
+    let recording_rows: Vec<SettingsUiRow> = [
+        settings_ui_field_row(model, SettingsField.OutputDir, metrics),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-choose-destination",
+            "Choose folder",
+            folder_state,
+            "Choose the destination folder for recordings.",
+            SettingsUiAction.ChooseDestinationFolder,
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-copy-destination",
+            "Copy path",
+            copy_state,
+            "Copy the destination folder path.",
+            SettingsUiAction.CopyDestinationPath,
+        ),
+        settings_ui_field_row(model, SettingsField.VoiceCommands, metrics),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-apply-recordings",
+            "Apply Recordings",
+            settings_ui_group_action_state(model, SettingsGroup.Recordings, settings_ui_group_dirty(model, SettingsGroup.Recordings)),
+            "Apply destination and voice command changes.",
+            SettingsUiAction.ApplyGroup(SettingsGroup.Recordings),
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-discard-recordings",
+            "Discard Recordings",
+            settings_ui_group_action_state(model, SettingsGroup.Recordings, settings_ui_group_dirty(model, SettingsGroup.Recordings)),
+            "Discard recording changes.",
+            SettingsUiAction.DiscardGroup(SettingsGroup.Recordings),
+        ),
+    ]
+    sections.push(settings_ui_section(
+        "settings-recordings",
+        .Some(SettingsGroup.Recordings),
+        "Recordings",
+        "Destination folder and voice command preference.",
+        recording_rows,
+    ))
+
+    let preview_rows: Vec<SettingsUiRow> = [
+        settings_ui_field_row(model, SettingsField.Theme, metrics),
+        settings_ui_field_row(model, SettingsField.AccumulationMs, metrics),
+        settings_ui_field_row(model, SettingsField.FitToWindow, metrics),
+        settings_ui_field_row(model, SettingsField.DefaultCentreView, metrics),
+        settings_ui_field_row(model, SettingsField.NeedleScopeChannel, metrics),
+        settings_ui_field_row(model, SettingsField.NeedleSoftLimits, metrics),
+        settings_ui_field_row(model, SettingsField.NeedleCalibration, metrics),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-apply-preview",
+            "Apply Preview",
+            settings_ui_group_action_state(model, SettingsGroup.Preview, settings_ui_group_dirty(model, SettingsGroup.Preview)),
+            "Apply appearance, preview and needle changes.",
+            SettingsUiAction.ApplyGroup(SettingsGroup.Preview),
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-discard-preview",
+            "Discard Preview",
+            settings_ui_group_action_state(model, SettingsGroup.Preview, settings_ui_group_dirty(model, SettingsGroup.Preview)),
+            "Discard preview changes.",
+            SettingsUiAction.DiscardGroup(SettingsGroup.Preview),
+        ),
+    ]
+    sections.push(settings_ui_section(
+        "settings-preview",
+        .Some(SettingsGroup.Preview),
+        "Preview",
+        "Appearance, accumulation window, fit, default centre view and needle.",
+        preview_rows,
+    ))
+
+    let shortcuts_dirty = settings_ui_group_dirty(model, SettingsGroup.Playback)
+    let shortcut_status = settings_ui_shortcut_status(model.draft)
+    let reset_shortcuts_enabled = match shortcut_status {
+        SettingsUiShortcutStatus.Custom => true
+        SettingsUiShortcutStatus.Default => false,
+    }
+    let shortcuts_edit_state: ContextUiControlState = if !settings_ui_action_state_open(model) {
+        if model.phase is SettingsUiPhase.ClosePrompt {
+            ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+        } else {
+            ContextUiControlState.Disabled(ContextUiDisabledReason.EditorClosed)
+        }
+    } else {
+        ContextUiControlState.Enabled
+    }
+    let playback_rows: Vec<SettingsUiRow> = [
+        settings_ui_readonly_row(
+            "settings-shortcuts-summary",
+            "Bindings",
+            settings_ui_shortcuts_compact(model.draft.playback_shortcuts.clone()),
+            "Configured playback keyboard bindings.",
+            if shortcuts_dirty { ContextUiTone.Status } else { ContextUiTone.Neutral },
+        ),
+        settings_ui_readonly_row(
+            "settings-shortcuts-status",
+            "Shortcut status",
+            shortcut_status.label(),
+            "Reset restores the default playback bindings.",
+            if shortcut_status is SettingsUiShortcutStatus.Custom { ContextUiTone.Status } else { ContextUiTone.Neutral },
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-edit-shortcuts",
+            "Edit playback shortcuts",
+            shortcuts_edit_state,
+            "Edit playback shortcut bindings.",
+            SettingsUiAction.EditShortcuts,
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-reset-shortcuts",
+            "Reset shortcuts",
+            settings_ui_group_action_state(model, SettingsGroup.Playback, reset_shortcuts_enabled),
+            "Restore default playback bindings.",
+            SettingsUiAction.ResetShortcuts,
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-apply-playback",
+            "Apply Playback shortcuts",
+            settings_ui_group_action_state(model, SettingsGroup.Playback, shortcuts_dirty),
+            "Apply playback shortcut bindings.",
+            SettingsUiAction.ApplyGroup(SettingsGroup.Playback),
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-discard-playback",
+            "Discard Playback shortcuts",
+            settings_ui_group_action_state(model, SettingsGroup.Playback, shortcuts_dirty),
+            "Discard playback shortcut changes.",
+            SettingsUiAction.DiscardGroup(SettingsGroup.Playback),
+        ),
+    ]
+    sections.push(settings_ui_section(
+        "settings-playback",
+        .Some(SettingsGroup.Playback),
+        "Playback shortcuts",
+        "Playback keyboard binding editor and reset status.",
+        playback_rows,
+    ))
+
+    let bench_rows: Vec<SettingsUiRow> = [
+        settings_ui_field_row(model, SettingsField.AutoSetupBench, metrics),
+        settings_ui_field_row(model, SettingsField.AutoSetupCameraConnect, metrics),
+        settings_ui_field_row(model, SettingsField.AutoSetupHotPixelCalibration, metrics),
+        settings_ui_field_row(model, SettingsField.AutoSetupWavegen, metrics),
+        settings_ui_field_row(model, SettingsField.AutoSetupScope, metrics),
+        settings_ui_field_row(model, SettingsField.DarkenBenchDisplays, metrics),
+        settings_ui_field_row(model, SettingsField.WavegenWaveform, metrics),
+        settings_ui_field_row(model, SettingsField.WavegenFrequency, metrics),
+        settings_ui_field_row(model, SettingsField.WavegenAmplitude, metrics),
+        settings_ui_field_row(model, SettingsField.WavegenOffset, metrics),
+        settings_ui_field_row(model, SettingsField.WavegenPhase, metrics),
+        settings_ui_field_row(model, SettingsField.WavegenSync, metrics),
+        settings_ui_field_row(model, SettingsField.ScopeCh4Scale, metrics),
+        settings_ui_field_row(model, SettingsField.ScopeTimebase, metrics),
+        settings_ui_readonly_row(
+            "settings-bench-summary",
+            "Preset summary",
+            settings_ui_bench_summary(model.draft),
+            "Operator declaration. Hardware is configured only when applied from the bench.",
+            ContextUiTone.Neutral,
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-configure-wavegen",
+            "Configure waveform generator",
+            shortcuts_edit_state,
+            "Open the waveform generator preset editor.",
+            SettingsUiAction.ConfigureWavegen,
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-configure-scope",
+            "Configure oscilloscope",
+            shortcuts_edit_state,
+            "Open the oscilloscope preset editor.",
+            SettingsUiAction.ConfigureScope,
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-apply-bench",
+            "Apply Bench instruments",
+            settings_ui_group_action_state(model, SettingsGroup.Bench, settings_ui_group_dirty(model, SettingsGroup.Bench)),
+            "Apply bench toggles and preset values.",
+            SettingsUiAction.ApplyGroup(SettingsGroup.Bench),
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-discard-bench",
+            "Discard Bench instruments",
+            settings_ui_group_action_state(model, SettingsGroup.Bench, settings_ui_group_dirty(model, SettingsGroup.Bench)),
+            "Discard bench changes.",
+            SettingsUiAction.DiscardGroup(SettingsGroup.Bench),
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-reset-bench",
+            "Reset Bench instruments to defaults",
+            settings_ui_group_action_state(model, SettingsGroup.Bench, true),
+            "Stage default bench toggles and preset values.",
+            SettingsUiAction.ResetGroup(SettingsGroup.Bench),
+        ),
+    ]
+    sections.push(settings_ui_section(
+        "settings-bench",
+        .Some(SettingsGroup.Bench),
+        "Bench instruments",
+        "Auto-setup toggles, waveform generator and oscilloscope preset inputs.",
+        bench_rows,
+    ))
+
+    let developer_rows: Vec<SettingsUiRow> = [
+        settings_ui_field_row(model, SettingsField.DeveloperMode, metrics),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-apply-developer",
+            "Apply Developer",
+            settings_ui_group_action_state(model, SettingsGroup.Developer, settings_ui_group_dirty(model, SettingsGroup.Developer)),
+            "Apply developer metrics preference.",
+            SettingsUiAction.ApplyGroup(SettingsGroup.Developer),
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-discard-developer",
+            "Discard Developer",
+            settings_ui_group_action_state(model, SettingsGroup.Developer, settings_ui_group_dirty(model, SettingsGroup.Developer)),
+            "Discard developer preference changes.",
+            SettingsUiAction.DiscardGroup(SettingsGroup.Developer),
+        ),
+    ]
+    sections.push(settings_ui_section(
+        "settings-developer",
+        .Some(SettingsGroup.Developer),
+        "Developer",
+        "Developer metrics visibility.",
+        developer_rows,
+    ))
+
+    let auto_status = settings_ui_auto_save_status(model)
+    let actions_rows: Vec<SettingsUiRow> = [
+        settings_ui_readonly_row(
+            "settings-state-revision",
+            "Revision",
+            "${model.revision}",
+            "Applied settings revision.",
+            ContextUiTone.Status,
+        ),
+        settings_ui_readonly_row(
+            "settings-state-save",
+            "Save status",
+            SettingsUiSaveState.label(model.save_state.clone()),
+            "Applied settings persistence state.",
+            SettingsUiSaveState.tone(model.save_state.clone()),
+        ),
+        settings_ui_readonly_row(
+            "settings-state-auto-save",
+            "Auto-save status",
+            auto_status.label(),
+            "Auto-save persists applied settings after changes.",
+            auto_status.tone(),
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-apply-all",
+            "Apply all settings",
+            settings_ui_group_action_state(model, SettingsGroup.Startup, settings_ui_dirty(model)),
+            "Apply all staged settings.",
+            SettingsUiAction.ApplyAll,
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-discard-all",
+            "Discard all changes",
+            settings_ui_group_action_state(model, SettingsGroup.Startup, settings_ui_dirty(model)),
+            "Discard all staged settings.",
+            SettingsUiAction.DiscardAll,
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-save",
+            "Save settings",
+            if model.phase is SettingsUiPhase.ClosePrompt {
+                ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+            } else if model.phase is SettingsUiPhase.Closed {
+                ContextUiControlState.Disabled(ContextUiDisabledReason.EditorClosed)
+            } else if model.save_state is SettingsUiSaveState.Saving { .. } {
+                ContextUiControlState.Disabled(ContextUiDisabledReason.TransactionPending)
+            } else if !settings_ui_committed_unsaved(model) {
+                ContextUiControlState.Disabled(ContextUiDisabledReason.NoPendingChanges)
+            } else {
+                ContextUiControlState.Enabled
+            },
+            "Save applied settings.",
+            SettingsUiAction.Save,
+        ),
+        settings_ui_action_row(
+            metrics,
+            "settings-action-close",
+            "Close settings",
+            if model.phase is SettingsUiPhase.ClosePrompt {
+                ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+            } else if model.phase is SettingsUiPhase.Closed {
+                ContextUiControlState.Disabled(ContextUiDisabledReason.EditorClosed)
+            } else {
+                ContextUiControlState.Enabled
+            },
+            "Close settings.",
+            SettingsUiAction.Close,
+        ),
+    ]
+    sections.push(settings_ui_section(
+        "settings-actions",
+        .None,
+        "Actions and status",
+        "Apply, discard, auto-save and close.",
+        actions_rows,
+    ))
+
+    let notices: Vec<SettingsUiNotice> = []
+    if model.phase is SettingsUiPhase.ClosePrompt {
+        let keep = settings_ui_control(
+            metrics,
+            "settings-notice-keep-editing",
+            "Keep Editing",
+            ContextUiControlRole.Button,
+            ContextUiControlState.Enabled,
+            "Return to the settings editor.",
+            SettingsUiAction.KeepEditing,
+        )
+        let discard = settings_ui_control(
+            metrics,
+            "settings-notice-discard-close",
+            "Discard",
+            ContextUiControlRole.Button,
+            ContextUiControlState.Enabled,
+            "Close without saving staged changes.",
+            SettingsUiAction.DiscardAndClose,
+        )
+        let actions: Vec<SettingsUiControlDescriptor> = [keep, discard]
+        notices.push(SettingsUiNotice {
+            key: "settings-unsaved-close".clone()
+            severity: ContextUiNoticeSeverity.Advisory
+            title: "Unsaved settings changes".clone()
+            detail: "Discard unsaved changes and close Settings?".clone()
+            actions: actions
+        })
+    }
+    match model.last_issue.clone() {
+        .Some(issue) => {
+            let actions: Vec<SettingsUiControlDescriptor> = []
+            if issue.kind is SettingsUiIssueKind.PersistenceFailed
+                || issue.kind is SettingsUiIssueKind.StoreFailed
+                || (model.save_state is SettingsUiSaveState.Failed { .. })
+            {
+                actions.push(settings_ui_control(
+                    metrics,
+                    "settings-notice-retry-save",
+                    "Retry save",
+                    ContextUiControlRole.Button,
+                    ContextUiControlState.Enabled,
+                    "Try saving settings again.",
+                    SettingsUiAction.RetrySave,
+                ))
+            }
+            let recovery_descriptor = settings_ui_recovery_descriptor(model.recovery.clone(), metrics)
+            if recovery_descriptor.detail_action.state.is_disabled() == false {
+                actions.push(recovery_descriptor.detail_action)
+            }
+            actions.push(settings_ui_control(
+                metrics,
+                "settings-notice-dismiss",
+                "Dismiss",
+                ContextUiControlRole.Button,
+                ContextUiControlState.Enabled,
+                "Dismiss this notice.",
+                SettingsUiAction.DismissNotice,
+            ))
+            notices.push(SettingsUiNotice {
+                key: "settings-error".clone()
+                severity: ContextUiNoticeSeverity.Error
+                title: "Settings change not applied".clone()
+                detail: issue.detail.clone()
+                actions: actions
+            })
+        }
+        .None => ()
+    }
+    if model.recovery.recovered_corrupt || model.recovery.issue_count > 0u64 || model.recovery.backup_available {
+        let descriptor = settings_ui_recovery_descriptor(model.recovery.clone(), metrics)
+        let actions: Vec<SettingsUiControlDescriptor> = [descriptor.backup.clone(), descriptor.reset.clone(), descriptor.detail_action.clone()]
+        notices.push(SettingsUiNotice {
+            key: "settings-recovery".clone()
+            severity: if model.recovery.recovered_corrupt { ContextUiNoticeSeverity.Advisory } else { ContextUiNoticeSeverity.Status }
+            title: descriptor.title.clone()
+            detail: descriptor.summary.clone()
+            actions: actions
+        })
+    }
+    if model.phase is SettingsUiPhase.Open && model.save_state is SettingsUiSaveState.Failed { .. } && model.last_issue.is_none() {
+        let retry = settings_ui_control(
+            metrics,
+            "settings-notice-retry-save",
+            "Retry save",
+            ContextUiControlRole.Button,
+            ContextUiControlState.Enabled,
+            "Try saving settings again.",
+            SettingsUiAction.RetrySave,
+        )
+        let actions: Vec<SettingsUiControlDescriptor> = [retry]
+        notices.push(SettingsUiNotice {
+            key: "settings-save-failed".clone()
+            severity: ContextUiNoticeSeverity.Error
+            title: "Settings were not saved".clone()
+            detail: SettingsUiSaveState.label(model.save_state.clone())
+            actions: actions
+        })
+    }
+
+    let focus_key: str = match model.focus_action {
+        .Some(action) => action.key()
+        .None => match model.focus_field {
+            .Some(field) => SettingsUiAction.EditField(field).key()
+            .None => "".clone()
+        }
+    }
+    SettingsUiOutline {
+        title: "Settings".clone()
+        subtitle: "Changes are applied from the draft and saved to the settings file.".clone()
+        focus_key: focus_key
+        phase: model.phase
+        dirty_groups: dirty_groups
+        auto_save: auto_status
+        metrics: metrics
+        sections: sections
+        notices: notices
+    }
+}
+
+priv fn settings_ui_push_control(mut out: str, control: SettingsUiControlDescriptor) {
+    out.push(control.key)
+    out.push("|")
+    out.push(control.label)
+    out.push("|")
+    out.push(control.role.key())
+    out.push("|")
+    out.push(control.state.label())
+    out.push("|")
+    out.push(control.focus_key)
+    out.push("|")
+    out.push(std.text.fmt_f32_fixed(control.min_target_height_pts, 2u64))
+    out.push("x")
+    out.push(std.text.fmt_f32_fixed(control.min_target_width_pts, 2u64))
+    out.push("|")
+    out.push(control.action.key())
+    out.push("|")
+    out.push(control.description)
+}
+
+pub fn render_settings_ui_outline(move outline: SettingsUiOutline) -> str {
+    let out = ""
+    let metrics = outline.metrics
+    out.push("surface=settings;phase=${outline.phase.key()};title=${outline.title};subtitle=${outline.subtitle};focus=${outline.focus_key};dirty=${if outline.dirty_groups.is_empty() { "false" } else { "true" }};auto_save=${outline.auto_save.key()}\n")
+    out.push("metrics=rem:${std.text.fmt_f32_fixed(metrics.rem_size, 2u64)};target:${std.text.fmt_f32_fixed(metrics.min_target_height_pts, 2u64)}x${std.text.fmt_f32_fixed(metrics.min_target_width_pts, 2u64)};pad:${std.text.fmt_f32_fixed(metrics.pad_x_pts, 2u64)}x${std.text.fmt_f32_fixed(metrics.pad_y_pts, 2u64)};gap:${std.text.fmt_f32_fixed(metrics.section_gap_pts, 2u64)};row_gap:${std.text.fmt_f32_fixed(metrics.row_gap_pts, 2u64)};control_gap:${std.text.fmt_f32_fixed(metrics.control_gap_pts, 2u64)};border:${std.text.fmt_f32_fixed(metrics.border_width_pts, 2u64)};radius:${std.text.fmt_f32_fixed(metrics.radius_pts, 2u64)};focus_ring:${std.text.fmt_f32_fixed(metrics.focus_ring_width_pts, 2u64)};heading:${std.text.fmt_f32_fixed(metrics.heading_font_pts, 2u64)};body:${std.text.fmt_f32_fixed(metrics.body_font_pts, 2u64)};small:${std.text.fmt_f32_fixed(metrics.small_font_pts, 2u64)}\n")
+    let groups = outline.dirty_groups.clone()
+    for group in groups {
+        out.push("dirty_group=${group.key()}\n")
+    }
+    let sections = move outline.sections
+    for section in move sections {
+        out.push("section=${section.key};title=${section.title};detail=${section.detail}\n")
+        let rows = move section.rows
+        for row in move rows {
+            out.push("row=${row.key};label=${row.label};value=${row.value};tone=${row.tone.key()};modified=${if row.modified { "true" } else { "false" }};detail=${row.detail};control=")
+            match row.control {
+                .Some(control) => settings_ui_push_control(mut out, control)
+                .None => out.push("none")
+            }
+            out.push("\n")
+        }
+    }
+    let notices = move outline.notices
+    for notice in move notices {
+        out.push("notice=${notice.key};severity=${notice.severity.key()};title=${notice.title};detail=${notice.detail}\n")
+        let actions = move notice.actions
+        for action in move actions {
+            out.push("notice_control=")
+            settings_ui_push_control(mut out, action)
+            out.push("\n")
+        }
+    }
+    out
+}

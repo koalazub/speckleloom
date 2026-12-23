@@ -264,10 +264,33 @@ pub fn FileDialogOutcome.is_selected(outcome: FileDialogOutcome) -> bool {
 pub enum MenuSection {
     Application
     File
+    Edit
     View
     Window
     Safety
     Help
+}
+
+pub const MENU_SECTIONS: [MenuSection; 7] = [
+    MenuSection.Application,
+    MenuSection.File,
+    MenuSection.Edit,
+    MenuSection.View,
+    MenuSection.Window,
+    MenuSection.Safety,
+    MenuSection.Help,
+]
+
+pub fn MenuSection.title(section: MenuSection) -> str {
+    match section {
+        MenuSection.Application => "Prophesee Capture"
+        MenuSection.File => "File"
+        MenuSection.Edit => "Edit"
+        MenuSection.View => "View"
+        MenuSection.Window => "Window"
+        MenuSection.Safety => "Safety"
+        MenuSection.Help => "Help"
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -275,22 +298,64 @@ pub enum MenuCommand {
     About
     Settings
     Quit
+    HideApp
+    HideOthers
+    ShowAll
     CloseWindow
+    MinimizeWindow
+    ZoomWindow
+    BringAllToFront
     OpenRecording
+    StartRecording
     StopRecording
+    Undo
+    Redo
+    Cut
+    Copy
+    Paste
+    SelectAll
     ToggleFocus
+    ToggleCommandPalette
+    ToggleTheme
+    ShowShortcutMenu
     EnterFullScreen
+    OpenDiagnostics
+    ShowSafetyStatus
     DisarmShaker
     ReconnectAll
+    RestoreBenchDisplays
 }
 
 pub fn MenuCommand.section(command: MenuCommand) -> MenuSection {
     match command {
-        MenuCommand.About | MenuCommand.Settings | MenuCommand.Quit => MenuSection.Application
-        MenuCommand.CloseWindow => MenuSection.Window
-        MenuCommand.OpenRecording | MenuCommand.StopRecording => MenuSection.File
-        MenuCommand.ToggleFocus | MenuCommand.EnterFullScreen => MenuSection.View
-        MenuCommand.DisarmShaker | MenuCommand.ReconnectAll => MenuSection.Safety
+        MenuCommand.About
+        | MenuCommand.Settings
+        | MenuCommand.HideApp
+        | MenuCommand.HideOthers
+        | MenuCommand.ShowAll
+        | MenuCommand.Quit => MenuSection.Application
+        MenuCommand.OpenRecording
+        | MenuCommand.StartRecording
+        | MenuCommand.StopRecording => MenuSection.File
+        MenuCommand.Undo
+        | MenuCommand.Redo
+        | MenuCommand.Cut
+        | MenuCommand.Copy
+        | MenuCommand.Paste
+        | MenuCommand.SelectAll => MenuSection.Edit
+        MenuCommand.ToggleFocus
+        | MenuCommand.ToggleCommandPalette
+        | MenuCommand.ToggleTheme
+        | MenuCommand.EnterFullScreen => MenuSection.View
+        MenuCommand.CloseWindow
+        | MenuCommand.MinimizeWindow
+        | MenuCommand.ZoomWindow
+        | MenuCommand.BringAllToFront => MenuSection.Window
+        MenuCommand.DisarmShaker
+        | MenuCommand.ReconnectAll
+        | MenuCommand.ShowSafetyStatus
+        | MenuCommand.RestoreBenchDisplays => MenuSection.Safety
+        MenuCommand.ShowShortcutMenu | MenuCommand.OpenDiagnostics => MenuSection.Help
     }
 }
 
@@ -299,13 +364,100 @@ pub fn MenuCommand.label(command: MenuCommand) -> str {
         MenuCommand.About => "About Prophesee Capture"
         MenuCommand.Settings => "Settings..."
         MenuCommand.Quit => "Quit Prophesee Capture"
+        MenuCommand.HideApp => "Hide Prophesee Capture"
+        MenuCommand.HideOthers => "Hide Others"
+        MenuCommand.ShowAll => "Show All"
         MenuCommand.CloseWindow => "Close Window"
+        MenuCommand.MinimizeWindow => "Minimize"
+        MenuCommand.ZoomWindow => "Zoom"
+        MenuCommand.BringAllToFront => "Bring All to Front"
         MenuCommand.OpenRecording => "Open Recording..."
+        MenuCommand.StartRecording => "Start Recording"
         MenuCommand.StopRecording => "Stop Recording"
+        MenuCommand.Undo => "Undo"
+        MenuCommand.Redo => "Redo"
+        MenuCommand.Cut => "Cut"
+        MenuCommand.Copy => "Copy"
+        MenuCommand.Paste => "Paste"
+        MenuCommand.SelectAll => "Select All"
         MenuCommand.ToggleFocus => "Toggle Focus View"
+        MenuCommand.ToggleCommandPalette => "Command Palette"
+        MenuCommand.ToggleTheme => "Toggle Theme"
+        MenuCommand.ShowShortcutMenu => "Keyboard Shortcuts"
         MenuCommand.EnterFullScreen => "Enter Full Screen"
+        MenuCommand.OpenDiagnostics => "Diagnostics"
+        MenuCommand.ShowSafetyStatus => "Shaker Safety Status"
         MenuCommand.DisarmShaker => "Disarm Shaker"
         MenuCommand.ReconnectAll => "Reconnect All Instruments"
+        MenuCommand.RestoreBenchDisplays => "Restore Bench Displays"
+    }
+}
+
+pub fn MenuCommand.key_equivalent(command: MenuCommand) -> str {
+    match command {
+        MenuCommand.Settings => ","
+        MenuCommand.Quit => "q"
+        MenuCommand.HideApp => "h"
+        MenuCommand.HideOthers => "h"
+        MenuCommand.OpenRecording => "o"
+        MenuCommand.Undo => "z"
+        MenuCommand.Redo => "z"
+        MenuCommand.Cut => "x"
+        MenuCommand.Copy => "c"
+        MenuCommand.Paste => "v"
+        MenuCommand.SelectAll => "a"
+        MenuCommand.ToggleFocus => "f"
+        MenuCommand.ToggleCommandPalette => "k"
+        MenuCommand.ToggleTheme => "t"
+        MenuCommand.ShowShortcutMenu => "k"
+        MenuCommand.EnterFullScreen => "f"
+        MenuCommand.CloseWindow => "w"
+        MenuCommand.MinimizeWindow => "m"
+        MenuCommand.DisarmShaker => "d"
+        MenuCommand.About
+        | MenuCommand.ShowAll
+        | MenuCommand.StartRecording
+        | MenuCommand.StopRecording
+        | MenuCommand.ZoomWindow
+        | MenuCommand.BringAllToFront
+        | MenuCommand.OpenDiagnostics
+        | MenuCommand.ShowSafetyStatus
+        | MenuCommand.ReconnectAll
+        | MenuCommand.RestoreBenchDisplays => ""
+    }
+}
+
+pub fn MenuCommand.modifier_mask(command: MenuCommand) -> u32 {
+    match command {
+        MenuCommand.Settings
+        | MenuCommand.Quit
+        | MenuCommand.HideApp
+        | MenuCommand.OpenRecording
+        | MenuCommand.Undo
+        | MenuCommand.Cut
+        | MenuCommand.Copy
+        | MenuCommand.Paste
+        | MenuCommand.SelectAll
+        | MenuCommand.ToggleCommandPalette
+        | MenuCommand.ToggleTheme
+        | MenuCommand.CloseWindow
+        | MenuCommand.MinimizeWindow => MENU_MODIFIER_COMMAND
+        MenuCommand.HideOthers => MENU_MODIFIER_COMMAND | MENU_MODIFIER_OPTION
+        MenuCommand.Redo => MENU_MODIFIER_COMMAND | MENU_MODIFIER_SHIFT
+        MenuCommand.ToggleFocus => MENU_MODIFIER_COMMAND | MENU_MODIFIER_SHIFT
+        MenuCommand.ShowShortcutMenu => MENU_MODIFIER_COMMAND | MENU_MODIFIER_SHIFT
+        MenuCommand.DisarmShaker => MENU_MODIFIER_COMMAND | MENU_MODIFIER_SHIFT
+        MenuCommand.EnterFullScreen => MENU_MODIFIER_COMMAND | MENU_MODIFIER_CONTROL
+        MenuCommand.About
+        | MenuCommand.ShowAll
+        | MenuCommand.StartRecording
+        | MenuCommand.StopRecording
+        | MenuCommand.ZoomWindow
+        | MenuCommand.BringAllToFront
+        | MenuCommand.OpenDiagnostics
+        | MenuCommand.ShowSafetyStatus
+        | MenuCommand.ReconnectAll
+        | MenuCommand.RestoreBenchDisplays => 0u32
     }
 }
 
@@ -1213,6 +1365,25 @@ pub fn MenuCommand.action_code(command: MenuCommand) -> i32 {
         MenuCommand.DisarmShaker => 8i32
         MenuCommand.ReconnectAll => 9i32
         MenuCommand.Quit => 10i32
+        MenuCommand.Undo => 11i32
+        MenuCommand.Redo => 12i32
+        MenuCommand.Cut => 13i32
+        MenuCommand.Copy => 14i32
+        MenuCommand.Paste => 15i32
+        MenuCommand.SelectAll => 16i32
+        MenuCommand.HideApp => 17i32
+        MenuCommand.HideOthers => 18i32
+        MenuCommand.ShowAll => 19i32
+        MenuCommand.StartRecording => 20i32
+        MenuCommand.ToggleCommandPalette => 21i32
+        MenuCommand.ToggleTheme => 22i32
+        MenuCommand.ShowShortcutMenu => 23i32
+        MenuCommand.MinimizeWindow => 24i32
+        MenuCommand.ZoomWindow => 25i32
+        MenuCommand.BringAllToFront => 26i32
+        MenuCommand.OpenDiagnostics => 27i32
+        MenuCommand.ShowSafetyStatus => 28i32
+        MenuCommand.RestoreBenchDisplays => 29i32
     }
 }
 
@@ -1228,6 +1399,25 @@ pub fn menu_command_from_action_code(code: i32) -> Option<MenuCommand> {
         8i32 => .Some(MenuCommand.DisarmShaker)
         9i32 => .Some(MenuCommand.ReconnectAll)
         10i32 => .Some(MenuCommand.Quit)
+        11i32 => .Some(MenuCommand.Undo)
+        12i32 => .Some(MenuCommand.Redo)
+        13i32 => .Some(MenuCommand.Cut)
+        14i32 => .Some(MenuCommand.Copy)
+        15i32 => .Some(MenuCommand.Paste)
+        16i32 => .Some(MenuCommand.SelectAll)
+        17i32 => .Some(MenuCommand.HideApp)
+        18i32 => .Some(MenuCommand.HideOthers)
+        19i32 => .Some(MenuCommand.ShowAll)
+        20i32 => .Some(MenuCommand.StartRecording)
+        21i32 => .Some(MenuCommand.ToggleCommandPalette)
+        22i32 => .Some(MenuCommand.ToggleTheme)
+        23i32 => .Some(MenuCommand.ShowShortcutMenu)
+        24i32 => .Some(MenuCommand.MinimizeWindow)
+        25i32 => .Some(MenuCommand.ZoomWindow)
+        26i32 => .Some(MenuCommand.BringAllToFront)
+        27i32 => .Some(MenuCommand.OpenDiagnostics)
+        28i32 => .Some(MenuCommand.ShowSafetyStatus)
+        29i32 => .Some(MenuCommand.RestoreBenchDisplays)
         _ => .None
     }
 }
@@ -1452,4 +1642,228 @@ pub fn dispatch_host_event(event: PlatformHostEvent) -> PlatformAction {
             PlatformAction.CloseRequested { trigger }
         }
     }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MenuCommandState {
+    pub enabled: bool = true
+    pub checked: bool = false
+}
+
+pub fn MenuCommandState.is_enabled(state: MenuCommandState) -> bool {
+    state.enabled
+}
+
+pub fn MenuCommandState.is_checked(state: MenuCommandState) -> bool {
+    state.checked
+}
+
+@derive(Copy, Eq, Show)
+pub struct MenuCommandStateEntry {
+    pub command: MenuCommand
+    pub state: MenuCommandState
+}
+
+@derive(Eq, Show)
+pub enum NativeMenuItemSpec {
+    Separator
+    Command {
+        command: MenuCommand
+        title: str
+        key_equivalent: str
+        modifiers: u32
+        action_code: i32
+        enabled: bool
+        checked: bool
+    }
+}
+
+@derive(Eq, Show)
+pub struct NativeMenuRootSpec {
+    pub section: MenuSection
+    pub title: str
+    pub items: Vec<NativeMenuItemSpec>
+}
+
+@derive(Eq, Show)
+pub struct NativeMenuInstallDescriptor {
+    pub roots: Vec<NativeMenuRootSpec>
+}
+
+pub fn MenuCommandStateEntry.new(command: MenuCommand, state: MenuCommandState) -> MenuCommandStateEntry {
+    MenuCommandStateEntry { command, state }
+}
+
+pub fn native_menu_section_commands(section: MenuSection) -> Vec<MenuCommand> {
+    let commands: Vec<MenuCommand> = []
+    match section {
+        MenuSection.Application => {
+            commands.push(MenuCommand.About)
+            commands.push(MenuCommand.Settings)
+            commands.push(MenuCommand.HideApp)
+            commands.push(MenuCommand.HideOthers)
+            commands.push(MenuCommand.ShowAll)
+            commands.push(MenuCommand.Quit)
+        }
+        MenuSection.File => {
+            commands.push(MenuCommand.OpenRecording)
+            commands.push(MenuCommand.StartRecording)
+            commands.push(MenuCommand.StopRecording)
+        }
+        MenuSection.Edit => {
+            commands.push(MenuCommand.Undo)
+            commands.push(MenuCommand.Redo)
+            commands.push(MenuCommand.Cut)
+            commands.push(MenuCommand.Copy)
+            commands.push(MenuCommand.Paste)
+            commands.push(MenuCommand.SelectAll)
+        }
+        MenuSection.View => {
+            commands.push(MenuCommand.ToggleFocus)
+            commands.push(MenuCommand.ToggleCommandPalette)
+            commands.push(MenuCommand.ToggleTheme)
+            commands.push(MenuCommand.EnterFullScreen)
+        }
+        MenuSection.Window => {
+            commands.push(MenuCommand.CloseWindow)
+            commands.push(MenuCommand.MinimizeWindow)
+            commands.push(MenuCommand.ZoomWindow)
+            commands.push(MenuCommand.BringAllToFront)
+        }
+        MenuSection.Safety => {
+            commands.push(MenuCommand.DisarmShaker)
+            commands.push(MenuCommand.ShowSafetyStatus)
+            commands.push(MenuCommand.RestoreBenchDisplays)
+            commands.push(MenuCommand.ReconnectAll)
+        }
+        MenuSection.Help => {
+            commands.push(MenuCommand.ShowShortcutMenu)
+            commands.push(MenuCommand.OpenDiagnostics)
+        }
+    }
+    commands
+}
+
+pub fn native_menu_separator_before(section: MenuSection, command: MenuCommand) -> bool {
+    match section {
+        MenuSection.Application => command is MenuCommand.HideApp || command is MenuCommand.Quit
+        MenuSection.Edit => command is MenuCommand.Cut
+        MenuSection.View => command is MenuCommand.EnterFullScreen
+        MenuSection.Safety => command is MenuCommand.RestoreBenchDisplays || command is MenuCommand.ReconnectAll
+        MenuSection.Help => command is MenuCommand.OpenDiagnostics
+        MenuSection.File | MenuSection.Window => false
+    }
+}
+
+pub fn native_menu_commands_in_order() -> Vec<MenuCommand> {
+    let commands: Vec<MenuCommand> = []
+    for section in MENU_SECTIONS {
+        for command in native_menu_section_commands(section) {
+            commands.push(command)
+        }
+    }
+    commands
+}
+
+pub fn native_menu_state_for(
+    states: Vec<MenuCommandStateEntry>,
+    command: MenuCommand,
+) -> MenuCommandState {
+    for i in 0..states.len() {
+        match states.get_view(i) {
+            .Some(entry) => {
+                if entry.command == command {
+                    return entry.state
+                }
+            }
+            .None => ()
+        }
+    }
+    MenuCommandState { enabled: true, checked: false }
+}
+
+pub fn native_menu_install_descriptor(
+    states: Vec<MenuCommandStateEntry>,
+) -> NativeMenuInstallDescriptor {
+    let roots: Vec<NativeMenuRootSpec> = []
+    for section in MENU_SECTIONS {
+        let items: Vec<NativeMenuItemSpec> = []
+        for command in native_menu_section_commands(section) {
+            if native_menu_separator_before(section, command) {
+                items.push(NativeMenuItemSpec.Separator)
+            }
+            let state = native_menu_state_for(states.clone(), command)
+            items.push(NativeMenuItemSpec.Command {
+                command
+                title: command.label()
+                key_equivalent: command.key_equivalent()
+                modifiers: command.modifier_mask()
+                action_code: command.action_code()
+                enabled: state.enabled
+                checked: state.checked
+            })
+        }
+        roots.push(NativeMenuRootSpec {
+            section
+            title: section.title()
+            items
+        })
+    }
+    NativeMenuInstallDescriptor { roots }
+}
+
+pub fn NativeMenuInstallDescriptor.item_count(descriptor: NativeMenuInstallDescriptor) -> u64 {
+    let count = 0u64
+    for root in descriptor.roots {
+        for item in root.items {
+            match item {
+                NativeMenuItemSpec.Command { .. } => count += 1u64,
+                NativeMenuItemSpec.Separator => ()
+            }
+        }
+    }
+    count
+}
+
+pub fn NativeMenuInstallDescriptor.contains_command(
+    descriptor: NativeMenuInstallDescriptor,
+    command: MenuCommand,
+) -> bool {
+    for root in descriptor.roots {
+        for item in root.items {
+            match item {
+                NativeMenuItemSpec.Command { command: candidate, .. } => {
+                    if candidate == command {
+                        return true
+                    }
+                }
+                NativeMenuItemSpec.Separator => ()
+            }
+        }
+    }
+    false
+}
+
+pub fn NativeMenuInstallDescriptor.state_for(
+    descriptor: NativeMenuInstallDescriptor,
+    command: MenuCommand,
+) -> Option<MenuCommandState> {
+    for root in descriptor.roots {
+        for item in root.items {
+            match item {
+                NativeMenuItemSpec.Command {
+                    command: candidate
+                    enabled
+                    checked
+                    ..
+                } => {
+                    if candidate == command {
+                        return .Some(MenuCommandState { enabled, checked })
+                    }
+                }
+                NativeMenuItemSpec.Separator => ()
+            }
+        }
+    }
+    .None
 }

@@ -972,6 +972,210 @@ pub fn apply_edits(settings: Settings, edits: Vec<SettingsEdit>) -> Settings fai
     candidate
 }
 
+@derive(Copy, Eq, Show)
+pub enum SettingsGroup {
+    Startup
+    Recordings
+    Preview
+    Playback
+    Bench
+    Developer
+}
+
+pub const SETTINGS_GROUPS: [SettingsGroup; 6] = [
+    SettingsGroup.Startup,
+    SettingsGroup.Recordings,
+    SettingsGroup.Preview,
+    SettingsGroup.Playback,
+    SettingsGroup.Bench,
+    SettingsGroup.Developer,
+]
+
+pub fn SettingsGroup.key(group: SettingsGroup) -> str {
+    match group {
+        SettingsGroup.Startup => "startup"
+        SettingsGroup.Recordings => "recordings"
+        SettingsGroup.Preview => "preview"
+        SettingsGroup.Playback => "playback"
+        SettingsGroup.Bench => "bench"
+        SettingsGroup.Developer => "developer"
+    }
+}
+
+pub fn SettingsGroup.label(group: SettingsGroup) -> str {
+    match group {
+        SettingsGroup.Startup => "Startup"
+        SettingsGroup.Recordings => "Recordings"
+        SettingsGroup.Preview => "Preview"
+        SettingsGroup.Playback => "Playback shortcuts"
+        SettingsGroup.Bench => "Bench instruments"
+        SettingsGroup.Developer => "Developer"
+    }
+}
+
+pub fn settings_edit_group(edit: SettingsEdit) -> SettingsGroup {
+    match edit {
+        SettingsEdit.SetDefaultSource(_) | SettingsEdit.SetWindowSize(_) => SettingsGroup.Startup,
+        SettingsEdit.SetOutputDir(_) | SettingsEdit.SetVoiceCommands(_) => SettingsGroup.Recordings,
+        SettingsEdit.SetAccumulationMs(_)
+        | SettingsEdit.SetFitToWindow(_)
+        | SettingsEdit.SetTheme(_)
+        | SettingsEdit.SetDefaultCentreView(_)
+        | SettingsEdit.SetNeedleScopeChannel(_)
+        | SettingsEdit.SetNeedleCalibration(_)
+        | SettingsEdit.SetNeedleSoftLimits(_) => SettingsGroup.Preview,
+        SettingsEdit.SetPlaybackShortcuts(_) => SettingsGroup.Playback,
+        SettingsEdit.SetBenchPreset(_)
+        | SettingsEdit.SetAutoSetupBench(_)
+        | SettingsEdit.SetAutoSetupCameraConnect(_)
+        | SettingsEdit.SetAutoSetupHotPixelCalibration(_)
+        | SettingsEdit.SetAutoSetupWavegen(_)
+        | SettingsEdit.SetAutoSetupScope(_)
+        | SettingsEdit.SetDarkenBenchDisplays(_) => SettingsGroup.Bench,
+        SettingsEdit.SetDeveloperMode(_) => SettingsGroup.Developer,
+    }
+}
+
+priv fn settings_shortcuts_equal(a: PlaybackShortcuts, b: PlaybackShortcuts) -> bool {
+    for action in PLAYBACK_ACTIONS {
+        let left = a.bindings(action)
+        let right = b.bindings(action)
+        if left.len() != right.len() {
+            return false
+        }
+        for index in 0..left.len() {
+            if left.get_cloned(index) != right.get_cloned(index) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn settings_calibration_equal(a: Option<NeedleCalibration>, b: Option<NeedleCalibration>) -> bool {
+    let left = a.clone()
+    let right = b.clone()
+    match (left, right) {
+        (.None, .None) => true,
+        (.Some(one), .Some(two)) => {
+            one.zero_voltage_v == two.zero_voltage_v
+                && one.volts_per_mm == two.volts_per_mm
+                && one.calibrated_unix_ms == two.calibrated_unix_ms
+                && one.provenance == two.provenance
+        }
+        (.Some(_), .None) | (.None, .Some(_)) => false,
+    }
+}
+
+priv fn settings_group_equal(a: Settings, b: Settings, group: SettingsGroup) -> bool {
+    match group {
+        SettingsGroup.Startup => {
+            a.default_source == b.default_source && a.window_size == b.window_size
+        }
+        SettingsGroup.Recordings => {
+            a.output_dir == b.output_dir && a.voice_commands == b.voice_commands
+        }
+        SettingsGroup.Preview => {
+            a.theme == b.theme
+                && a.fit_to_window == b.fit_to_window
+                && a.accumulation_ms == b.accumulation_ms
+                && a.default_centre_view == b.default_centre_view
+                && a.needle_scope_channel == b.needle_scope_channel
+                && a.needle_soft_limits.min_mm == b.needle_soft_limits.min_mm
+                && a.needle_soft_limits.max_mm == b.needle_soft_limits.max_mm
+                && settings_calibration_equal(a.needle_calibration.clone(), b.needle_calibration.clone())
+        }
+        SettingsGroup.Playback => settings_shortcuts_equal(
+            a.playback_shortcuts.clone(),
+            b.playback_shortcuts.clone(),
+        ),
+        SettingsGroup.Bench => {
+            a.auto_setup_bench == b.auto_setup_bench
+                && a.auto_setup_camera_connect == b.auto_setup_camera_connect
+                && a.auto_setup_hot_pixel_calibration == b.auto_setup_hot_pixel_calibration
+                && a.auto_setup_wavegen == b.auto_setup_wavegen
+                && a.auto_setup_scope == b.auto_setup_scope
+                && a.darken_bench_displays == b.darken_bench_displays
+                && a.bench_preset.wavegen.waveform == b.bench_preset.wavegen.waveform
+                && a.bench_preset.wavegen.frequency_hz == b.bench_preset.wavegen.frequency_hz
+                && a.bench_preset.wavegen.amplitude_vpp == b.bench_preset.wavegen.amplitude_vpp
+                && a.bench_preset.wavegen.offset_v == b.bench_preset.wavegen.offset_v
+                && a.bench_preset.wavegen.phase_deg == b.bench_preset.wavegen.phase_deg
+                && a.bench_preset.wavegen.sync == b.bench_preset.wavegen.sync
+                && a.bench_preset.scope.ch4_scale_v_per_div == b.bench_preset.scope.ch4_scale_v_per_div
+                && a.bench_preset.scope.timebase_scale_s_per_div == b.bench_preset.scope.timebase_scale_s_per_div
+        }
+        SettingsGroup.Developer => a.developer_mode == b.developer_mode,
+    }
+}
+
+pub fn Settings.same_as(settings: Settings, other: Settings) -> bool {
+    for group in SETTINGS_GROUPS {
+        if !settings_group_equal(settings, other, group) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Settings.group_equal(settings: Settings, other: Settings, group: SettingsGroup) -> bool {
+    settings_group_equal(settings, other, group)
+}
+
+pub fn Settings.with_group_from(settings: Settings, source: Settings, group: SettingsGroup) -> Settings {
+    let result = settings.clone()
+    match group {
+        SettingsGroup.Startup => {
+            result.default_source = source.default_source
+            result.window_size = source.window_size
+        }
+        SettingsGroup.Recordings => {
+            result.output_dir = source.output_dir.clone()
+            result.voice_commands = source.voice_commands
+        }
+        SettingsGroup.Preview => {
+            result.theme = source.theme
+            result.fit_to_window = source.fit_to_window
+            result.accumulation_ms = source.accumulation_ms
+            result.default_centre_view = source.default_centre_view
+            result.needle_scope_channel = source.needle_scope_channel
+            result.needle_soft_limits = source.needle_soft_limits.clone()
+            result.needle_calibration = source.needle_calibration.clone()
+        }
+        SettingsGroup.Playback => {
+            result.playback_shortcuts = source.playback_shortcuts.clone()
+        }
+        SettingsGroup.Bench => {
+            result.auto_setup_bench = source.auto_setup_bench
+            result.auto_setup_camera_connect = source.auto_setup_camera_connect
+            result.auto_setup_hot_pixel_calibration = source.auto_setup_hot_pixel_calibration
+            result.auto_setup_wavegen = source.auto_setup_wavegen
+            result.auto_setup_scope = source.auto_setup_scope
+            result.darken_bench_displays = source.darken_bench_displays
+            result.bench_preset = source.bench_preset.clone()
+        }
+        SettingsGroup.Developer => {
+            result.developer_mode = source.developer_mode
+        }
+    }
+    result
+}
+
+pub fn parse_accumulation_window_ms(text: str) -> Option<u32> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    let parsed = try { std.num.parse_u64(trimmed)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if parsed < MIN_ACCUMULATION_MS.to_u64() || parsed > MAX_ACCUMULATION_MS.to_u64() {
+        return .None
+    }
+    .Some(parsed.to_u32())
+}
+
 pub struct SettingsPolicy {
     pub settings: Settings
     pub revision: u64

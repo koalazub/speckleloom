@@ -774,6 +774,75 @@ test "app services provenance inspects synthetic mcap context read-only and repo
     }
 }
 
+test "app services model raw evt3 paths distinctly and refuse direct replay truthfully" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("app_services_raw_paths")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let mcap_path = std.path.join(base, "trial.mcap")
+        let raw_path = std.path.join(base, "trial.evt3")
+        std.sys.Fs.write(mcap_path.clone(), std.bytes.of_str("mcap"))?
+        std.sys.Fs.write(raw_path.clone(), std.bytes.of_str("raw"))?
+        match recording_path_extension_kind("TRIAL.MCAP") {
+            .Some(kind) => assert kind is RecordingPathKind.Mcap,
+            .None => assert false,
+        }
+        match recording_path_extension_kind("trial.EVT3") {
+            .Some(kind) => assert kind is RecordingPathKind.RawEvt3,
+            .None => assert false,
+        }
+        assert recording_path_extension_kind("trial.txt") is .None
+        let mcap_source = resolve_recording_source_path(mcap_path.clone())?
+        assert mcap_source.kind is RecordingPathKind.Mcap
+        assert mcap_source.path == std.path.normalize(mcap_path.clone())
+        let raw_source = resolve_recording_source_path(raw_path.clone())?
+        assert raw_source.kind is RecordingPathKind.RawEvt3
+        assert raw_source.path == std.path.normalize(raw_path.clone())
+        assert resolve_recording_path(mcap_path.clone())? == std.path.normalize(mcap_path.clone())
+        let raw_error: Option<AppServicesError> = try {
+            let _ = resolve_recording_path(raw_path.clone())?;
+            .None
+        } catch {
+            error => .Some(error)
+        }
+        match raw_error {
+            .Some(AppServicesError.PathInvalid { defect, .. }) => {
+                assert defect is RecordingPathDefect.RawEvt3Unsupported
+            }
+            _ => assert false,
+        }
+        let refusal = raw_evt3_replay_refusal(raw_path.clone())
+        assert refusal.reason is RawEvt3ReplayRefusalReason.DerivationUnavailable
+        let copy = refusal.message()
+        assert copy.contains("no derived MCAP path")
+        assert copy.contains("trial.evt3")
+        match recording_source_path_outcome(.Some(raw_path.clone())) {
+            RecordingSourcePathOutcome.Selected { source } => {
+                assert source.kind is RecordingPathKind.RawEvt3
+                assert source.path == std.path.normalize(raw_path.clone())
+            }
+            _ => assert false,
+        }
+        match recording_source_path_outcome(.None) {
+            RecordingSourcePathOutcome.Cancelled => ()
+            _ => assert false,
+        }
+        let raw_outcome = recording_path_outcome(.Some(raw_path.clone()))
+        match raw_outcome {
+            RecordingPathOutcome.Failed { error } => match error {
+                AppServicesError.PathInvalid { input, defect } => {
+                    assert input == raw_path
+                    assert defect is RecordingPathDefect.RawEvt3Unsupported
+                    let rebuilt = AppServicesError.PathInvalid { input: input.clone(), defect }
+                    assert app_services_error_message(rebuilt).contains("derived .mcap")
+                }
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+    }
+}
+
 test "app services clipboard reports unavailable and stores explicit file fallback" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let td = std.r#test.TempDir.with_prefix("app_services_clipboard")?

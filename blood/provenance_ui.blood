@@ -1,0 +1,1515 @@
+namespace prophesee_capture
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceRedactionMode { Full, Redacted }
+
+pub fn ProvenanceRedactionMode.key(mode: ProvenanceRedactionMode) -> str {
+    match mode {
+        ProvenanceRedactionMode.Full => "full"
+        ProvenanceRedactionMode.Redacted => "redacted"
+    }
+}
+
+pub fn ProvenanceRedactionMode.label(mode: ProvenanceRedactionMode) -> str {
+    match mode {
+        ProvenanceRedactionMode.Full => "Off"
+        ProvenanceRedactionMode.Redacted => "On"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProvenanceBiasRow {
+    pub key: str
+    pub label: str
+    pub value: ProvenanceTextValue
+    pub unit: str = ""
+    pub note: str = ""
+}
+
+pub fn ProvenanceBiasRow.known(key: str, label: str, value: str, unit: str, note: str) -> ProvenanceBiasRow {
+    ProvenanceBiasRow {
+        key: key.clone()
+        label: label.clone()
+        value: ProvenanceTextValue.known(value.clone())
+        unit: unit.clone()
+        note: note.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProvenanceBiasEvidence {
+    pub sensor: str = ""
+    pub status: ProvenanceValueStatus = ProvenanceValueStatus.Unknown
+    pub detail: str = ""
+    pub rows: Vec<ProvenanceBiasRow> = []
+}
+
+pub fn ProvenanceBiasEvidence.unknown() -> ProvenanceBiasEvidence {
+    ProvenanceBiasEvidence {
+        sensor: ""
+        status: ProvenanceValueStatus.Unknown
+        detail: "Sensor bias evidence was not inspected."
+        rows: []
+    }
+}
+
+pub fn ProvenanceBiasEvidence.missing() -> ProvenanceBiasEvidence {
+    ProvenanceBiasEvidence {
+        sensor: ""
+        status: ProvenanceValueStatus.Missing
+        detail: "Sensor bias evidence was not recorded."
+        rows: []
+    }
+}
+
+pub fn ProvenanceBiasEvidence.not_applicable() -> ProvenanceBiasEvidence {
+    ProvenanceBiasEvidence {
+        sensor: ""
+        status: ProvenanceValueStatus.NotApplicable
+        detail: "Sensor bias evidence does not apply to this recording."
+        rows: []
+    }
+}
+
+pub fn ProvenanceBiasEvidence.unavailable() -> ProvenanceBiasEvidence {
+    ProvenanceBiasEvidence {
+        sensor: ""
+        status: ProvenanceValueStatus.Unavailable
+        detail: "Sensor bias evidence is unavailable."
+        rows: []
+    }
+}
+
+pub fn ProvenanceBiasEvidence.legacy_unknown() -> ProvenanceBiasEvidence {
+    ProvenanceBiasEvidence {
+        sensor: ""
+        status: ProvenanceValueStatus.LegacyUnknown
+        detail: "Older recording; sensor bias evidence was not recorded."
+        rows: []
+    }
+}
+
+pub fn ProvenanceBiasEvidence.known(sensor: str, rows: Vec<ProvenanceBiasRow>) -> ProvenanceBiasEvidence {
+    ProvenanceBiasEvidence {
+        sensor: sensor.clone()
+        status: ProvenanceValueStatus.Known
+        detail: "Recorded sensor bias evidence."
+        rows: rows.clone()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceBiasError {
+    EmptySensor
+    EmptyRowsForKnown
+    UnexpectedRows
+    EmptyRowKey
+    EmptyRowLabel
+    DuplicateRowKey
+    InvalidKnownValue
+}
+
+pub fn ProvenanceBiasError.label(error: ProvenanceBiasError) -> str {
+    match error {
+        ProvenanceBiasError.EmptySensor => "Bias evidence needs a sensor name."
+        ProvenanceBiasError.EmptyRowsForKnown => "Known bias evidence needs at least one row."
+        ProvenanceBiasError.UnexpectedRows => "Only known bias evidence may include rows."
+        ProvenanceBiasError.EmptyRowKey => "Bias evidence row needs a key."
+        ProvenanceBiasError.EmptyRowLabel => "Bias evidence row needs a label."
+        ProvenanceBiasError.DuplicateRowKey => "Bias evidence row keys must be unique."
+        ProvenanceBiasError.InvalidKnownValue => "Known bias evidence needs a value."
+    }
+}
+
+pub fn ProvenanceBiasEvidence.validate(evidence: ProvenanceBiasEvidence) -> () fails { ProvenanceBiasError } {
+    if !(evidence.status is ProvenanceValueStatus.Known) {
+        if evidence.rows.len() > 0u64 {
+            fail ProvenanceBiasError.UnexpectedRows
+        }
+        return
+    }
+    if evidence.sensor.trim().len() == 0u64 {
+        fail ProvenanceBiasError.EmptySensor
+    }
+    let rows = evidence.rows.clone()
+    if rows.len() == 0u64 {
+        fail ProvenanceBiasError.EmptyRowsForKnown
+    }
+    let seen: Vec<str> = []
+    for row in rows {
+        if row.key.trim().len() == 0u64 {
+            fail ProvenanceBiasError.EmptyRowKey
+        }
+        if row.label.trim().len() == 0u64 {
+            fail ProvenanceBiasError.EmptyRowLabel
+        }
+        for existing in seen.clone() {
+            if existing == row.key {
+                fail ProvenanceBiasError.DuplicateRowKey
+            }
+        }
+        seen.push(row.key.clone())
+        if row.value.status is ProvenanceValueStatus.Known && row.value.value.trim().len() == 0u64 {
+            fail ProvenanceBiasError.InvalidKnownValue
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProvenanceMetadataEntry {
+    pub key: str
+    pub label: str
+    pub value: ProvenanceTextValue
+    pub detail: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ProvenanceFileFacts {
+    pub source_bytes: ProvenanceCountValue = ProvenanceCountValue.unknown()
+    pub summary_presence: ProvenanceTextValue = ProvenanceTextValue.unknown()
+    pub message_count: ProvenanceCountValue = ProvenanceCountValue.unknown()
+    pub declared_events: ProvenanceCountValue = ProvenanceCountValue.unknown()
+    pub declared_triggers: ProvenanceCountValue = ProvenanceCountValue.unknown()
+    pub chunk_count: ProvenanceCountValue = ProvenanceCountValue.unknown()
+    pub schema_count: ProvenanceCountValue = ProvenanceCountValue.unknown()
+    pub channel_count: ProvenanceCountValue = ProvenanceCountValue.unknown()
+    pub geometry: ProvenanceTextValue = ProvenanceTextValue.unknown()
+    pub configuration_metadata: ProvenanceTextValue = ProvenanceTextValue.unknown()
+    pub legacy_declarations: ProvenanceTextValue = ProvenanceTextValue.unknown()
+    pub inspection_notes: ProvenanceTextValue = ProvenanceTextValue.unknown()
+}
+
+priv fn provenance_ui_count_from_declared(value: InteractiveDeclaredCount) -> ProvenanceCountValue {
+    match value {
+        InteractiveDeclaredCount.Unknown => ProvenanceCountValue.missing()
+        InteractiveDeclaredCount.Declared { count } => ProvenanceCountValue.known(count)
+    }
+}
+
+priv fn provenance_ui_text_from_truth(value: InteractiveTruth) -> ProvenanceTextValue {
+    match value {
+        InteractiveTruth.Unknown => ProvenanceTextValue.unknown()
+        InteractiveTruth.Unavailable => ProvenanceTextValue.unavailable()
+        InteractiveTruth.Known { text } => ProvenanceTextValue.known(text.clone())
+    }
+}
+
+pub fn provenance_file_facts_from_interactive(summary: InteractiveProvenanceSummary) -> ProvenanceFileFacts {
+    let summary_text = match summary.summary_available {
+        InteractiveSummaryState.Unknown => ProvenanceTextValue.missing()
+        InteractiveSummaryState.Present => ProvenanceTextValue.known("Present")
+        InteractiveSummaryState.Absent => ProvenanceTextValue.known("Not present")
+    }
+    let geometry = match summary.geometry {
+        InteractiveGeometry.Unknown => ProvenanceTextValue.missing()
+        InteractiveGeometry.Known { width, height } => ProvenanceTextValue.known("${width}×${height} px")
+    }
+    ProvenanceFileFacts {
+        source_bytes: provenance_ui_count_from_declared(summary.source_bytes)
+        summary_presence: summary_text
+        message_count: provenance_ui_count_from_declared(summary.message_count)
+        declared_events: provenance_ui_count_from_declared(summary.declared_events)
+        declared_triggers: provenance_ui_count_from_declared(summary.declared_triggers)
+        chunk_count: provenance_ui_count_from_declared(summary.chunk_count)
+        schema_count: provenance_ui_count_from_declared(summary.schema_count)
+        channel_count: provenance_ui_count_from_declared(summary.channel_count)
+        geometry: geometry
+        configuration_metadata: provenance_ui_text_from_truth(summary.configuration_metadata)
+        legacy_declarations: provenance_ui_text_from_truth(summary.legacy_declarations)
+        inspection_notes: provenance_ui_text_from_truth(summary.inspection_notes)
+    }
+}
+
+pub fn provenance_ui_redact(text: str, mode: ProvenanceRedactionMode) -> str {
+    match mode {
+        ProvenanceRedactionMode.Full => text.clone(),
+        ProvenanceRedactionMode.Redacted => {
+            let out = ""
+            let first = true
+            for line in text.lines() {
+                if !first {
+                    out.push("\n")
+                }
+                out.push(diagnostics_redact_text(line))
+                first = false
+            }
+            out
+        }
+    }
+}
+
+pub fn provenance_ui_redact_path(path: str, mode: ProvenanceRedactionMode) -> str {
+    match mode {
+        ProvenanceRedactionMode.Full => path.clone()
+        ProvenanceRedactionMode.Redacted => {
+            let parts = path.split("/")
+            let last = ""
+            for part in parts {
+                if part.len() > 0u64 {
+                    last = part.clone()
+                }
+            }
+            if last.len() == 0u64 {
+                "[redacted path]".clone()
+            } else {
+                "…/${last}"
+            }
+        }
+    }
+}
+
+pub struct ProvenanceUiModel {
+    pub inspector: ProvenanceInspector = ProvenanceInspector.new()
+    pub file: ProvenanceFileFacts = ProvenanceFileFacts {}
+    pub bias: ProvenanceBiasEvidence = ProvenanceBiasEvidence {}
+    pub frozen_summary: Option<FrozenContextSummary> = .None
+    pub metadata: Vec<ProvenanceMetadataEntry> = []
+    pub redaction: ProvenanceRedactionMode = ProvenanceRedactionMode.Redacted
+    pub copy_notice: Option<ProvenanceUiCopyNotice> = .None
+}
+
+pub fn ProvenanceUiModel.new() -> ProvenanceUiModel {
+    ProvenanceUiModel {
+        inspector: ProvenanceInspector.new()
+        file: ProvenanceFileFacts {}
+        bias: ProvenanceBiasEvidence.unknown()
+        frozen_summary: .None
+        metadata: []
+        redaction: ProvenanceRedactionMode.Redacted
+        copy_notice: .None
+    }
+}
+
+pub fn provenance_ui_model_from_inspector(inspector: ProvenanceInspector) -> ProvenanceUiModel {
+    let model = ProvenanceUiModel.new()
+    model.inspector = inspector.clone()
+    model
+}
+
+pub fn provenance_ui_model_from_summary(
+    summary: ProvenanceSummary,
+) -> Result<ProvenanceUiModel, ProvenanceSummaryError> {
+    let model = ProvenanceUiModel.new()
+    let inspector = ProvenanceInspector.new()
+    match inspector.install_summary(summary.clone()) {
+        .Ok(_) => ()
+        .Err(err) => return .Err(err)
+    }
+    model.inspector = inspector
+    model.file.declared_events = summary.event_count.clone()
+    model.file.declared_triggers = summary.trigger_count.clone()
+    .Ok(model)
+}
+
+pub fn provenance_ui_model_from_inspection(
+    inspection: ProvenanceInspection,
+) -> Result<ProvenanceUiModel, ProvenanceSummaryError> {
+    let model = ProvenanceUiModel.new()
+    let inspector = ProvenanceInspector.new()
+    match inspector.install_summary(inspection.summary.clone()) {
+        .Ok(_) => ()
+        .Err(err) => return .Err(err)
+    }
+    model.inspector = inspector
+    model.file = provenance_file_facts_from_interactive(inspection.interactive_summary.clone())
+    .Ok(model)
+}
+
+pub fn provenance_ui_model_from_scan(
+    path: str,
+    scan: McapScan,
+    context: ProvenanceContextEvidence,
+) -> Result<ProvenanceUiModel, ProvenanceSummaryError> {
+    let interactive_summary = interactive_provenance_summary_from_scan(path.clone(), scan.clone())
+    let summary = ProvenanceSummary.unknown()
+    if path.trim().len() > 0u64 {
+        summary.path = ProvenanceTextValue.known(path.clone())
+    } else {
+        summary.path = ProvenanceTextValue.missing()
+    }
+    summary.format = ProvenanceTextValue.known("MCAP")
+    summary.context = context.clone()
+    summary.event_count = match scan.declared_event_count {
+        .Some(count) => ProvenanceCountValue.known(count)
+        .None => ProvenanceCountValue.unknown()
+    }
+    summary.trigger_count = match scan.declared_trigger_count {
+        .Some(count) => ProvenanceCountValue.known(count)
+        .None => ProvenanceCountValue.unknown()
+    }
+    let model = ProvenanceUiModel.new()
+    let inspector = ProvenanceInspector.new()
+    match inspector.install_summary(summary.clone()) {
+        .Ok(_) => ()
+        .Err(err) => return .Err(err)
+    }
+    model.inspector = inspector
+    model.file = provenance_file_facts_from_interactive(interactive_summary)
+    .Ok(model)
+}
+
+pub fn ProvenanceUiModel.install_summary(
+    mut model: ProvenanceUiModel,
+    summary: ProvenanceSummary,
+) -> Result<u64, ProvenanceSummaryError> {
+    let inspector = model.inspector.clone()
+    let generation = match inspector.install_summary(summary.clone()) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    model.inspector = inspector
+    model.file.declared_events = summary.event_count.clone()
+    model.file.declared_triggers = summary.trigger_count.clone()
+    model.copy_notice = .None
+    .Ok(generation)
+}
+
+pub fn ProvenanceUiModel.set_file_facts(
+    mut model: ProvenanceUiModel,
+    facts: ProvenanceFileFacts,
+) {
+    model.file = facts.clone()
+    model.copy_notice = .None
+}
+
+pub fn ProvenanceUiModel.set_bias(
+    mut model: ProvenanceUiModel,
+    bias: ProvenanceBiasEvidence,
+) -> Result<(), ProvenanceBiasError> {
+    try { bias.validate()? } catch {
+        err => return .Err(err)
+    }
+    model.bias = bias.clone()
+    model.copy_notice = .None
+    .Ok(())
+}
+
+pub fn ProvenanceUiModel.set_frozen_summary(
+    mut model: ProvenanceUiModel,
+    summary: Option<FrozenContextSummary>,
+) {
+    model.frozen_summary = summary.clone()
+    model.copy_notice = .None
+}
+
+pub fn ProvenanceUiModel.set_metadata(
+    mut model: ProvenanceUiModel,
+    entries: Vec<ProvenanceMetadataEntry>,
+) {
+    model.metadata = entries.clone()
+    model.copy_notice = .None
+}
+
+pub fn ProvenanceUiModel.set_redaction(
+    mut model: ProvenanceUiModel,
+    mode: ProvenanceRedactionMode,
+) {
+    model.redaction = mode
+}
+
+pub fn ProvenanceUiModel.toggle_redaction(mut model: ProvenanceUiModel) {
+    model.redaction = match model.redaction {
+        ProvenanceRedactionMode.Full => ProvenanceRedactionMode.Redacted
+        ProvenanceRedactionMode.Redacted => ProvenanceRedactionMode.Full
+    }
+    model.inspector.focus = ProvenanceFocusTarget.ToggleRedaction
+}
+
+pub fn ProvenanceUiModel.begin_scan(mut model: ProvenanceUiModel, path: str) -> ProvenanceScanTicket {
+    let inspector = model.inspector.clone()
+    let ticket = inspector.begin_scan(path)
+    model.inspector = inspector
+    model.file = ProvenanceFileFacts {}
+    model.copy_notice = .None
+    ticket
+}
+
+pub fn ProvenanceUiModel.progress_scan(
+    mut model: ProvenanceUiModel,
+    generation: u64,
+    stage: ProvenanceScanStage,
+    bytes_scanned: u64,
+    total_bytes: ProvenanceByteTotal,
+) -> ProvenanceProgressOutcome {
+    let inspector = model.inspector.clone()
+    let outcome = inspector.progress_scan(generation, stage, bytes_scanned, total_bytes)
+    model.inspector = inspector
+    outcome
+}
+
+pub fn ProvenanceUiModel.cancel_scan(mut model: ProvenanceUiModel) -> ProvenanceCancelOutcome {
+    let inspector = model.inspector.clone()
+    let outcome = inspector.cancel_scan()
+    model.inspector = inspector
+    model.copy_notice = .None
+    outcome
+}
+
+pub fn ProvenanceUiModel.finish_scan(
+    mut model: ProvenanceUiModel,
+    generation: u64,
+    result: Result<ProvenanceSummary, ProvenanceInspectError>,
+) -> ProvenanceScanOutcome {
+    let inspector = model.inspector.clone()
+    let outcome = inspector.finish_scan(generation, result.clone())
+    model.inspector = inspector
+    match result {
+        .Ok(summary) => {
+            model.file.declared_events = summary.event_count.clone()
+            model.file.declared_triggers = summary.trigger_count.clone()
+        }
+        .Err(_) => ()
+    }
+    outcome
+}
+
+pub fn ProvenanceUiModel.loaded_summary(model: ProvenanceUiModel) -> Option<ProvenanceSummary> {
+    model.inspector.loaded_summary()
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceUiCopyKind { Path, FrozenSummary, FullProvenance }
+
+pub fn ProvenanceUiCopyKind.key(kind: ProvenanceUiCopyKind) -> str {
+    match kind {
+        ProvenanceUiCopyKind.Path => "path"
+        ProvenanceUiCopyKind.FrozenSummary => "frozen_summary"
+        ProvenanceUiCopyKind.FullProvenance => "full_provenance"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProvenanceUiCopyRequest {
+    pub kind: ProvenanceUiCopyKind
+    pub text: str
+    pub redacted: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceUiCopyBlocked {
+    NoSummaryLoaded
+    NoRecordingPath
+    NoFrozenSummary
+    InvalidSummary
+    InvalidBias
+}
+
+pub fn ProvenanceUiCopyBlocked.label(reason: ProvenanceUiCopyBlocked) -> str {
+    match reason {
+        ProvenanceUiCopyBlocked.NoSummaryLoaded => "Inspect a recording first."
+        ProvenanceUiCopyBlocked.NoRecordingPath => "The recording path is not known."
+        ProvenanceUiCopyBlocked.NoFrozenSummary => "No frozen recording context is available."
+        ProvenanceUiCopyBlocked.InvalidSummary => "The recording summary is invalid."
+        ProvenanceUiCopyBlocked.InvalidBias => "The bias evidence is invalid."
+    }
+}
+
+@derive(Eq, Show)
+pub enum ProvenanceUiCopyOutcome {
+    Copied { request: ProvenanceUiCopyRequest }
+    Unavailable { reason: ProvenanceUiCopyBlocked }
+}
+
+@derive(Eq, Show)
+pub struct ProvenanceUiCopyNotice {
+    pub kind: ProvenanceUiCopyKind
+    pub copied: bool
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub enum ProvenanceUiError {
+    NoSummary
+    Summary { source: ProvenanceSummaryError }
+    Bias { source: ProvenanceBiasError }
+}
+
+pub fn provenance_ui_full_provenance_text(model: ProvenanceUiModel) -> Result<str, ProvenanceUiError> {
+    let summary = match model.inspector.loaded_summary() {
+        .Some(value) => value
+        .None => return .Err(ProvenanceUiError.NoSummary)
+    }
+    let record = try {
+        render_provenance_record(summary.clone())?
+    } catch {
+        err => return .Err(ProvenanceUiError.Summary { source: err })
+    }
+    try {
+        model.bias.validate()?
+    } catch {
+        err => return .Err(ProvenanceUiError.Bias { source: err })
+    }
+    let out = ""
+    out.push("record=${record}\n")
+    out.push("file.source_bytes=${provenance_ui_count_text(model.file.source_bytes, "bytes")}\n")
+    out.push("file.summary=${model.file.summary_presence.label()}\n")
+    out.push("file.messages=${provenance_ui_count_text(model.file.message_count, "messages")}\n")
+    out.push("file.declared_events=${provenance_ui_count_text(model.file.declared_events, "events")}\n")
+    out.push("file.declared_triggers=${provenance_ui_count_text(model.file.declared_triggers, "triggers")}\n")
+    out.push("file.chunks=${provenance_ui_count_text(model.file.chunk_count, "chunks")}\n")
+    out.push("file.schemas=${provenance_ui_count_text(model.file.schema_count, "schemas")}\n")
+    out.push("file.channels=${provenance_ui_count_text(model.file.channel_count, "channels")}\n")
+    out.push("file.geometry=${model.file.geometry.label()}\n")
+    out.push("file.configuration_metadata=${model.file.configuration_metadata.label()}\n")
+    out.push("file.legacy_declarations=${model.file.legacy_declarations.label()}\n")
+    out.push("file.inspection_notes=${model.file.inspection_notes.label()}\n")
+    out.push("bias.status=${model.bias.status.as_str()};sensor=${model.bias.sensor};detail=${model.bias.detail}\n")
+    let bias_rows = model.bias.rows.clone()
+    for row in bias_rows {
+        out.push("bias.row=${row.key};label=${row.label};value=${row.value.label()};unit=${row.unit};note=${row.note}\n")
+    }
+    let metadata = model.metadata.clone()
+    for entry in metadata {
+        out.push("metadata=${entry.key};label=${entry.label};value=${entry.value.label()};detail=${entry.detail}\n")
+    }
+    match model.frozen_summary.clone() {
+        .Some(frozen) => {
+            out.push("frozen_context=${render_frozen_context_summary(frozen)}\n")
+        }
+        .None => ()
+    }
+    .Ok(out)
+}
+
+priv fn provenance_ui_count_text(value: ProvenanceCountValue, unit: str) -> str {
+    if value.status is ProvenanceValueStatus.Known {
+        "${value.value} ${unit}"
+    } else {
+        value.status.label()
+    }
+}
+
+pub fn ProvenanceUiModel.copy_path(mut model: ProvenanceUiModel) -> ProvenanceUiCopyOutcome {
+    model.inspector.focus = ProvenanceFocusTarget.CopyPath
+    let summary_opt = model.inspector.loaded_summary()
+    match summary_opt {
+        .None => {
+            let detail = ProvenanceUiCopyBlocked.NoSummaryLoaded.label()
+            model.copy_notice = .Some(ProvenanceUiCopyNotice {
+                kind: ProvenanceUiCopyKind.Path
+                copied: false
+                detail: detail.clone()
+            })
+            ProvenanceUiCopyOutcome.Unavailable { reason: ProvenanceUiCopyBlocked.NoSummaryLoaded }
+        }
+        .Some(summary) => {
+            if summary.path.status is ProvenanceValueStatus.Known && summary.path.value.len() > 0u64 {
+                let redacted = model.redaction is ProvenanceRedactionMode.Redacted
+                let text = provenance_ui_redact_path(summary.path.value.clone(), model.redaction)
+                let request = ProvenanceUiCopyRequest {
+                    kind: ProvenanceUiCopyKind.Path
+                    text: text
+                    redacted: redacted
+                }
+                model.copy_notice = .Some(ProvenanceUiCopyNotice {
+                    kind: ProvenanceUiCopyKind.Path
+                    copied: true
+                    detail: "Copied recording path.".clone()
+                })
+                ProvenanceUiCopyOutcome.Copied { request: request }
+            } else {
+                let detail = ProvenanceUiCopyBlocked.NoRecordingPath.label()
+                model.copy_notice = .Some(ProvenanceUiCopyNotice {
+                    kind: ProvenanceUiCopyKind.Path
+                    copied: false
+                    detail: detail.clone()
+                })
+                ProvenanceUiCopyOutcome.Unavailable { reason: ProvenanceUiCopyBlocked.NoRecordingPath }
+            }
+        }
+    }
+}
+
+pub fn ProvenanceUiModel.copy_frozen_summary(mut model: ProvenanceUiModel) -> ProvenanceUiCopyOutcome {
+    model.inspector.focus = ProvenanceFocusTarget.CopyFrozen
+    match model.frozen_summary.clone() {
+        .None => {
+            let detail = ProvenanceUiCopyBlocked.NoFrozenSummary.label()
+            model.copy_notice = .Some(ProvenanceUiCopyNotice {
+                kind: ProvenanceUiCopyKind.FrozenSummary
+                copied: false
+                detail: detail.clone()
+            })
+            ProvenanceUiCopyOutcome.Unavailable { reason: ProvenanceUiCopyBlocked.NoFrozenSummary }
+        }
+        .Some(summary) => {
+            let raw = render_frozen_context_summary(summary)
+            let redacted = model.redaction is ProvenanceRedactionMode.Redacted
+            let text = provenance_ui_redact(raw, model.redaction)
+            let request = ProvenanceUiCopyRequest {
+                kind: ProvenanceUiCopyKind.FrozenSummary
+                text: text
+                redacted: redacted
+            }
+            model.copy_notice = .Some(ProvenanceUiCopyNotice {
+                kind: ProvenanceUiCopyKind.FrozenSummary
+                copied: true
+                detail: "Copied frozen recording context.".clone()
+            })
+            ProvenanceUiCopyOutcome.Copied { request: request }
+        }
+    }
+}
+
+pub fn ProvenanceUiModel.copy_full_provenance(mut model: ProvenanceUiModel) -> ProvenanceUiCopyOutcome {
+    model.inspector.focus = ProvenanceFocusTarget.CopyFull
+    let raw = try {
+        provenance_ui_full_provenance_text(model.clone())?
+    } catch {
+        err => {
+            let reason = match err {
+                ProvenanceUiError.NoSummary => ProvenanceUiCopyBlocked.NoSummaryLoaded
+                ProvenanceUiError.Bias { .. } => ProvenanceUiCopyBlocked.InvalidBias
+                ProvenanceUiError.Summary { .. } => ProvenanceUiCopyBlocked.InvalidSummary
+            }
+            let detail = reason.label()
+            model.copy_notice = .Some(ProvenanceUiCopyNotice {
+                kind: ProvenanceUiCopyKind.FullProvenance
+                copied: false
+                detail: detail.clone()
+            })
+            return ProvenanceUiCopyOutcome.Unavailable { reason: reason }
+        }
+    }
+    let redacted = model.redaction is ProvenanceRedactionMode.Redacted
+    let text = provenance_ui_redact(raw, model.redaction)
+    let request = ProvenanceUiCopyRequest {
+        kind: ProvenanceUiCopyKind.FullProvenance
+        text: text
+        redacted: redacted
+    }
+    model.copy_notice = .Some(ProvenanceUiCopyNotice {
+        kind: ProvenanceUiCopyKind.FullProvenance
+        copied: true
+        detail: "Copied full recording provenance.".clone()
+    })
+    ProvenanceUiCopyOutcome.Copied { request: request }
+}
+
+@derive(Eq, Show)
+pub struct ProvenanceUiRow {
+    pub key: str
+    pub label: str
+    pub value: str
+    pub detail: str
+    pub tone: ContextUiTone
+    pub control: Option<ContextUiControl>
+}
+
+@derive(Eq, Show)
+pub struct ProvenanceUiSection {
+    pub key: str
+    pub title: str
+    pub detail: str
+    pub rows: Vec<ProvenanceUiRow>
+}
+
+priv fn provenance_ui_row(
+    key: str,
+    label: str,
+    value: str,
+    detail: str,
+    tone: ContextUiTone,
+) -> ContextUiRow {
+    ContextUiRow {
+        key: key.clone()
+        label: label.clone()
+        value: value.clone()
+        detail: detail.clone()
+        tone: tone
+        control: .None
+    }
+}
+
+priv fn provenance_ui_control(
+    metrics: ContextUiMetrics,
+    key: str,
+    label: str,
+    role: ContextUiControlRole,
+    state: ContextUiControlState,
+    description: str,
+    action: ContextUiAction,
+) -> ContextUiControl {
+    ContextUiControl {
+        key: key.clone()
+        label: label.clone()
+        role: role
+        state: state
+        focus_key: action.key()
+        description: description.clone()
+        action: action
+        min_target_height_pts: metrics.min_target_height_pts
+        min_target_width_pts: metrics.min_target_width_pts
+    }
+}
+
+priv fn provenance_ui_action_row(
+    metrics: ContextUiMetrics,
+    key: str,
+    label: str,
+    role: ContextUiControlRole,
+    state: ContextUiControlState,
+    description: str,
+    action: ContextUiAction,
+) -> ContextUiRow {
+    let control = provenance_ui_control(
+        metrics,
+        key.clone(),
+        label.clone(),
+        role,
+        state,
+        description.clone(),
+        action,
+    )
+    ContextUiRow {
+        key: key.clone()
+        label: label.clone()
+        value: state.label()
+        detail: if state.is_disabled() { description.clone() } else { "".clone() }
+        tone: if state.is_disabled() { ContextUiTone.Status } else { ContextUiTone.Neutral }
+        control: .Some(control)
+    }
+}
+
+priv fn provenance_ui_notice_rows(group: ProvenanceNoticeGroup) -> Vec<ContextUiRow> {
+    let rows: Vec<ContextUiRow> = []
+    let category = group.category
+    if group.status is ProvenanceValueStatus.Known {
+        let entries = group.entries.clone()
+        if entries.is_empty() {
+            rows.push(provenance_ui_row(
+                "provenance.notice.${category.key()}",
+                category.title(),
+                "None recorded",
+                category.summary(),
+                ContextUiTone.Status,
+            ))
+        } else {
+            let index = 0u64
+            for notice in entries {
+                rows.push(provenance_ui_row(
+                    "provenance.notice.${category.key()}.${index}",
+                    notice.label,
+                    notice.detail,
+                    category.summary(),
+                    ContextUiTone.Neutral,
+                ))
+                index += 1u64
+            }
+        }
+    } else {
+        rows.push(provenance_ui_row(
+            "provenance.notice.${category.key()}",
+            category.title(),
+            group.status.label(),
+            category.summary(),
+            ContextUiTone.Status,
+        ))
+    }
+    rows
+}
+
+priv fn provenance_ui_stage_row(evidence: ProvenanceStageEvidence) -> ContextUiRow {
+    provenance_ui_row(
+        "provenance.stage.${evidence.stage.key()}",
+        evidence.stage.label(),
+        evidence.label(),
+        evidence.stage.description(),
+        if evidence.status is ProvenanceValueStatus.Known { ContextUiTone.Success } else { ContextUiTone.Status },
+    )
+}
+
+priv fn provenance_ui_bias_rows(evidence: ProvenanceBiasEvidence) -> Vec<ContextUiRow> {
+    let rows: Vec<ContextUiRow> = []
+    let bias_detail = if evidence.detail.trim().len() > 0u64 {
+        evidence.detail.clone()
+    } else {
+        "Recorded sensor bias evidence.".clone()
+    }
+    rows.push(provenance_ui_row(
+        "provenance.bias.status",
+        "Bias evidence",
+        evidence.status.label(),
+        bias_detail,
+        match evidence.status {
+            ProvenanceValueStatus.Known => ContextUiTone.Success
+            ProvenanceValueStatus.LegacyUnknown | ProvenanceValueStatus.Unknown | ProvenanceValueStatus.Unavailable => ContextUiTone.Warning
+            ProvenanceValueStatus.Missing | ProvenanceValueStatus.NotApplicable => ContextUiTone.Status
+        },
+    ))
+    if evidence.sensor.trim().len() > 0u64 {
+        rows.push(provenance_ui_row(
+            "provenance.bias.sensor",
+            "Sensor",
+            evidence.sensor.clone(),
+            "Sensor identity for the bias evidence table.",
+            ContextUiTone.Neutral,
+        ))
+    }
+    if evidence.status is ProvenanceValueStatus.Known {
+        let source_rows = evidence.rows.clone()
+        for row in source_rows {
+            let row_value = row.value.clone()
+            let value_text = if row_value.status is ProvenanceValueStatus.Known && row.unit.trim().len() > 0u64 {
+                "${row_value.label()} ${row.unit}"
+            } else {
+                row_value.label()
+            }
+            let row_note = if row.note.trim().len() > 0u64 {
+                row.note.clone()
+            } else {
+                "Recorded bias evidence.".clone()
+            }
+            rows.push(provenance_ui_row(
+                "provenance.bias.${row.key}",
+                row.label,
+                value_text,
+                row_note,
+                if row_value.status is ProvenanceValueStatus.Known { ContextUiTone.Neutral } else { ContextUiTone.Status },
+            ))
+        }
+    }
+    rows
+}
+
+pub fn provenance_ui_outline(model: ProvenanceUiModel, rem: f32) -> ContextUiOutline {
+    let metrics = context_ui_metrics(rem)
+    let scanning = model.inspector.state.is_scanning()
+    let loaded = model.inspector.state.is_loaded()
+    let failed = model.inspector.state.is_failed()
+    let loaded_summary = model.inspector.loaded_summary()
+    let sections: Vec<ContextUiSection> = []
+
+    let status_rows: Vec<ContextUiRow> = [
+        provenance_ui_row(
+            "provenance.state",
+            "Inspection state",
+            model.inspector.state.key(),
+            "Read-only inspection state.",
+            if failed { ContextUiTone.Error } else if loaded { ContextUiTone.Success } else { ContextUiTone.Status },
+        ),
+        provenance_ui_row(
+            "provenance.generation",
+            "Scan version",
+            "${model.inspector.generation}",
+            "Newer scan generations supersede older results.",
+            ContextUiTone.Status,
+        ),
+    ]
+    match model.inspector.state.clone() {
+        ProvenanceScanState.Scanning { path, progress, .. } => {
+            status_rows.push(provenance_ui_row(
+                "provenance.scan-path",
+                "Scanning",
+                path,
+                "Recording being inspected.",
+                ContextUiTone.Status,
+            ))
+            status_rows.push(provenance_ui_row(
+                "provenance.scan-stage",
+                "Stage",
+                progress.stage.key(),
+                "Inspection progress stage.",
+                ContextUiTone.Status,
+            ))
+            status_rows.push(provenance_ui_row(
+                "provenance.scan-progress",
+                "Progress",
+                "${progress.bytes_scanned} bytes of ${progress.total_bytes.label()}",
+                match progress.fraction_basis_points() {
+                    .Some(bp) => "Scan progress is known."
+                    .None => "Total bytes are unknown; progress is pending."
+                },
+                ContextUiTone.Status,
+            ))
+        }
+        ProvenanceScanState.Failed { error, .. } => {
+            status_rows.push(provenance_ui_row(
+                "provenance.failure",
+                "Inspection failure",
+                error.label(),
+                "Inspection failed; retry is available.",
+                ContextUiTone.Error,
+            ))
+        }
+        ProvenanceScanState.Cancelled { .. } => {
+            status_rows.push(provenance_ui_row(
+                "provenance.cancelled",
+                "Inspection cancelled",
+                "Cancelled",
+                "Inspection stopped; no results were applied.",
+                ContextUiTone.Status,
+            ))
+        }
+        ProvenanceScanState.Idle | ProvenanceScanState.Loaded { .. } => ()
+    }
+    sections.push(ContextUiSection {
+        key: "provenance-status".clone()
+        title: "Inspection status".clone()
+        detail: "Read-only inspection.".clone()
+        rows: status_rows
+    })
+
+    let file_rows: Vec<ContextUiRow> = []
+    match loaded_summary.clone() {
+        .Some(summary) => {
+            file_rows.push(provenance_ui_row(
+                "provenance.path",
+                "Path",
+                summary.path.label(),
+                "Saved recording path.",
+                ContextUiTone.Neutral,
+            ))
+            file_rows.push(provenance_ui_row(
+                "provenance.format",
+                "Format",
+                summary.format.label(),
+                "Recording format.",
+                ContextUiTone.Neutral,
+            ))
+        }
+        .None => {
+            file_rows.push(provenance_ui_row(
+                "provenance.path",
+                "Path",
+                "Not loaded",
+                "No injected summary is loaded.",
+                ContextUiTone.Status,
+            ))
+            file_rows.push(provenance_ui_row(
+                "provenance.format",
+                "Format",
+                "Not loaded",
+                "No injected summary is loaded.",
+                ContextUiTone.Status,
+            ))
+        }
+    }
+    file_rows.push(provenance_ui_row(
+        "provenance.source-bytes",
+        "Source size",
+        provenance_ui_count_text(model.file.source_bytes, "bytes"),
+        "Reported by inspection; never measured from a UI estimate.",
+        ContextUiTone.Neutral,
+    ))
+    file_rows.push(provenance_ui_row(
+        "provenance.summary-presence",
+        "Summary statistics",
+        model.file.summary_presence.label(),
+        "Whether the recording contains MCAP summary statistics.",
+        ContextUiTone.Neutral,
+    ))
+    file_rows.push(provenance_ui_row(
+        "provenance.message-count",
+        "Message count",
+        provenance_ui_count_text(model.file.message_count, "messages"),
+        "Reported when summary statistics are present.",
+        ContextUiTone.Neutral,
+    ))
+    file_rows.push(provenance_ui_row(
+        "provenance.event-count-file",
+        "Event count",
+        provenance_ui_count_text(model.file.declared_events, "events"),
+        "Declared event count when present.",
+        ContextUiTone.Neutral,
+    ))
+    file_rows.push(provenance_ui_row(
+        "provenance.trigger-count-file",
+        "Trigger count",
+        provenance_ui_count_text(model.file.declared_triggers, "triggers"),
+        "Declared trigger count when present.",
+        ContextUiTone.Neutral,
+    ))
+    file_rows.push(provenance_ui_row(
+        "provenance.chunk-count",
+        "Chunk count",
+        provenance_ui_count_text(model.file.chunk_count, "chunks"),
+        "Recorded chunk count when present.",
+        ContextUiTone.Neutral,
+    ))
+    file_rows.push(provenance_ui_row(
+        "provenance.schema-count",
+        "Schema count",
+        provenance_ui_count_text(model.file.schema_count, "schemas"),
+        "Recorded schema count when present.",
+        ContextUiTone.Neutral,
+    ))
+    file_rows.push(provenance_ui_row(
+        "provenance.channel-count",
+        "Channel count",
+        provenance_ui_count_text(model.file.channel_count, "channels"),
+        "Recorded channel count when present.",
+        ContextUiTone.Neutral,
+    ))
+    file_rows.push(provenance_ui_row(
+        "provenance.geometry",
+        "Geometry",
+        model.file.geometry.label(),
+        "Sensor geometry when recorded.",
+        ContextUiTone.Neutral,
+    ))
+    sections.push(ContextUiSection {
+        key: "provenance-file".clone()
+        title: "File".clone()
+        detail: "The recording is never changed.".clone()
+        rows: file_rows
+    })
+
+    let declaration_rows: Vec<ContextUiRow> = []
+    match loaded_summary.clone() {
+        .Some(summary) => {
+            declaration_rows.push(provenance_ui_row(
+                "provenance.context",
+                "Recording context",
+                summary.context.label(),
+                "Recorded values, not scientific validation.",
+                if summary.context.status() is ProvenanceValueStatus.Known { ContextUiTone.Neutral } else { ContextUiTone.Status },
+            ))
+            match summary.context.clone() {
+                ProvenanceContextEvidence.Recorded(context) => {
+                    declaration_rows.push(provenance_ui_row(
+                        "provenance.context.intent",
+                        "Recording intent",
+                        context_ui_wire_intent_label(context.intent),
+                        "From the recording.",
+                        ContextUiTone.Neutral,
+                    ))
+                    declaration_rows.push(provenance_ui_row(
+                        "provenance.context.loading",
+                        "Loading mode",
+                        context_ui_loading_label(context.loading_mode),
+                        "From the recording.",
+                        ContextUiTone.Neutral,
+                    ))
+                    declaration_rows.push(provenance_ui_row(
+                        "provenance.context.calibration",
+                        "Calibration status",
+                        context_ui_calibration_label(context.calibration_status),
+                        "From the recording.",
+                        ContextUiTone.Neutral,
+                    ))
+                    for field in CONTEXT_UI_FIELDS {
+                        let state = context_ui_wire_field_state(context, field)
+                        declaration_rows.push(provenance_ui_row(
+                            "provenance.context.${field.key()}",
+                            context_field_label(field),
+                            context_ui_wire_field_value(context, field),
+                            "From the recording, not a scientific validation.",
+                            match state {
+                                ContextValueState.Unknown | ContextValueState.NotApplicable => ContextUiTone.Status
+                                ContextValueState.Known => ContextUiTone.Neutral
+                            },
+                        ))
+                    }
+                }
+                _ => ()
+            }
+        }
+        .None => {
+            declaration_rows.push(provenance_ui_row(
+                "provenance.context",
+                "Recording context",
+                "Not loaded",
+                "",
+                ContextUiTone.Status,
+            ))
+        }
+    }
+    sections.push(ContextUiSection {
+        key: "provenance-declaration".clone()
+        title: "Recording context".clone()
+        detail: "Read from the recording.".clone()
+        rows: declaration_rows
+    })
+
+    let configuration_rows: Vec<ContextUiRow> = match loaded_summary.clone() {
+        .Some(summary) => [
+            provenance_ui_stage_row(summary.requested_configuration),
+            provenance_ui_stage_row(summary.shadow_configuration),
+            provenance_ui_stage_row(summary.returned_configuration),
+            provenance_ui_stage_row(summary.readback_configuration),
+        ],
+        .None => [provenance_ui_row(
+            "provenance.configuration",
+            "Configuration",
+            "Not loaded",
+            "",
+            ContextUiTone.Status,
+        )],
+    }
+    sections.push(ContextUiSection {
+        key: "provenance-configuration".clone()
+        title: "Configuration".clone()
+        detail: "Requested, applied, driver and hardware values are shown separately.".clone()
+        rows: configuration_rows
+    })
+
+    sections.push(ContextUiSection {
+        key: "provenance-bias-evidence".clone()
+        title: "Sensor bias evidence".clone()
+        detail: "Recorded bias values only; unknown or legacy evidence stays explicit.".clone()
+        rows: provenance_ui_bias_rows(model.bias.clone())
+    })
+
+    let validation_rows: Vec<ContextUiRow> = match loaded_summary.clone() {
+        .Some(summary) => [
+            provenance_ui_row(
+                "provenance.completion",
+                "Completion",
+                summary.completion.label(),
+                "From the recording.",
+                if summary.completion is ProvenanceCompletion.Verified { ContextUiTone.Success } else { ContextUiTone.Status },
+            ),
+            provenance_ui_row(
+                "provenance.event-count",
+                "Event count",
+                summary.event_count.label(),
+                "Declared by the recording.",
+                ContextUiTone.Neutral,
+            ),
+            provenance_ui_row(
+                "provenance.trigger-count",
+                "Trigger count",
+                summary.trigger_count.label(),
+                "Declared by the recording.",
+                ContextUiTone.Neutral,
+            ),
+            provenance_ui_row(
+                "provenance.sha256",
+                "Source SHA-256",
+                summary.source_sha256.label(),
+                "Reported by the recording.",
+                ContextUiTone.Neutral,
+            ),
+        ],
+        .None => [provenance_ui_row(
+            "provenance.validation",
+            "Validation",
+            "Not loaded",
+            "",
+            ContextUiTone.Status,
+        )],
+    }
+    sections.push(ContextUiSection {
+        key: "provenance-validation".clone()
+        title: "Validation".clone()
+        detail: "Shown only as reported by the recording.".clone()
+        rows: validation_rows
+    })
+
+    let config_rows: Vec<ContextUiRow> = []
+    config_rows.push(provenance_ui_row(
+        "provenance.configuration-metadata",
+        "Configuration metadata",
+        model.file.configuration_metadata.label(),
+        "Metadata reported by inspection.",
+        if model.file.configuration_metadata.status is ProvenanceValueStatus.Known { ContextUiTone.Neutral } else { ContextUiTone.Status },
+    ))
+    let metadata_entries = model.metadata.clone()
+    for entry in metadata_entries {
+        config_rows.push(provenance_ui_row(
+            "provenance.metadata.${entry.key}",
+            entry.label,
+            entry.value.label(),
+            entry.detail,
+            if entry.value.status is ProvenanceValueStatus.Known { ContextUiTone.Neutral } else { ContextUiTone.Status },
+        ))
+    }
+    match loaded_summary.clone() {
+        .Some(summary) => {
+            let notice_rows = provenance_ui_notice_rows(summary.configuration_provenance.clone())
+            for row in notice_rows {
+                config_rows.push(row.clone())
+            }
+        }
+        .None => ()
+    }
+    sections.push(ContextUiSection {
+        key: "provenance-configuration-metadata".clone()
+        title: "Configuration metadata".clone()
+        detail: ProvenanceNoticeCategory.Configuration.summary()
+        rows: config_rows
+    })
+
+    let legacy_rows: Vec<ContextUiRow> = []
+    legacy_rows.push(provenance_ui_row(
+        "provenance.legacy-declarations-file",
+        "Older recording notes",
+        model.file.legacy_declarations.label(),
+        "Legacy declarations reported by inspection.",
+        if model.file.legacy_declarations.status is ProvenanceValueStatus.Known { ContextUiTone.Neutral } else { ContextUiTone.Status },
+    ))
+    match loaded_summary.clone() {
+        .Some(summary) => {
+            let notice_rows = provenance_ui_notice_rows(summary.legacy_declarations.clone())
+            for row in notice_rows {
+                legacy_rows.push(row.clone())
+            }
+        }
+        .None => ()
+    }
+    sections.push(ContextUiSection {
+        key: "provenance-legacy-declarations".clone()
+        title: "Older recording notes".clone()
+        detail: ProvenanceNoticeCategory.LegacyDeclaration.summary()
+        rows: legacy_rows
+    })
+
+    let inspection_rows: Vec<ContextUiRow> = []
+    inspection_rows.push(provenance_ui_row(
+        "provenance.inspection-notes-file",
+        "Inspection notes",
+        model.file.inspection_notes.label(),
+        "Inspection notes reported by inspection.",
+        if model.file.inspection_notes.status is ProvenanceValueStatus.Known { ContextUiTone.Neutral } else { ContextUiTone.Status },
+    ))
+    match loaded_summary.clone() {
+        .Some(summary) => {
+            let notice_rows = provenance_ui_notice_rows(summary.inspection_notes.clone())
+            for row in notice_rows {
+                inspection_rows.push(row.clone())
+            }
+        }
+        .None => ()
+    }
+    sections.push(ContextUiSection {
+        key: "provenance-inspection-notes".clone()
+        title: "Inspection notes".clone()
+        detail: ProvenanceNoticeCategory.Inspection.summary()
+        rows: inspection_rows
+    })
+
+    let frozen_rows: Vec<ContextUiRow> = []
+    match model.frozen_summary.clone() {
+        .Some(frozen) => {
+            frozen_rows.push(provenance_ui_row(
+                "provenance.frozen.complete",
+                "Frozen context complete",
+                if frozen.complete { "Yes" } else { "No" },
+                "Research completeness of the context used for recording.",
+                if frozen.complete { ContextUiTone.Success } else { ContextUiTone.Warning },
+            ))
+            frozen_rows.push(provenance_ui_row(
+                "provenance.frozen.intent",
+                "Intent",
+                frozen.intent_label,
+                "Frozen declaration.",
+                ContextUiTone.Neutral,
+            ))
+            frozen_rows.push(provenance_ui_row(
+                "provenance.frozen.missing",
+                "Missing fields",
+                context_ui_missing_fields_label(frozen.missing.clone()),
+                "Operator declaration completeness is not validation.",
+                ContextUiTone.Status,
+            ))
+        }
+        .None => {
+            frozen_rows.push(provenance_ui_row(
+                "provenance.frozen",
+                "Frozen context",
+                "Not available",
+                "A recording context freezes when recording starts.",
+                ContextUiTone.Status,
+            ))
+        }
+    }
+    sections.push(ContextUiSection {
+        key: "provenance-frozen".clone()
+        title: "Frozen context".clone()
+        detail: "Context snapshot frozen at recording start.".clone()
+        rows: frozen_rows
+    })
+
+    let inspect_state: ContextUiControlState = if scanning {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.ScanInProgress)
+    } else {
+        ContextUiControlState.Enabled
+    }
+    let cancel_state: ContextUiControlState = if scanning {
+        ContextUiControlState.Enabled
+    } else {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoActiveScan)
+    }
+    let copy_path_state: ContextUiControlState = if loaded {
+        match loaded_summary.clone() {
+            .Some(summary) if summary.path.status is ProvenanceValueStatus.Known && summary.path.value.len() > 0u64 => ContextUiControlState.Enabled,
+            _ => ContextUiControlState.Disabled(ContextUiDisabledReason.NoRecordingPath),
+        }
+    } else {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoSummaryLoaded)
+    }
+    let copy_frozen_state: ContextUiControlState = match model.frozen_summary.clone() {
+        .Some(_) => ContextUiControlState.Enabled,
+        .None => ContextUiControlState.Disabled(ContextUiDisabledReason.NoFrozenSummary),
+    }
+    let copy_full_state: ContextUiControlState = if loaded {
+        ContextUiControlState.Enabled
+    } else {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoSummaryLoaded)
+    }
+    let redaction_state: ContextUiControlState = match model.redaction {
+        ProvenanceRedactionMode.Full => ContextUiControlState.Off,
+        ProvenanceRedactionMode.Redacted => ContextUiControlState.On,
+    }
+    let action_rows: Vec<ContextUiRow> = [
+        provenance_ui_action_row(
+            metrics,
+            "provenance.action.inspect",
+            "Inspect recording",
+            ContextUiControlRole.Button,
+            inspect_state,
+            "Read a saved recording without changing it.",
+            ContextUiAction.ProvenanceInspect,
+        ),
+        provenance_ui_action_row(
+            metrics,
+            "provenance.action.cancel",
+            "Cancel inspection",
+            ContextUiControlRole.Button,
+            cancel_state,
+            "Stop the current inspection.",
+            ContextUiAction.ProvenanceCancel,
+        ),
+        provenance_ui_action_row(
+            metrics,
+            "provenance.action.copy-path",
+            "Copy recording path",
+            ContextUiControlRole.Button,
+            copy_path_state,
+            "Copy the recording path.",
+            ContextUiAction.ProvenanceCopyPath,
+        ),
+        provenance_ui_action_row(
+            metrics,
+            "provenance.action.copy-frozen",
+            "Copy frozen summary",
+            ContextUiControlRole.Button,
+            copy_frozen_state,
+            "Copy the frozen recording context summary.",
+            ContextUiAction.ProvenanceCopyFrozen,
+        ),
+        provenance_ui_action_row(
+            metrics,
+            "provenance.action.copy-full",
+            "Copy full provenance",
+            ContextUiControlRole.Button,
+            copy_full_state,
+            "Copy file, context, configuration, bias evidence and notices.",
+            ContextUiAction.ProvenanceCopyFull,
+        ),
+        provenance_ui_action_row(
+            metrics,
+            "provenance.action.redaction",
+            "Redact copied provenance",
+            ContextUiControlRole.Toggle,
+            redaction_state,
+            "Redact sensitive fields in copied provenance.",
+            ContextUiAction.ProvenanceToggleRedaction,
+        ),
+        provenance_ui_action_row(
+            metrics,
+            "provenance.action.close",
+            "Close inspector",
+            ContextUiControlRole.Button,
+            ContextUiControlState.Enabled,
+            "Close this window.",
+            ContextUiAction.ProvenanceClose,
+        ),
+    ]
+    sections.push(ContextUiSection {
+        key: "provenance-actions".clone()
+        title: "Actions".clone()
+        detail: "Read only; the recording is never changed.".clone()
+        rows: action_rows
+    })
+
+    let notices: Vec<ContextUiNotice> = []
+    match model.inspector.state.clone() {
+        ProvenanceScanState.Failed { error, .. } => {
+            let retry = provenance_ui_control(
+                metrics,
+                "provenance-notice-retry",
+                "Inspect recording",
+                ContextUiControlRole.Button,
+                ContextUiControlState.Enabled,
+                "Try inspecting the recording again.",
+                ContextUiAction.ProvenanceInspect,
+            )
+            notices.push(ContextUiNotice {
+                key: "provenance-scan-failed".clone()
+                severity: ContextUiNoticeSeverity.Error
+                title: "Recording inspection failed".clone()
+                detail: error.label()
+                placement: ContextUiNoticePlacement.OverlayTray
+                actions: [retry]
+            })
+        }
+        ProvenanceScanState.Cancelled { .. } => {
+            let retry = provenance_ui_control(
+                metrics,
+                "provenance-notice-retry",
+                "Inspect recording",
+                ContextUiControlRole.Button,
+                ContextUiControlState.Enabled,
+                "Try inspecting the recording again.",
+                ContextUiAction.ProvenanceInspect,
+            )
+            notices.push(ContextUiNotice {
+                key: "provenance-scan-cancelled".clone()
+                severity: ContextUiNoticeSeverity.Advisory
+                title: "Recording inspection cancelled".clone()
+                detail: "Inspection stopped. No results were applied.".clone()
+                placement: ContextUiNoticePlacement.OverlayTray
+                actions: [retry]
+            })
+        }
+        ProvenanceScanState.Idle
+        | ProvenanceScanState.Scanning { .. }
+        | ProvenanceScanState.Loaded { .. } => ()
+    }
+    match model.bias.status {
+        ProvenanceValueStatus.Unknown
+        | ProvenanceValueStatus.Missing
+        | ProvenanceValueStatus.Unavailable
+        | ProvenanceValueStatus.LegacyUnknown => {
+            let actions: Vec<ContextUiControl> = []
+            notices.push(ContextUiNotice {
+                key: "provenance-bias-unconfirmed".clone()
+                severity: ContextUiNoticeSeverity.Status
+                title: "Bias evidence is not confirmed".clone()
+                detail: model.bias.detail.clone()
+                placement: ContextUiNoticePlacement.OverlayTray
+                actions: actions
+            })
+        }
+        ProvenanceValueStatus.Known
+        | ProvenanceValueStatus.NotApplicable => ()
+    }
+    match model.copy_notice.clone() {
+        .Some(notice) if !notice.copied => {
+            let actions: Vec<ContextUiControl> = []
+            notices.push(ContextUiNotice {
+                key: "provenance-copy-unavailable".clone()
+                severity: ContextUiNoticeSeverity.Advisory
+                title: "Nothing was copied".clone()
+                detail: notice.detail
+                placement: ContextUiNoticePlacement.OverlayTray
+                actions: actions
+            })
+        }
+        _ => ()
+    }
+
+    ContextUiOutline {
+        surface: ContextUiSurface.Provenance
+        role: ContextUiDialogRole.Inspector
+        title: "Recording details".clone()
+        subtitle: "Read-only summary of a saved recording.".clone()
+        focus_key: model.inspector.focus.key()
+        dirty: false
+        metrics: metrics
+        sections: sections
+        notices: notices
+    }
+}

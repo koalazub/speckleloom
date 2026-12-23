@@ -1,0 +1,1737 @@
+namespace prophesee_capture
+
+pub const PREVIEW_MIN_ZOOM: f32 = 1.0f32
+pub const PREVIEW_MAX_ZOOM: f32 = 64.0f32
+pub const PREVIEW_KEY_ZOOM_FACTOR: f32 = 1.25f32
+pub const PREVIEW_KEY_PAN_FRACTION: f32 = 0.1f32
+pub const PREVIEW_WHEEL_ZOOM_RATE: f32 = 0.0025f32
+pub const PREVIEW_WHEEL_PRECISE_RATE: f32 = 0.005f32
+pub const PREVIEW_WHEEL_FACTOR_MIN: f32 = 0.25f32
+pub const PREVIEW_WHEEL_FACTOR_MAX: f32 = 4.0f32
+pub const PREVIEW_MAGNIFIER_ZOOM: f32 = 2.5f32
+pub const PREVIEW_ROI_MIN_SIZE_PX: u32 = 4u32
+
+@derive(Copy, Eq, Show)
+pub enum PreviewSource {
+    Unknown
+    Camera
+    Synthetic
+    Replay
+}
+
+pub fn PreviewSource.label(source: PreviewSource) -> str {
+    match source {
+        PreviewSource.Unknown => "Unknown source"
+        PreviewSource.Camera => "Camera"
+        PreviewSource.Synthetic => "Test source"
+        PreviewSource.Replay => "Replay"
+    }
+}
+
+pub fn PreviewSource.provenance(source: PreviewSource) -> PlotProvenance {
+    match source {
+        PreviewSource.Unknown => PlotProvenance.Unknown
+        PreviewSource.Camera => PlotProvenance.Live
+        PreviewSource.Synthetic => PlotProvenance.Synthetic
+        PreviewSource.Replay => PlotProvenance.Replay
+    }
+}
+
+pub fn PreviewSource.provenance_label(source: PreviewSource) -> str {
+    source.provenance().badge().label.clone()
+}
+
+pub fn PreviewSource.is_known(source: PreviewSource) -> bool {
+    match source {
+        PreviewSource.Unknown => false
+        PreviewSource.Camera | PreviewSource.Synthetic | PreviewSource.Replay => true
+    }
+}
+
+pub fn preview_source_from_selection(selected_source: u64) -> PreviewSource {
+    match selected_source {
+        0u64 => PreviewSource.Camera
+        1u64 => PreviewSource.Synthetic
+        2u64 => PreviewSource.Replay
+        _ => PreviewSource.Unknown
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewSensorDimensions {
+    Unknown
+    Known { width: u32, height: u32 }
+}
+
+pub fn PreviewSensorDimensions.label(dimensions: PreviewSensorDimensions) -> str {
+    match dimensions {
+        PreviewSensorDimensions.Unknown => "Unknown dimensions"
+        PreviewSensorDimensions.Known { width, height } => "${width} × ${height} px"
+    }
+}
+
+pub fn PreviewSensorDimensions.is_known(dimensions: PreviewSensorDimensions) -> bool {
+    dimensions is PreviewSensorDimensions.Known { .. }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewFrameDescriptor {
+    NoFrame { source: PreviewSource }
+    Frame { source: PreviewSource, sequence: u64, width: u32, height: u32 }
+}
+
+pub fn PreviewFrameDescriptor.source(descriptor: PreviewFrameDescriptor) -> PreviewSource {
+    match descriptor {
+        PreviewFrameDescriptor.NoFrame { source } => source
+        PreviewFrameDescriptor.Frame { source, .. } => source
+    }
+}
+
+pub fn PreviewFrameDescriptor.provenance(descriptor: PreviewFrameDescriptor) -> PlotProvenance {
+    descriptor.source().provenance()
+}
+
+pub fn PreviewFrameDescriptor.provenance_label(descriptor: PreviewFrameDescriptor) -> str {
+    descriptor.provenance().badge().label.clone()
+}
+
+pub fn PreviewFrameDescriptor.dimensions(descriptor: PreviewFrameDescriptor) -> PreviewSensorDimensions {
+    match descriptor {
+        PreviewFrameDescriptor.NoFrame { .. } => PreviewSensorDimensions.Unknown
+        PreviewFrameDescriptor.Frame { width, height, .. } => {
+            if width > 0u32 && height > 0u32 {
+                PreviewSensorDimensions.Known { width, height }
+            } else {
+                PreviewSensorDimensions.Unknown
+            }
+        }
+    }
+}
+
+pub fn PreviewFrameDescriptor.has_frame(descriptor: PreviewFrameDescriptor) -> bool {
+    descriptor is PreviewFrameDescriptor.Frame { .. }
+}
+
+pub fn PreviewFrameDescriptor.sequence(descriptor: PreviewFrameDescriptor) -> Option<u64> {
+    match descriptor {
+        PreviewFrameDescriptor.NoFrame { .. } => .None
+        PreviewFrameDescriptor.Frame { sequence, .. } => .Some(sequence)
+    }
+}
+
+pub fn PreviewFrameDescriptor.sensor_label(descriptor: PreviewFrameDescriptor) -> str {
+    descriptor.dimensions().label()
+}
+
+pub fn PreviewFrameDescriptor.accessible_label(descriptor: PreviewFrameDescriptor) -> str {
+    match descriptor {
+        PreviewFrameDescriptor.NoFrame { source } => {
+            if source.is_known() {
+                "Event preview, ${source.label()}, no frame, sensor dimensions Unknown"
+            } else {
+                "Event preview, no source selected, no frame, sensor dimensions Unknown"
+            }
+        }
+        PreviewFrameDescriptor.Frame { source, sequence, width, height } => {
+            "Event preview, ${source.label()}, ${source.provenance_label()}, frame ${sequence}, ${width} × ${height} px"
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PreviewViewport {
+    pub width_pt: f32 = 0.0f32
+    pub height_pt: f32 = 0.0f32
+}
+
+pub fn PreviewViewport.is_valid(viewport: PreviewViewport) -> bool {
+    std.f32.is_finite(viewport.width_pt)
+        && std.f32.is_finite(viewport.height_pt)
+        && viewport.width_pt > 0.0f32
+        && viewport.height_pt > 0.0f32
+}
+
+pub fn PreviewViewport.new(width_pt: f32, height_pt: f32) -> Result<PreviewViewport, PreviewInteractionError> {
+    let viewport = PreviewViewport { width_pt, height_pt }
+    if !viewport.is_valid() {
+        return .Err(PreviewInteractionError.InvalidViewport)
+    }
+    .Ok(viewport)
+}
+
+@derive(Copy, Eq, Show)
+pub struct PreviewTransform {
+    pub zoom: f32 = 1.0f32
+    pub center_x: f32 = 0.5f32
+    pub center_y: f32 = 0.5f32
+}
+
+pub fn PreviewTransform.fit() -> PreviewTransform {
+    PreviewTransform {
+        zoom: 1.0f32
+        center_x: 0.5f32
+        center_y: 0.5f32
+    }
+}
+
+priv fn preview_clamp_f32(value: f32, low: f32, high: f32) -> f32 {
+    if !std.f32.is_finite(value) {
+        return low
+    }
+    if value < low {
+        low
+    } else if value > high {
+        high
+    } else {
+        value
+    }
+}
+
+priv fn preview_clamp_f64(value: f64, low: f64, high: f64) -> f64 {
+    if !std.f64.is_finite(value) {
+        return low
+    }
+    if value < low {
+        low
+    } else if value > high {
+        high
+    } else {
+        value
+    }
+}
+
+priv fn preview_transform_center_bounds(zoom: f32) -> (f32, f32) {
+    let half: f32 = 0.5f32 / zoom
+    (half, 1.0f32 - half)
+}
+
+pub fn PreviewTransform.is_valid(transform: PreviewTransform) -> bool {
+    if !std.f32.is_finite(transform.zoom)
+        || !std.f32.is_finite(transform.center_x)
+        || !std.f32.is_finite(transform.center_y)
+    {
+        return false
+    }
+    if transform.zoom < PREVIEW_MIN_ZOOM || transform.zoom > PREVIEW_MAX_ZOOM {
+        return false
+    }
+    let bounds = preview_transform_center_bounds(transform.zoom)
+    transform.center_x >= bounds.0 - 0.00001f32
+        && transform.center_x <= bounds.1 + 0.00001f32
+        && transform.center_y >= bounds.0 - 0.00001f32
+        && transform.center_y <= bounds.1 + 0.00001f32
+}
+
+pub fn PreviewTransform.label(transform: PreviewTransform) -> str {
+    if !transform.is_valid() {
+        return "Unknown view transform"
+    }
+    if transform.zoom <= 1.0001f32 {
+        "Fit to window"
+    } else {
+        let zoom_text = std.text.fmt_f32_fixed(transform.zoom, 2u64)
+        "${zoom_text}× zoom"
+    }
+}
+
+pub fn PreviewTransform.accessible_label(transform: PreviewTransform) -> str {
+    if !transform.is_valid() {
+        return "Preview view transform Unknown"
+    }
+    let zoom_text = std.text.fmt_f32_fixed(transform.zoom, 2u64)
+    let center_x_text = std.text.fmt_f32_fixed(transform.center_x, 3u64)
+    let center_y_text = std.text.fmt_f32_fixed(transform.center_y, 3u64)
+    "Preview view ${zoom_text}× zoom, center ${center_x_text}, ${center_y_text}"
+}
+
+priv fn preview_pointer_is_finite(x_pt: f32, y_pt: f32) -> bool {
+    std.f32.is_finite(x_pt) && std.f32.is_finite(y_pt)
+}
+
+priv fn preview_pointer_sensor_fraction_f64(
+    transform: PreviewTransform,
+    viewport: PreviewViewport,
+    x_pt: f32,
+    y_pt: f32,
+) -> Option<(f64, f64)> {
+    if !viewport.is_valid() || !transform.is_valid() || !preview_pointer_is_finite(x_pt, y_pt) {
+        return .None
+    }
+    let u: f64 = preview_clamp_f64(x_pt.to_f64() / viewport.width_pt.to_f64(), 0.0f64, 1.0f64)
+    let v: f64 = preview_clamp_f64(y_pt.to_f64() / viewport.height_pt.to_f64(), 0.0f64, 1.0f64)
+    let zoom: f64 = transform.zoom.to_f64()
+    let sensor_x: f64 = preview_clamp_f64(
+        transform.center_x.to_f64() + (u - 0.5f64) / zoom,
+        0.0f64,
+        1.0f64,
+    )
+    let sensor_y: f64 = preview_clamp_f64(
+        transform.center_y.to_f64() + (v - 0.5f64) / zoom,
+        0.0f64,
+        1.0f64,
+    )
+    .Some((sensor_x, sensor_y))
+}
+
+pub fn preview_pointer_sensor_fraction(
+    transform: PreviewTransform,
+    viewport: PreviewViewport,
+    x_pt: f32,
+    y_pt: f32,
+) -> Option<(f32, f32)> {
+    match preview_pointer_sensor_fraction_f64(transform, viewport, x_pt, y_pt) {
+        .Some((sensor_x, sensor_y)) => .Some((sensor_x.to_f32(), sensor_y.to_f32())),
+        .None => .None,
+    }
+}
+
+priv fn preview_fraction_to_pixel(fraction: f64, extent: u32) -> u32 {
+    if extent == 0u32 {
+        return 0u32
+    }
+    let clamped: f64 = preview_clamp_f64(fraction, 0.0f64, 1.0f64)
+    let scaled: f64 = std.f64.floor(clamped * extent.to_f64() + 1e-9)
+    let value: u32 = scaled.to_u64().to_u32()
+    if value >= extent {
+        extent - 1u32
+    } else {
+        value
+    }
+}
+
+pub fn preview_transform_zoom_at(
+    transform: PreviewTransform,
+    viewport: PreviewViewport,
+    x_pt: f32,
+    y_pt: f32,
+    factor: f32,
+) -> Result<PreviewTransform, PreviewInteractionError> {
+    if !viewport.is_valid() {
+        return .Err(PreviewInteractionError.InvalidViewport)
+    }
+    if !preview_pointer_is_finite(x_pt, y_pt) {
+        return .Err(PreviewInteractionError.InvalidPointer)
+    }
+    if !std.f32.is_finite(factor) || factor <= 0.0f32 {
+        return .Err(PreviewInteractionError.InvalidZoomFactor { factor })
+    }
+    if !transform.is_valid() {
+        return .Err(PreviewInteractionError.InvalidTransform)
+    }
+    let u: f32 = preview_clamp_f32(x_pt / viewport.width_pt, 0.0f32, 1.0f32)
+    let v: f32 = preview_clamp_f32(y_pt / viewport.height_pt, 0.0f32, 1.0f32)
+    let old_zoom: f32 = transform.zoom
+    let raw_zoom: f32 = old_zoom * factor
+    let new_zoom: f32 = if !std.f32.is_finite(raw_zoom) {
+        if factor > 1.0f32 { PREVIEW_MAX_ZOOM } else { PREVIEW_MIN_ZOOM }
+    } else {
+        preview_clamp_f32(raw_zoom, PREVIEW_MIN_ZOOM, PREVIEW_MAX_ZOOM)
+    }
+    let anchor_x: f32 = transform.center_x + (u - 0.5f32) / old_zoom
+    let anchor_y: f32 = transform.center_y + (v - 0.5f32) / old_zoom
+    let raw_center_x: f32 = anchor_x - (u - 0.5f32) / new_zoom
+    let raw_center_y: f32 = anchor_y - (v - 0.5f32) / new_zoom
+    let bounds = preview_transform_center_bounds(new_zoom)
+    let center_x: f32 = preview_clamp_f32(raw_center_x, bounds.0, bounds.1)
+    let center_y: f32 = preview_clamp_f32(raw_center_y, bounds.0, bounds.1)
+    .Ok(PreviewTransform {
+        zoom: new_zoom
+        center_x: center_x
+        center_y: center_y
+    })
+}
+
+priv fn preview_transform_pan_fraction(
+    transform: PreviewTransform,
+    dx_fraction: f32,
+    dy_fraction: f32,
+) -> PreviewTransform {
+    if !transform.is_valid() || !std.f32.is_finite(dx_fraction) || !std.f32.is_finite(dy_fraction) {
+        return PreviewTransform.fit()
+    }
+    let bounds = preview_transform_center_bounds(transform.zoom)
+    let center_x: f32 = preview_clamp_f32(
+        transform.center_x - dx_fraction / transform.zoom,
+        bounds.0,
+        bounds.1,
+    )
+    let center_y: f32 = preview_clamp_f32(
+        transform.center_y - dy_fraction / transform.zoom,
+        bounds.0,
+        bounds.1,
+    )
+    PreviewTransform {
+        zoom: transform.zoom
+        center_x: center_x
+        center_y: center_y
+    }
+}
+
+pub fn preview_transform_pan(
+    transform: PreviewTransform,
+    viewport: PreviewViewport,
+    dx_pt: f32,
+    dy_pt: f32,
+) -> Result<PreviewTransform, PreviewInteractionError> {
+    if !viewport.is_valid() {
+        return .Err(PreviewInteractionError.InvalidViewport)
+    }
+    if !std.f32.is_finite(dx_pt) || !std.f32.is_finite(dy_pt) {
+        return .Err(PreviewInteractionError.InvalidPointer)
+    }
+    if !transform.is_valid() {
+        return .Err(PreviewInteractionError.InvalidTransform)
+    }
+    let dx_fraction: f32 = dx_pt / viewport.width_pt
+    let dy_fraction: f32 = dy_pt / viewport.height_pt
+    .Ok(preview_transform_pan_fraction(transform, dx_fraction, dy_fraction))
+}
+
+@derive(Copy, Eq, Show)
+pub struct PreviewRoi {
+    pub x_min_px: u32
+    pub y_min_px: u32
+    pub x_max_exclusive_px: u32
+    pub y_max_exclusive_px: u32
+}
+
+pub fn PreviewRoi.width_px(roi: PreviewRoi) -> u32 {
+    std.u32.saturating_sub(roi.x_max_exclusive_px, roi.x_min_px)
+}
+
+pub fn PreviewRoi.height_px(roi: PreviewRoi) -> u32 {
+    std.u32.saturating_sub(roi.y_max_exclusive_px, roi.y_min_px)
+}
+
+pub fn PreviewRoi.is_valid_for(roi: PreviewRoi, width: u32, height: u32) -> bool {
+    width > 0u32
+        && height > 0u32
+        && roi.x_min_px < roi.x_max_exclusive_px
+        && roi.y_min_px < roi.y_max_exclusive_px
+        && roi.x_max_exclusive_px <= width
+        && roi.y_max_exclusive_px <= height
+}
+
+pub fn PreviewRoi.meets_minimum(roi: PreviewRoi) -> bool {
+    roi.width_px() >= PREVIEW_ROI_MIN_SIZE_PX && roi.height_px() >= PREVIEW_ROI_MIN_SIZE_PX
+}
+
+pub fn PreviewRoi.label(roi: PreviewRoi) -> str {
+    "X [${roi.x_min_px}, ${roi.x_max_exclusive_px}) · Y [${roi.y_min_px}, ${roi.y_max_exclusive_px}) px"
+}
+
+pub fn PreviewRoi.filter_spec(roi: PreviewRoi) -> EventFilterSpec {
+    EventFilterSpec.SpatialRoi {
+        x_min: roi.x_min_px
+        y_min: roi.y_min_px
+        x_max_exclusive: roi.x_max_exclusive_px
+        y_max_exclusive: roi.y_max_exclusive_px
+    }
+}
+
+priv fn preview_roi_from_pixels(
+    start_x_px: u32,
+    start_y_px: u32,
+    current_x_px: u32,
+    current_y_px: u32,
+    width: u32,
+    height: u32,
+) -> PreviewRoi {
+    let sx: u32 = if width == 0u32 { 0u32 } else if start_x_px >= width { width - 1u32 } else { start_x_px }
+    let sy: u32 = if height == 0u32 { 0u32 } else if start_y_px >= height { height - 1u32 } else { start_y_px }
+    let cx: u32 = if width == 0u32 { 0u32 } else if current_x_px >= width { width - 1u32 } else { current_x_px }
+    let cy: u32 = if height == 0u32 { 0u32 } else if current_y_px >= height { height - 1u32 } else { current_y_px }
+    let x_min: u32 = if sx < cx { sx } else { cx }
+    let x_max_inclusive: u32 = if sx > cx { sx } else { cx }
+    let y_min: u32 = if sy < cy { sy } else { cy }
+    let y_max_inclusive: u32 = if sy > cy { sy } else { cy }
+    let x_max_exclusive: u32 = if width == 0u32 {
+        0u32
+    } else if x_max_inclusive >= width - 1u32 {
+        width
+    } else {
+        x_max_inclusive + 1u32
+    }
+    let y_max_exclusive: u32 = if height == 0u32 {
+        0u32
+    } else if y_max_inclusive >= height - 1u32 {
+        height
+    } else {
+        y_max_inclusive + 1u32
+    }
+    PreviewRoi {
+        x_min_px: x_min
+        y_min_px: y_min
+        x_max_exclusive_px: x_max_exclusive
+        y_max_exclusive_px: y_max_exclusive
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewFreezeState {
+    Live
+    Frozen { anchor_u: f32, anchor_v: f32, zoom: f32 }
+}
+
+pub fn PreviewFreezeState.is_frozen(state: PreviewFreezeState) -> bool {
+    state is PreviewFreezeState.Frozen { .. }
+}
+
+pub fn PreviewFreezeState.label(state: PreviewFreezeState) -> str {
+    match state {
+        PreviewFreezeState.Live => "Live"
+        PreviewFreezeState.Frozen { .. } => "Frozen magnifier"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewActiveGesture {
+    None
+    Pan { last_x_pt: f32, last_y_pt: f32 }
+    Magnifier { anchor_u: f32, anchor_v: f32 }
+    Roi { start_x_px: u32, start_y_px: u32, current_x_px: u32, current_y_px: u32 }
+}
+
+pub fn PreviewActiveGesture.is_active(gesture: PreviewActiveGesture) -> bool {
+    !(gesture is PreviewActiveGesture.None)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewInteractionKey {
+    ZoomIn
+    ZoomOut
+    Fit
+    ClearRoi
+    PanLeft
+    PanRight
+    PanUp
+    PanDown
+    Cancel
+}
+
+pub fn PreviewInteractionKey.label(key: PreviewInteractionKey) -> str {
+    match key {
+        PreviewInteractionKey.ZoomIn => "Zoom in"
+        PreviewInteractionKey.ZoomOut => "Zoom out"
+        PreviewInteractionKey.Fit => "Fit preview"
+        PreviewInteractionKey.ClearRoi => "Clear spatial ROI"
+        PreviewInteractionKey.PanLeft => "Pan left"
+        PreviewInteractionKey.PanRight => "Pan right"
+        PreviewInteractionKey.PanUp => "Pan up"
+        PreviewInteractionKey.PanDown => "Pan down"
+        PreviewInteractionKey.Cancel => "Cancel preview interaction"
+    }
+}
+
+pub fn PreviewInteractionKey.shortcut(key: PreviewInteractionKey) -> str {
+    match key {
+        PreviewInteractionKey.ZoomIn => "+"
+        PreviewInteractionKey.ZoomOut => "-"
+        PreviewInteractionKey.Fit => "0"
+        PreviewInteractionKey.ClearRoi => "c"
+        PreviewInteractionKey.PanLeft => "Left arrow"
+        PreviewInteractionKey.PanRight => "Right arrow"
+        PreviewInteractionKey.PanUp => "Up arrow"
+        PreviewInteractionKey.PanDown => "Down arrow"
+        PreviewInteractionKey.Cancel => "Escape"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewInteractionEffect {
+    None
+    TransformChanged
+    Fit
+    FreezeChanged { frozen: bool }
+    FrameUpdated
+    FrameHeldFrozen
+    FrameCleared
+    RoiStarted
+    RoiUpdated
+    RoiSelected { roi: PreviewRoi }
+    RoiCleared
+    GestureCancelled
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewInteractionError {
+    InvalidViewport
+    InvalidPointer
+    InvalidZoomFactor { factor: f32 }
+    InvalidWheelDelta { delta_pt: f32 }
+    InvalidPinchScale { scale_factor: f32 }
+    InvalidTransform
+    InvalidFrameDimensions { width: u32, height: u32 }
+    FrameUnavailable
+    FrameSequenceRegressed { previous: u64, received: u64 }
+    SensorGeometryUnknown
+    NoActiveGesture
+    RoiTooSmall { width_px: u32, height_px: u32 }
+}
+
+pub fn PreviewInteractionError.message(error: PreviewInteractionError) -> str {
+    match error {
+        PreviewInteractionError.InvalidViewport => "Preview viewport has no usable size."
+        PreviewInteractionError.InvalidPointer => "Preview pointer coordinates are not finite."
+        PreviewInteractionError.InvalidZoomFactor { factor } => {
+            let factor_text = std.text.fmt_f32_fixed(factor, 3u64)
+            "Preview zoom factor ${factor_text} is invalid."
+        }
+        PreviewInteractionError.InvalidWheelDelta { delta_pt } => {
+            let delta_text = std.text.fmt_f32_fixed(delta_pt, 3u64)
+            "Preview wheel delta ${delta_text} is invalid."
+        }
+        PreviewInteractionError.InvalidPinchScale { scale_factor } => {
+            let scale_text = std.text.fmt_f32_fixed(scale_factor, 3u64)
+            "Preview pinch scale ${scale_text} is invalid."
+        }
+        PreviewInteractionError.InvalidTransform => "Preview view transform is invalid."
+        PreviewInteractionError.InvalidFrameDimensions { width, height } => "Preview frame dimensions ${width} × ${height} px are not positive."
+        PreviewInteractionError.FrameUnavailable => "Preview frame is not available."
+        PreviewInteractionError.FrameSequenceRegressed { previous, received } => "Preview frame ${received} is older than ${previous}."
+        PreviewInteractionError.SensorGeometryUnknown => "Preview sensor geometry is Unknown."
+        PreviewInteractionError.NoActiveGesture => "No preview gesture is active."
+        PreviewInteractionError.RoiTooSmall { width_px, height_px } => "Spatial ROI ${width_px} × ${height_px} px is smaller than ${PREVIEW_ROI_MIN_SIZE_PX} px."
+    }
+}
+
+pub enum PreviewInteractionMsg {
+    Resize { width_pt: f32, height_pt: f32 }
+    FramePresented { source: PreviewSource, sequence: u64, width: u32, height: u32 }
+    FrameCleared { source: PreviewSource }
+    PointerDown { x_pt: f32, y_pt: f32, shift: bool }
+    PointerMove { x_pt: f32, y_pt: f32 }
+    PointerUp { x_pt: f32, y_pt: f32 }
+    PointerCancel
+    DoubleClickFit { x_pt: f32, y_pt: f32 }
+    WheelZoom { x_pt: f32, y_pt: f32, delta_pt: f32, precise: bool }
+    PinchZoom { x_pt: f32, y_pt: f32, scale_factor: f32 }
+    Key(PreviewInteractionKey)
+    Fit
+    ClearRoi
+    Cancel
+}
+
+pub struct PreviewInteractionState {
+    pub descriptor: PreviewFrameDescriptor = PreviewFrameDescriptor.NoFrame { source: PreviewSource.Unknown }
+    pub viewport: PreviewViewport = PreviewViewport {}
+    pub transform: PreviewTransform = PreviewTransform.fit()
+    pub freeze: PreviewFreezeState = PreviewFreezeState.Live
+    pub roi: Option<PreviewRoi> = .None
+    pub gesture: PreviewActiveGesture = PreviewActiveGesture.None
+}
+
+pub fn PreviewInteractionState.new(source: PreviewSource) -> PreviewInteractionState {
+    PreviewInteractionState {
+        descriptor: PreviewFrameDescriptor.NoFrame { source: source }
+        viewport: PreviewViewport {}
+        transform: PreviewTransform.fit()
+        freeze: PreviewFreezeState.Live
+        roi: Option<PreviewRoi>.None
+        gesture: PreviewActiveGesture.None
+    }
+}
+
+pub fn PreviewInteractionState.frozen(state: PreviewInteractionState) -> bool {
+    state.freeze.is_frozen()
+}
+
+pub fn PreviewInteractionState.source(state: PreviewInteractionState) -> PreviewSource {
+    state.descriptor.source()
+}
+
+pub fn PreviewInteractionState.provenance(state: PreviewInteractionState) -> PlotProvenance {
+    state.descriptor.provenance()
+}
+
+pub fn PreviewInteractionState.dimensions(state: PreviewInteractionState) -> PreviewSensorDimensions {
+    state.descriptor.dimensions()
+}
+
+pub fn PreviewInteractionState.roi_filter_spec(state: PreviewInteractionState) -> Option<EventFilterSpec> {
+    match state.roi {
+        .Some(roi) => .Some(roi.filter_spec())
+        .None => .None
+    }
+}
+
+pub fn PreviewInteractionState.active_roi(state: PreviewInteractionState) -> Option<PreviewRoi> {
+    match state.roi {
+        .Some(roi) => .Some(roi)
+        .None => match state.gesture {
+            PreviewActiveGesture.Roi { start_x_px, start_y_px, current_x_px, current_y_px } => {
+                match state.descriptor.dimensions() {
+                    PreviewSensorDimensions.Known { width, height } => .Some(preview_roi_from_pixels(
+                        start_x_px,
+                        start_y_px,
+                        current_x_px,
+                        current_y_px,
+                        width,
+                        height,
+                    )),
+                    PreviewSensorDimensions.Unknown => .None,
+                }
+            }
+            _ => .None,
+        },
+    }
+}
+
+pub struct PreviewInteractionDescriptor {
+    pub source: PreviewSource
+    pub source_label: str
+    pub provenance_label: str
+    pub sensor_label: str
+    pub transform: PreviewTransform
+    pub view_label: str
+    pub freeze_label: str
+    pub frozen: bool
+    pub roi: Option<PreviewRoi>
+    pub roi_label: str
+    pub roi_filter: Option<EventFilterSpec>
+    pub accessible_label: str
+}
+
+pub fn PreviewInteractionState.render_descriptor(state: PreviewInteractionState) -> PreviewInteractionDescriptor {
+    let source: PreviewSource = state.source()
+    let roi_filter: Option<EventFilterSpec> = state.roi_filter_spec()
+    let roi_label: str = match state.roi {
+        .Some(roi) => roi.label()
+        .None => "No spatial ROI".clone()
+    }
+    PreviewInteractionDescriptor {
+        source: source
+        source_label: source.label()
+        provenance_label: state.descriptor.provenance_label()
+        sensor_label: state.descriptor.sensor_label()
+        transform: state.transform
+        view_label: state.view_label()
+        freeze_label: state.freeze.label()
+        frozen: state.frozen()
+        roi: state.roi
+        roi_label: roi_label
+        roi_filter: roi_filter
+        accessible_label: state.accessibility_summary()
+    }
+}
+
+pub fn PreviewInteractionState.view_label(state: PreviewInteractionState) -> str {
+    state.transform.label()
+}
+
+pub fn PreviewInteractionState.accessibility_summary(state: PreviewInteractionState) -> str {
+    let source_text = state.descriptor.accessible_label()
+    let transform_text = state.transform.accessible_label()
+    let freeze_text = state.freeze.label()
+    let roi_text = match state.roi {
+        .Some(roi) => "ROI ${roi.label()}",
+        .None => "No spatial ROI",
+    }
+    "${source_text}; ${transform_text}; ${freeze_text}; ${roi_text}"
+}
+
+priv fn preview_interaction_validate_pointer(x_pt: f32, y_pt: f32) -> Result<(), PreviewInteractionError> {
+    if !preview_pointer_is_finite(x_pt, y_pt) {
+        return .Err(PreviewInteractionError.InvalidPointer)
+    }
+    .Ok(())
+}
+
+priv fn preview_interaction_sensor_pixel(
+    state: PreviewInteractionState,
+    x_pt: f32,
+    y_pt: f32,
+) -> Result<(u32, u32, u32, u32), PreviewInteractionError> {
+    match state.descriptor.dimensions() {
+        PreviewSensorDimensions.Unknown => .Err(PreviewInteractionError.SensorGeometryUnknown)
+        PreviewSensorDimensions.Known { width, height } => {
+            match preview_pointer_sensor_fraction_f64(state.transform, state.viewport, x_pt, y_pt) {
+                .Some((sensor_x, sensor_y)) => {
+                    let px: u32 = preview_fraction_to_pixel(sensor_x, width)
+                    let py: u32 = preview_fraction_to_pixel(sensor_y, height)
+                    .Ok((px, py, width, height))
+                }
+                .None => .Err(PreviewInteractionError.InvalidPointer)
+            }
+        }
+    }
+}
+
+priv fn preview_interaction_fit(mut state: PreviewInteractionState) -> PreviewInteractionEffect {
+    state.transform = PreviewTransform.fit()
+    state.freeze = PreviewFreezeState.Live
+    state.gesture = PreviewActiveGesture.None
+    PreviewInteractionEffect.Fit
+}
+
+priv fn preview_interaction_cancel(mut state: PreviewInteractionState) -> PreviewInteractionEffect {
+    let had_gesture: bool = state.gesture.is_active()
+    let had_freeze: bool = state.freeze.is_frozen()
+    let had_roi: bool = state.roi is .Some(_)
+    state.gesture = PreviewActiveGesture.None
+    state.freeze = PreviewFreezeState.Live
+    state.roi = Option<PreviewRoi>.None
+    if had_gesture || had_freeze || had_roi {
+        PreviewInteractionEffect.GestureCancelled
+    } else {
+        PreviewInteractionEffect.None
+    }
+}
+
+pub fn preview_interaction_update(
+    mut state: PreviewInteractionState,
+    move msg: PreviewInteractionMsg,
+) -> Result<PreviewInteractionEffect, PreviewInteractionError> {
+    match msg {
+        PreviewInteractionMsg.Resize { width_pt, height_pt } => {
+            let viewport = PreviewViewport.new(width_pt, height_pt)?
+            state.viewport = viewport
+            .Ok(PreviewInteractionEffect.None)
+        }
+        PreviewInteractionMsg.FramePresented { source, sequence, width, height } => {
+            if width == 0u32 || height == 0u32 {
+                return .Err(PreviewInteractionError.InvalidFrameDimensions { width, height })
+            }
+            let previous_source: PreviewSource = state.descriptor.source()
+            let previous_sequence: Option<u64> = state.descriptor.sequence()
+            if previous_source == source {
+                match previous_sequence {
+                    .Some(previous) => {
+                        if sequence < previous {
+                            return .Err(PreviewInteractionError.FrameSequenceRegressed {
+                                previous: previous
+                                received: sequence
+                            })
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if state.freeze.is_frozen() && previous_source == source {
+                return .Ok(PreviewInteractionEffect.FrameHeldFrozen)
+            }
+            let source_changed: bool = previous_source != source
+            let dimensions_changed: bool = match state.descriptor.dimensions() {
+                PreviewSensorDimensions.Known { width: old_width, height: old_height } => {
+                    old_width != width || old_height != height
+                }
+                PreviewSensorDimensions.Unknown => false,
+            }
+            state.descriptor = PreviewFrameDescriptor.Frame {
+                source: source
+                sequence: sequence
+                width: width
+                height: height
+            }
+            if source_changed {
+                state.transform = PreviewTransform.fit()
+                state.freeze = PreviewFreezeState.Live
+                state.roi = Option<PreviewRoi>.None
+                state.gesture = PreviewActiveGesture.None
+            } else if dimensions_changed {
+                state.roi = Option<PreviewRoi>.None
+            }
+            .Ok(PreviewInteractionEffect.FrameUpdated)
+        }
+        PreviewInteractionMsg.FrameCleared { source } => {
+            state.descriptor = PreviewFrameDescriptor.NoFrame { source: source }
+            state.transform = PreviewTransform.fit()
+            state.freeze = PreviewFreezeState.Live
+            state.roi = Option<PreviewRoi>.None
+            state.gesture = PreviewActiveGesture.None
+            .Ok(PreviewInteractionEffect.FrameCleared)
+        }
+        PreviewInteractionMsg.PointerDown { x_pt, y_pt, shift } => {
+            if !state.viewport.is_valid() {
+                return .Err(PreviewInteractionError.InvalidViewport)
+            }
+            preview_interaction_validate_pointer(x_pt, y_pt)?
+            let source: PreviewSource = state.descriptor.source()
+            if shift {
+                if source is PreviewSource.Replay {
+                    match state.descriptor {
+                        PreviewFrameDescriptor.NoFrame { .. } => {
+                            return .Err(PreviewInteractionError.SensorGeometryUnknown)
+                        }
+                        PreviewFrameDescriptor.Frame { .. } => {}
+                    }
+                    let pixel = preview_interaction_sensor_pixel(state, x_pt, y_pt)?
+                    state.gesture = PreviewActiveGesture.Roi {
+                        start_x_px: pixel.0
+                        start_y_px: pixel.1
+                        current_x_px: pixel.0
+                        current_y_px: pixel.1
+                    }
+                    return .Ok(PreviewInteractionEffect.RoiStarted)
+                }
+                if !(source is PreviewSource.Camera || source is PreviewSource.Synthetic) {
+                    return .Err(PreviewInteractionError.FrameUnavailable)
+                }
+                match state.descriptor {
+                    PreviewFrameDescriptor.Frame { .. } => {}
+                    PreviewFrameDescriptor.NoFrame { .. } => {
+                        return .Err(PreviewInteractionError.FrameUnavailable)
+                    }
+                }
+                match state.descriptor.dimensions() {
+                    PreviewSensorDimensions.Unknown => {
+                        return .Err(PreviewInteractionError.SensorGeometryUnknown)
+                    }
+                    PreviewSensorDimensions.Known { .. } => {}
+                }
+                match preview_pointer_sensor_fraction(state.transform, state.viewport, x_pt, y_pt) {
+                    .Some((anchor_u, anchor_v)) => {
+                        state.freeze = PreviewFreezeState.Frozen {
+                            anchor_u: anchor_u
+                            anchor_v: anchor_v
+                            zoom: PREVIEW_MAGNIFIER_ZOOM
+                        }
+                        state.gesture = PreviewActiveGesture.Magnifier {
+                            anchor_u: anchor_u
+                            anchor_v: anchor_v
+                        }
+                        .Ok(PreviewInteractionEffect.FreezeChanged { frozen: true })
+                    }
+                    .None => .Err(PreviewInteractionError.InvalidPointer),
+                }
+            } else {
+                state.gesture = PreviewActiveGesture.Pan { last_x_pt: x_pt, last_y_pt: y_pt }
+                .Ok(PreviewInteractionEffect.None)
+            }
+        }
+        PreviewInteractionMsg.PointerMove { x_pt, y_pt } => {
+            if !state.viewport.is_valid() {
+                return .Err(PreviewInteractionError.InvalidViewport)
+            }
+            preview_interaction_validate_pointer(x_pt, y_pt)?
+            match state.gesture {
+                PreviewActiveGesture.None => .Ok(PreviewInteractionEffect.None)
+                PreviewActiveGesture.Pan { last_x_pt, last_y_pt } => {
+                    let dx: f32 = x_pt - last_x_pt
+                    let dy: f32 = y_pt - last_y_pt
+                    let next = preview_transform_pan(state.transform, state.viewport, dx, dy)?
+                    let changed: bool = next != state.transform
+                    state.transform = next
+                    state.gesture = PreviewActiveGesture.Pan { last_x_pt: x_pt, last_y_pt: y_pt }
+                    if changed {
+                        .Ok(PreviewInteractionEffect.TransformChanged)
+                    } else {
+                        .Ok(PreviewInteractionEffect.None)
+                    }
+                }
+                PreviewActiveGesture.Magnifier { .. } => {
+                    match preview_pointer_sensor_fraction(state.transform, state.viewport, x_pt, y_pt) {
+                        .Some((anchor_u, anchor_v)) => {
+                            state.freeze = PreviewFreezeState.Frozen {
+                                anchor_u: anchor_u
+                                anchor_v: anchor_v
+                                zoom: PREVIEW_MAGNIFIER_ZOOM
+                            }
+                            state.gesture = PreviewActiveGesture.Magnifier {
+                                anchor_u: anchor_u
+                                anchor_v: anchor_v
+                            }
+                            .Ok(PreviewInteractionEffect.FreezeChanged { frozen: true })
+                        }
+                        .None => .Err(PreviewInteractionError.InvalidPointer),
+                    }
+                }
+                PreviewActiveGesture.Roi { start_x_px, start_y_px, .. } => {
+                    let pixel = preview_interaction_sensor_pixel(state, x_pt, y_pt)?
+                    state.gesture = PreviewActiveGesture.Roi {
+                        start_x_px: start_x_px
+                        start_y_px: start_y_px
+                        current_x_px: pixel.0
+                        current_y_px: pixel.1
+                    }
+                    .Ok(PreviewInteractionEffect.RoiUpdated)
+                }
+            }
+        }
+        PreviewInteractionMsg.PointerUp { x_pt, y_pt } => {
+            if !state.viewport.is_valid() {
+                return .Err(PreviewInteractionError.InvalidViewport)
+            }
+            preview_interaction_validate_pointer(x_pt, y_pt)?
+            match state.gesture {
+                PreviewActiveGesture.None => .Err(PreviewInteractionError.NoActiveGesture)
+                PreviewActiveGesture.Pan { .. } => {
+                    state.gesture = PreviewActiveGesture.None
+                    .Ok(PreviewInteractionEffect.None)
+                }
+                PreviewActiveGesture.Magnifier { .. } => {
+                    match preview_pointer_sensor_fraction(state.transform, state.viewport, x_pt, y_pt) {
+                        .Some((anchor_u, anchor_v)) => {
+                            state.freeze = PreviewFreezeState.Frozen {
+                                anchor_u: anchor_u
+                                anchor_v: anchor_v
+                                zoom: PREVIEW_MAGNIFIER_ZOOM
+                            }
+                            state.gesture = PreviewActiveGesture.None
+                            .Ok(PreviewInteractionEffect.FreezeChanged { frozen: true })
+                        }
+                        .None => .Err(PreviewInteractionError.InvalidPointer),
+                    }
+                }
+                PreviewActiveGesture.Roi { start_x_px, start_y_px, .. } => {
+                    let pixel = preview_interaction_sensor_pixel(state, x_pt, y_pt)?
+                    let roi: PreviewRoi = preview_roi_from_pixels(
+                        start_x_px,
+                        start_y_px,
+                        pixel.0,
+                        pixel.1,
+                        pixel.2,
+                        pixel.3,
+                    )
+                    state.gesture = PreviewActiveGesture.None
+                    if !roi.meets_minimum() {
+                        return .Err(PreviewInteractionError.RoiTooSmall {
+                            width_px: roi.width_px()
+                            height_px: roi.height_px()
+                        })
+                    }
+                    state.roi = .Some(roi)
+                    .Ok(PreviewInteractionEffect.RoiSelected { roi: roi })
+                }
+            }
+        }
+        PreviewInteractionMsg.PointerCancel => {
+            if state.gesture.is_active() {
+                state.gesture = PreviewActiveGesture.None
+                .Ok(PreviewInteractionEffect.GestureCancelled)
+            } else {
+                .Ok(PreviewInteractionEffect.None)
+            }
+        }
+        PreviewInteractionMsg.DoubleClickFit { x_pt, y_pt } => {
+            if !state.viewport.is_valid() {
+                return .Err(PreviewInteractionError.InvalidViewport)
+            }
+            preview_interaction_validate_pointer(x_pt, y_pt)?
+            .Ok(preview_interaction_fit(mut state))
+        }
+        PreviewInteractionMsg.WheelZoom { x_pt, y_pt, delta_pt, precise } => {
+            if !state.viewport.is_valid() {
+                return .Err(PreviewInteractionError.InvalidViewport)
+            }
+            preview_interaction_validate_pointer(x_pt, y_pt)?
+            if !std.f32.is_finite(delta_pt) {
+                return .Err(PreviewInteractionError.InvalidWheelDelta { delta_pt: delta_pt })
+            }
+            if delta_pt == 0.0f32 {
+                return .Ok(PreviewInteractionEffect.None)
+            }
+            let rate: f32 = if precise { PREVIEW_WHEEL_PRECISE_RATE } else { PREVIEW_WHEEL_ZOOM_RATE }
+            let factor: f32 = preview_clamp_f32(
+                1.0f32 - delta_pt * rate,
+                PREVIEW_WHEEL_FACTOR_MIN,
+                PREVIEW_WHEEL_FACTOR_MAX,
+            )
+            let next = preview_transform_zoom_at(state.transform, state.viewport, x_pt, y_pt, factor)?
+            let changed: bool = next != state.transform
+            state.transform = next
+            if changed {
+                .Ok(PreviewInteractionEffect.TransformChanged)
+            } else {
+                .Ok(PreviewInteractionEffect.None)
+            }
+        }
+        PreviewInteractionMsg.PinchZoom { x_pt, y_pt, scale_factor } => {
+            if !state.viewport.is_valid() {
+                return .Err(PreviewInteractionError.InvalidViewport)
+            }
+            preview_interaction_validate_pointer(x_pt, y_pt)?
+            if !std.f32.is_finite(scale_factor) || scale_factor <= 0.0f32 {
+                return .Err(PreviewInteractionError.InvalidPinchScale { scale_factor: scale_factor })
+            }
+            let next = preview_transform_zoom_at(state.transform, state.viewport, x_pt, y_pt, scale_factor)?
+            let changed: bool = next != state.transform
+            state.transform = next
+            if changed {
+                .Ok(PreviewInteractionEffect.TransformChanged)
+            } else {
+                .Ok(PreviewInteractionEffect.None)
+            }
+        }
+        PreviewInteractionMsg.Key(key) => {
+            match key {
+                PreviewInteractionKey.ZoomIn => {
+                    if !state.viewport.is_valid() {
+                        return .Err(PreviewInteractionError.InvalidViewport)
+                    }
+                    let x_pt: f32 = state.viewport.width_pt * 0.5f32
+                    let y_pt: f32 = state.viewport.height_pt * 0.5f32
+                    let next = preview_transform_zoom_at(
+                        state.transform,
+                        state.viewport,
+                        x_pt,
+                        y_pt,
+                        PREVIEW_KEY_ZOOM_FACTOR,
+                    )?
+                    let changed: bool = next != state.transform
+                    state.transform = next
+                    if changed {
+                        .Ok(PreviewInteractionEffect.TransformChanged)
+                    } else {
+                        .Ok(PreviewInteractionEffect.None)
+                    }
+                }
+                PreviewInteractionKey.ZoomOut => {
+                    if !state.viewport.is_valid() {
+                        return .Err(PreviewInteractionError.InvalidViewport)
+                    }
+                    let x_pt: f32 = state.viewport.width_pt * 0.5f32
+                    let y_pt: f32 = state.viewport.height_pt * 0.5f32
+                    let next = preview_transform_zoom_at(
+                        state.transform,
+                        state.viewport,
+                        x_pt,
+                        y_pt,
+                        1.0f32 / PREVIEW_KEY_ZOOM_FACTOR,
+                    )?
+                    let changed: bool = next != state.transform
+                    state.transform = next
+                    if changed {
+                        .Ok(PreviewInteractionEffect.TransformChanged)
+                    } else {
+                        .Ok(PreviewInteractionEffect.None)
+                    }
+                }
+                PreviewInteractionKey.Fit => .Ok(preview_interaction_fit(mut state)),
+                PreviewInteractionKey.ClearRoi => {
+                    if state.roi is .Some(_) {
+                        state.roi = Option<PreviewRoi>.None
+                        .Ok(PreviewInteractionEffect.RoiCleared)
+                    } else {
+                        .Ok(PreviewInteractionEffect.None)
+                    }
+                }
+                PreviewInteractionKey.PanLeft => {
+                    let next = preview_transform_pan_fraction(state.transform, PREVIEW_KEY_PAN_FRACTION, 0.0f32)
+                    let changed: bool = next != state.transform
+                    state.transform = next
+                    if changed {
+                        .Ok(PreviewInteractionEffect.TransformChanged)
+                    } else {
+                        .Ok(PreviewInteractionEffect.None)
+                    }
+                }
+                PreviewInteractionKey.PanRight => {
+                    let next = preview_transform_pan_fraction(state.transform, -PREVIEW_KEY_PAN_FRACTION, 0.0f32)
+                    let changed: bool = next != state.transform
+                    state.transform = next
+                    if changed {
+                        .Ok(PreviewInteractionEffect.TransformChanged)
+                    } else {
+                        .Ok(PreviewInteractionEffect.None)
+                    }
+                }
+                PreviewInteractionKey.PanUp => {
+                    let next = preview_transform_pan_fraction(state.transform, 0.0f32, PREVIEW_KEY_PAN_FRACTION)
+                    let changed: bool = next != state.transform
+                    state.transform = next
+                    if changed {
+                        .Ok(PreviewInteractionEffect.TransformChanged)
+                    } else {
+                        .Ok(PreviewInteractionEffect.None)
+                    }
+                }
+                PreviewInteractionKey.PanDown => {
+                    let next = preview_transform_pan_fraction(state.transform, 0.0f32, -PREVIEW_KEY_PAN_FRACTION)
+                    let changed: bool = next != state.transform
+                    state.transform = next
+                    if changed {
+                        .Ok(PreviewInteractionEffect.TransformChanged)
+                    } else {
+                        .Ok(PreviewInteractionEffect.None)
+                    }
+                }
+                PreviewInteractionKey.Cancel => .Ok(preview_interaction_cancel(mut state)),
+            }
+        }
+        PreviewInteractionMsg.Fit => .Ok(preview_interaction_fit(mut state)),
+        PreviewInteractionMsg.ClearRoi => {
+            if state.roi is .Some(_) {
+                state.roi = Option<PreviewRoi>.None
+                .Ok(PreviewInteractionEffect.RoiCleared)
+            } else {
+                .Ok(PreviewInteractionEffect.None)
+            }
+        }
+        PreviewInteractionMsg.Cancel => .Ok(preview_interaction_cancel(mut state)),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewRunPhase {
+    Unavailable
+    Stopped
+    Running
+    Paused
+}
+
+pub fn PreviewRunPhase.label(phase: PreviewRunPhase) -> str {
+    match phase {
+        PreviewRunPhase.Unavailable => "Unavailable"
+        PreviewRunPhase.Stopped => "Stopped"
+        PreviewRunPhase.Running => "Running"
+        PreviewRunPhase.Paused => "Paused"
+    }
+}
+
+pub fn PreviewRunPhase.status_label(phase: PreviewRunPhase) -> str {
+    match phase {
+        PreviewRunPhase.Unavailable => "Preview unavailable"
+        PreviewRunPhase.Stopped => "Preview stopped"
+        PreviewRunPhase.Running => "Preview running"
+        PreviewRunPhase.Paused => "Preview paused"
+    }
+}
+
+pub fn PreviewRunPhase.can_pause(phase: PreviewRunPhase) -> bool {
+    phase is PreviewRunPhase.Running
+}
+
+pub fn PreviewRunPhase.can_resume(phase: PreviewRunPhase) -> bool {
+    phase is PreviewRunPhase.Paused
+}
+
+pub fn PreviewRunPhase.preview_status(phase: PreviewRunPhase) -> prophesee_capture.commands.PreviewStatus {
+    match phase {
+        PreviewRunPhase.Unavailable => prophesee_capture.commands.PreviewStatus.Unavailable
+        PreviewRunPhase.Stopped => prophesee_capture.commands.PreviewStatus.Stopped
+        PreviewRunPhase.Running => prophesee_capture.commands.PreviewStatus.Running
+        PreviewRunPhase.Paused => prophesee_capture.commands.PreviewStatus.Paused
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewFitPolicy {
+    FitToWindow
+    FreeZoom
+}
+
+pub fn PreviewFitPolicy.label(policy: PreviewFitPolicy) -> str {
+    match policy {
+        PreviewFitPolicy.FitToWindow => "Fit to window"
+        PreviewFitPolicy.FreeZoom => "Free zoom"
+    }
+}
+
+pub fn PreviewFitPolicy.toggled(policy: PreviewFitPolicy) -> PreviewFitPolicy {
+    match policy {
+        PreviewFitPolicy.FitToWindow => PreviewFitPolicy.FreeZoom
+        PreviewFitPolicy.FreeZoom => PreviewFitPolicy.FitToWindow
+    }
+}
+
+pub fn PreviewFitPolicy.is_fit_to_window(policy: PreviewFitPolicy) -> bool {
+    policy is PreviewFitPolicy.FitToWindow
+}
+
+pub fn preview_fit_policy_from_fit_to_window(fit_to_window: bool) -> PreviewFitPolicy {
+    if fit_to_window {
+        PreviewFitPolicy.FitToWindow
+    } else {
+        PreviewFitPolicy.FreeZoom
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewUploadFailure {
+    EmptyFrame
+    InvalidDimensions { width: u32, height: u32 }
+    PixelsUnavailable
+    BackendRejected
+    DeviceLost
+}
+
+pub fn PreviewUploadFailure.label(failure: PreviewUploadFailure) -> str {
+    match failure {
+        PreviewUploadFailure.EmptyFrame => "No pixels in frame"
+        PreviewUploadFailure.InvalidDimensions { width, height } => "Invalid frame dimensions ${width} × ${height} px"
+        PreviewUploadFailure.PixelsUnavailable => "Frame pixels unavailable"
+        PreviewUploadFailure.BackendRejected => "Upload rejected"
+        PreviewUploadFailure.DeviceLost => "Preview link lost"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PreviewFrameSummary {
+    pub source: PreviewSource
+    pub sequence: u64
+    pub width: u32
+    pub height: u32
+}
+
+pub fn PreviewFrameSummary.is_valid(frame: PreviewFrameSummary) -> bool {
+    frame.width > 0u32 && frame.height > 0u32
+}
+
+pub fn PreviewFrameSummary.dimensions_label(frame: PreviewFrameSummary) -> str {
+    "${frame.width} × ${frame.height} px"
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewUploadState {
+    Empty { source: PreviewSource }
+    Pending { frame: PreviewFrameSummary, attempt: u32 }
+    Presented { frame: PreviewFrameSummary }
+    Failed { frame: PreviewFrameSummary, failure: PreviewUploadFailure, attempt: u32 }
+}
+
+pub fn PreviewUploadState.source(state: PreviewUploadState) -> PreviewSource {
+    match state {
+        PreviewUploadState.Empty { source } => source
+        PreviewUploadState.Pending { frame, .. } => frame.source
+        PreviewUploadState.Presented { frame } => frame.source
+        PreviewUploadState.Failed { frame, .. } => frame.source
+    }
+}
+
+pub fn PreviewUploadState.frame(state: PreviewUploadState) -> Option<PreviewFrameSummary> {
+    match state {
+        PreviewUploadState.Empty { .. } => .None
+        PreviewUploadState.Pending { frame, .. } => .Some(frame)
+        PreviewUploadState.Presented { frame } => .Some(frame)
+        PreviewUploadState.Failed { frame, .. } => .Some(frame)
+    }
+}
+
+pub fn PreviewUploadState.is_presented(state: PreviewUploadState) -> bool {
+    state is PreviewUploadState.Presented { .. }
+}
+
+pub fn PreviewUploadState.is_failed(state: PreviewUploadState) -> bool {
+    state is PreviewUploadState.Failed { .. }
+}
+
+pub fn PreviewUploadState.can_retry(state: PreviewUploadState) -> bool {
+    match state {
+        PreviewUploadState.Failed { attempt, .. } => attempt < std.u32.MAX
+        _ => false
+    }
+}
+
+pub fn PreviewUploadState.attempt(state: PreviewUploadState) -> u32 {
+    match state {
+        PreviewUploadState.Pending { attempt, .. } => attempt
+        PreviewUploadState.Failed { attempt, .. } => attempt
+        PreviewUploadState.Empty { .. } | PreviewUploadState.Presented { .. } => 0u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewViewError {
+    PreviewUnavailable
+    PreviewNotRunning
+    PreviewAlreadyRunning
+    PreviewAlreadyPaused
+    SourceUnknown
+    SourceMismatch { expected: PreviewSource, received: PreviewSource }
+    InvalidFrameDimensions { width: u32, height: u32 }
+    FrameSequenceRegressed { previous: u64, received: u64 }
+    UploadNotPending
+    UploadSequenceMismatch { expected: u64, received: u64 }
+    UploadNotFailed
+    RetryExhausted
+    FitUnavailable
+}
+
+pub fn PreviewViewError.message(error: PreviewViewError) -> str {
+    match error {
+        PreviewViewError.PreviewUnavailable => "Preview is unavailable."
+        PreviewViewError.PreviewNotRunning => "Preview is not running."
+        PreviewViewError.PreviewAlreadyRunning => "Preview is already running."
+        PreviewViewError.PreviewAlreadyPaused => "Preview is already paused."
+        PreviewViewError.SourceUnknown => "Preview source is Unknown."
+        PreviewViewError.SourceMismatch { expected, received } => "Preview frame source ${received.label()} does not match ${expected.label()}."
+        PreviewViewError.InvalidFrameDimensions { width, height } => "Preview frame dimensions ${width} × ${height} px are not positive."
+        PreviewViewError.FrameSequenceRegressed { previous, received } => "Preview frame ${received} is older than ${previous}."
+        PreviewViewError.UploadNotPending => "Preview upload is not pending."
+        PreviewViewError.UploadSequenceMismatch { expected, received } => "Preview upload completion ${received} does not match pending frame ${expected}."
+        PreviewViewError.UploadNotFailed => "Preview upload has not failed."
+        PreviewViewError.RetryExhausted => "Preview upload retry limit reached."
+        PreviewViewError.FitUnavailable => "Select a preview source before fitting the preview."
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewViewEffect {
+    None
+    PauseRequested
+    ResumeRequested
+    FitRequested
+    UploadRequested { sequence: u64, attempt: u32 }
+    UploadCleared
+}
+
+pub enum PreviewViewMsg {
+    SourceChanged { source: PreviewSource }
+    Started
+    Pause
+    Resume
+    Stopped
+    SetFitPolicy(PreviewFitPolicy)
+    ToggleFitPolicy
+    Fit
+    FrameEmpty { source: PreviewSource }
+    FrameReady { frame: PreviewFrameSummary }
+    UploadSucceeded { sequence: u64 }
+    UploadFailed { sequence: u64, failure: PreviewUploadFailure }
+    RetryUpload
+}
+
+pub struct PreviewViewState {
+    pub phase: PreviewRunPhase = PreviewRunPhase.Unavailable
+    pub fit_policy: PreviewFitPolicy = PreviewFitPolicy.FitToWindow
+    pub upload: PreviewUploadState = PreviewUploadState.Empty { source: PreviewSource.Unknown }
+}
+
+pub fn PreviewViewState.unavailable() -> PreviewViewState {
+    PreviewViewState {
+        phase: PreviewRunPhase.Unavailable
+        fit_policy: PreviewFitPolicy.FitToWindow
+        upload: PreviewUploadState.Empty { source: PreviewSource.Unknown }
+    }
+}
+
+pub fn PreviewViewState.new(source: PreviewSource) -> PreviewViewState {
+    PreviewViewState {
+        phase: if source.is_known() { PreviewRunPhase.Stopped } else { PreviewRunPhase.Unavailable }
+        fit_policy: PreviewFitPolicy.FitToWindow
+        upload: PreviewUploadState.Empty { source: source }
+    }
+}
+
+pub fn PreviewViewState.source(state: PreviewViewState) -> PreviewSource {
+    state.upload.source()
+}
+
+pub fn PreviewViewState.pause_enabled(state: PreviewViewState) -> bool {
+    state.phase.can_pause() || state.phase.can_resume()
+}
+
+pub fn PreviewViewState.pause_action_label(state: PreviewViewState) -> str {
+    match state.phase {
+        PreviewRunPhase.Running => "Pause preview"
+        PreviewRunPhase.Paused => "Resume preview"
+        PreviewRunPhase.Stopped => "Preview stopped"
+        PreviewRunPhase.Unavailable => "Preview unavailable"
+    }
+}
+
+pub fn PreviewViewState.pause_disabled_reason(state: PreviewViewState) -> str {
+    match state.phase {
+        PreviewRunPhase.Running | PreviewRunPhase.Paused => ""
+        PreviewRunPhase.Stopped => "Start preview first"
+        PreviewRunPhase.Unavailable => "Select a preview source first"
+    }
+}
+
+pub fn PreviewViewState.fit_enabled(state: PreviewViewState) -> bool {
+    !(state.phase is PreviewRunPhase.Unavailable)
+}
+
+pub fn PreviewViewState.image_present(state: PreviewViewState) -> bool {
+    state.upload.is_presented()
+}
+
+pub fn PreviewViewState.frame_descriptor(state: PreviewViewState) -> PreviewFrameDescriptor {
+    match state.upload {
+        PreviewUploadState.Presented { frame } => PreviewFrameDescriptor.Frame {
+            source: frame.source
+            sequence: frame.sequence
+            width: frame.width
+            height: frame.height
+        }
+        other => PreviewFrameDescriptor.NoFrame { source: other.source() }
+    }
+}
+
+pub fn PreviewViewState.upload_label(state: PreviewViewState) -> str {
+    match state.upload {
+        PreviewUploadState.Empty { source } => {
+            if source.is_known() {
+                "No frame from ${source.label()}"
+            } else {
+                "No frame; source Unknown"
+            }
+        }
+        PreviewUploadState.Pending { frame, attempt } => "Uploading frame ${frame.sequence} (attempt ${attempt})"
+        PreviewUploadState.Presented { frame } => "Preview ready · frame ${frame.sequence}"
+        PreviewUploadState.Failed { frame, failure, attempt } => {
+            "Upload failed for frame ${frame.sequence} on attempt ${attempt}: ${failure.label()}"
+        }
+    }
+}
+
+pub fn PreviewViewState.image_label(state: PreviewViewState) -> str {
+    match state.upload {
+        PreviewUploadState.Empty { source } => {
+            if source.is_known() {
+                "Event preview from ${source.label()}; no frame presented"
+            } else {
+                "Event preview unavailable; no source selected and no frame presented"
+            }
+        }
+        PreviewUploadState.Pending { frame, attempt } => {
+            "Event preview ${frame.dimensions_label()} from ${frame.source.label()}; frame ${frame.sequence} upload pending on attempt ${attempt}; no image presented yet"
+        }
+        PreviewUploadState.Presented { frame } => {
+            "Event preview ${frame.dimensions_label()} from ${frame.source.label()}, ${frame.source.provenance_label()}, frame ${frame.sequence}; image ready"
+        }
+        PreviewUploadState.Failed { frame, failure, .. } => {
+            "Event preview ${frame.dimensions_label()} from ${frame.source.label()}; frame ${frame.sequence} upload failed (${failure.label()}); no image presented"
+        }
+    }
+}
+
+pub fn PreviewViewState.accessibility_summary(state: PreviewViewState) -> str {
+    "${state.phase.status_label()}; ${state.upload_label()}; ${state.image_label()}; fit policy ${state.fit_policy.label()}"
+}
+
+pub fn PreviewViewState.pause_status_label(state: PreviewViewState) -> str {
+    state.phase.status_label()
+}
+
+pub fn PreviewViewState.fit_policy_label(state: PreviewViewState) -> str {
+    state.fit_policy.label()
+}
+
+pub fn PreviewViewState.fit_action_label(state: PreviewViewState) -> str {
+    if state.fit_enabled() {
+        "Fit preview"
+    } else {
+        "Preview unavailable"
+    }
+}
+
+pub struct PreviewViewRenderDescriptor {
+    pub phase_label: str
+    pub pause_label: str
+    pub pause_enabled: bool
+    pub pause_disabled_reason: str
+    pub fit_label: str
+    pub fit_enabled: bool
+    pub fit_policy_label: str
+    pub source_label: str
+    pub upload_label: str
+    pub image_label: str
+    pub image_present: bool
+    pub frame: PreviewFrameDescriptor
+    pub accessible_label: str
+}
+
+pub fn PreviewViewState.descriptor(state: PreviewViewState) -> PreviewViewRenderDescriptor {
+    PreviewViewRenderDescriptor {
+        phase_label: state.phase.status_label()
+        pause_label: state.pause_action_label()
+        pause_enabled: state.pause_enabled()
+        pause_disabled_reason: state.pause_disabled_reason()
+        fit_label: state.fit_action_label()
+        fit_enabled: state.fit_enabled()
+        fit_policy_label: state.fit_policy_label()
+        source_label: state.source().label()
+        upload_label: state.upload_label()
+        image_label: state.image_label()
+        image_present: state.image_present()
+        frame: state.frame_descriptor()
+        accessible_label: state.accessibility_summary()
+    }
+}
+
+pub fn preview_view_update(
+    mut state: PreviewViewState,
+    move msg: PreviewViewMsg,
+) -> Result<PreviewViewEffect, PreviewViewError> {
+    match msg {
+        PreviewViewMsg.SourceChanged { source } => {
+            state.phase = if source.is_known() { PreviewRunPhase.Stopped } else { PreviewRunPhase.Unavailable }
+            state.upload = PreviewUploadState.Empty { source: source }
+            .Ok(PreviewViewEffect.UploadCleared)
+        }
+        PreviewViewMsg.Started => {
+            let source: PreviewSource = state.source()
+            if !source.is_known() {
+                return .Err(PreviewViewError.SourceUnknown)
+            }
+            match state.phase {
+                PreviewRunPhase.Stopped => {
+                    state.phase = PreviewRunPhase.Running
+                    .Ok(PreviewViewEffect.None)
+                }
+                PreviewRunPhase.Running => .Err(PreviewViewError.PreviewAlreadyRunning),
+                PreviewRunPhase.Paused => .Err(PreviewViewError.PreviewAlreadyPaused),
+                PreviewRunPhase.Unavailable => .Err(PreviewViewError.PreviewUnavailable),
+            }
+        }
+        PreviewViewMsg.Pause => {
+            match state.phase {
+                PreviewRunPhase.Running => {
+                    state.phase = PreviewRunPhase.Paused
+                    .Ok(PreviewViewEffect.PauseRequested)
+                }
+                PreviewRunPhase.Paused => .Err(PreviewViewError.PreviewAlreadyPaused),
+                PreviewRunPhase.Stopped | PreviewRunPhase.Unavailable => {
+                    .Err(PreviewViewError.PreviewNotRunning)
+                }
+            }
+        }
+        PreviewViewMsg.Resume => {
+            match state.phase {
+                PreviewRunPhase.Paused => {
+                    state.phase = PreviewRunPhase.Running
+                    .Ok(PreviewViewEffect.ResumeRequested)
+                }
+                PreviewRunPhase.Running => .Err(PreviewViewError.PreviewAlreadyRunning),
+                PreviewRunPhase.Stopped | PreviewRunPhase.Unavailable => {
+                    .Err(PreviewViewError.PreviewNotRunning)
+                }
+            }
+        }
+        PreviewViewMsg.Stopped => {
+            let source: PreviewSource = state.source()
+            if !source.is_known() {
+                return .Err(PreviewViewError.PreviewUnavailable)
+            }
+            let had_image: bool = state.upload is .Presented { .. }
+            state.phase = PreviewRunPhase.Stopped
+            state.upload = PreviewUploadState.Empty { source: source }
+            if had_image {
+                .Ok(PreviewViewEffect.UploadCleared)
+            } else {
+                .Ok(PreviewViewEffect.None)
+            }
+        }
+        PreviewViewMsg.SetFitPolicy(policy) => {
+            state.fit_policy = policy
+            if policy is PreviewFitPolicy.FitToWindow {
+                .Ok(PreviewViewEffect.FitRequested)
+            } else {
+                .Ok(PreviewViewEffect.None)
+            }
+        }
+        PreviewViewMsg.ToggleFitPolicy => {
+            state.fit_policy = state.fit_policy.toggled()
+            if state.fit_policy is PreviewFitPolicy.FitToWindow {
+                .Ok(PreviewViewEffect.FitRequested)
+            } else {
+                .Ok(PreviewViewEffect.None)
+            }
+        }
+        PreviewViewMsg.Fit => {
+            if !state.fit_enabled() {
+                return .Err(PreviewViewError.FitUnavailable)
+            }
+            .Ok(PreviewViewEffect.FitRequested)
+        }
+        PreviewViewMsg.FrameEmpty { source } => {
+            let current: PreviewSource = state.source()
+            if current.is_known() && source != current {
+                return .Err(PreviewViewError.SourceMismatch {
+                    expected: current
+                    received: source
+                })
+            }
+            if !(state.phase is PreviewRunPhase.Running || state.phase is PreviewRunPhase.Paused) {
+                return .Err(PreviewViewError.PreviewNotRunning)
+            }
+            state.upload = PreviewUploadState.Empty { source: source }
+            .Ok(PreviewViewEffect.UploadCleared)
+        }
+        PreviewViewMsg.FrameReady { frame } => {
+            let current: PreviewSource = state.source()
+            if !frame.is_valid() {
+                return .Err(PreviewViewError.InvalidFrameDimensions {
+                    width: frame.width
+                    height: frame.height
+                })
+            }
+            if !current.is_known() {
+                return .Err(PreviewViewError.SourceUnknown)
+            }
+            if frame.source != current {
+                return .Err(PreviewViewError.SourceMismatch {
+                    expected: current
+                    received: frame.source
+                })
+            }
+            if !(state.phase is PreviewRunPhase.Running || state.phase is PreviewRunPhase.Paused) {
+                return .Err(PreviewViewError.PreviewNotRunning)
+            }
+            match state.upload.frame() {
+                .Some(previous) => {
+                    if previous.source == frame.source && frame.sequence < previous.sequence {
+                        return .Err(PreviewViewError.FrameSequenceRegressed {
+                            previous: previous.sequence
+                            received: frame.sequence
+                        })
+                    }
+                }
+                .None => {}
+            }
+            state.upload = PreviewUploadState.Pending { frame: frame, attempt: 1u32 }
+            .Ok(PreviewViewEffect.UploadRequested {
+                sequence: frame.sequence
+                attempt: 1u32
+            })
+        }
+        PreviewViewMsg.UploadSucceeded { sequence } => {
+            match state.upload {
+                PreviewUploadState.Pending { frame, attempt: _ } => {
+                    if frame.sequence != sequence {
+                        return .Err(PreviewViewError.UploadSequenceMismatch {
+                            expected: frame.sequence
+                            received: sequence
+                        })
+                    }
+                    state.upload = PreviewUploadState.Presented { frame: frame }
+                    .Ok(PreviewViewEffect.None)
+                }
+                _ => .Err(PreviewViewError.UploadNotPending),
+            }
+        }
+        PreviewViewMsg.UploadFailed { sequence, failure } => {
+            match state.upload {
+                PreviewUploadState.Pending { frame, attempt } => {
+                    if frame.sequence != sequence {
+                        return .Err(PreviewViewError.UploadSequenceMismatch {
+                            expected: frame.sequence
+                            received: sequence
+                        })
+                    }
+                    state.upload = PreviewUploadState.Failed {
+                        frame: frame
+                        failure: failure
+                        attempt: attempt
+                    }
+                    .Ok(PreviewViewEffect.UploadCleared)
+                }
+                _ => .Err(PreviewViewError.UploadNotPending),
+            }
+        }
+        PreviewViewMsg.RetryUpload => {
+            if !(state.phase is PreviewRunPhase.Running || state.phase is PreviewRunPhase.Paused) {
+                return .Err(PreviewViewError.PreviewNotRunning)
+            }
+            match state.upload {
+                PreviewUploadState.Failed { frame, failure: _, attempt } => {
+                    if attempt >= std.u32.MAX {
+                        return .Err(PreviewViewError.RetryExhausted)
+                    }
+                    let next_attempt: u32 = attempt + 1u32
+                    state.upload = PreviewUploadState.Pending {
+                        frame: frame
+                        attempt: next_attempt
+                    }
+                    .Ok(PreviewViewEffect.UploadRequested {
+                        sequence: frame.sequence
+                        attempt: next_attempt
+                    })
+                }
+                _ => .Err(PreviewViewError.UploadNotFailed),
+            }
+        }
+    }
+}

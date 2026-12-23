@@ -1,0 +1,519 @@
+namespace prophesee_capture
+
+priv fn re_push_string(mut out: Vec<u8>, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+priv fn re_push_record(mut out: Vec<u8>, opcode: u8, body: Vec<u8>) {
+    out.push_byte(opcode)
+    out.push_u64_le(body.len())
+    out.push_bytes(body.view_of())
+}
+
+priv fn re_schema_record(mut out: Vec<u8>, id: u16, name: str, schema: str) {
+    let body: Vec<u8> = []
+    body.push_u16_le(id)
+    re_push_string(mut body, name)
+    re_push_string(mut body, MCAP_MESSAGE_ENCODING)
+    body.push_u32_le(schema.len().to_u32())
+    body.push_str(schema)
+    re_push_record(mut out, 3u8, body)
+}
+
+priv fn re_channel_record(mut out: Vec<u8>, id: u16, schema_id: u16, topic: str) {
+    let body: Vec<u8> = []
+    body.push_u16_le(id)
+    body.push_u16_le(schema_id)
+    re_push_string(mut body, topic)
+    re_push_string(mut body, MCAP_MESSAGE_ENCODING)
+    body.push_u32_le(0u32)
+    re_push_record(mut out, 4u8, body)
+}
+
+priv fn re_metadata_record(mut out: Vec<u8>, width: u64, height: u64, events_total: u64, triggers_total: u64) {
+    let map: Vec<u8> = []
+    re_push_string(mut map, "sensor_width")
+    re_push_string(mut map, "${width}")
+    re_push_string(mut map, "sensor_height")
+    re_push_string(mut map, "${height}")
+    re_push_string(mut map, "events_total")
+    re_push_string(mut map, "${events_total}")
+    re_push_string(mut map, "triggers_total")
+    re_push_string(mut map, "${triggers_total}")
+    let body: Vec<u8> = []
+    re_push_string(mut body, "run_stats")
+    body.push_u32_le(map.len().to_u32())
+    body.push_bytes(map.view_of())
+    re_push_record(mut out, 12u8, body)
+}
+
+priv fn re_message_record(mut inner: Vec<u8>, channel_id: u16, sequence: u32, log_time: u64, payload: [u8]) {
+    let body: Vec<u8> = []
+    body.push_u16_le(channel_id)
+    body.push_u32_le(sequence)
+    body.push_u64_le(log_time)
+    body.push_u64_le(log_time)
+    body.push_bytes(payload)
+    re_push_record(mut inner, 5u8, body)
+}
+
+priv fn re_chunk_record(mut out: Vec<u8>, inner: Vec<u8>, log_start: u64, log_end: u64) {
+    let body: Vec<u8> = []
+    body.push_u64_le(log_start)
+    body.push_u64_le(log_end)
+    body.push_u64_le(inner.len())
+    body.push_u32_le(0u32)
+    re_push_string(mut body, "")
+    body.push_u64_le(inner.len())
+    body.push_bytes(inner.view_of())
+    re_push_record(mut out, 6u8, body)
+}
+
+priv fn re_mcap_suffix(mut out: Vec<u8>) {
+    let data_end: Vec<u8> = []
+    data_end.push_u32_le(0u32)
+    re_push_record(mut out, 15u8, data_end)
+    let footer: Vec<u8> = []
+    footer.push_u64_le(0u64)
+    footer.push_u64_le(0u64)
+    footer.push_u32_le(0u32)
+    re_push_record(mut out, 2u8, footer)
+    out.push_bytes(MCAP_FILE_MAGIC)
+}
+
+priv fn re_source_mcap() -> Vec<u8> fails { RecordingError } {
+    let geometry = RecordingGeometry { width: 8u32, height: 8u32 }
+    let events_chunk0: Vec<RecordingEvent> = [
+        RecordingEvent { t_us: 100u64, x: 1u16, y: 1u16, on: true },
+        RecordingEvent { t_us: 200u64, x: 2u16, y: 1u16, on: false },
+        RecordingEvent { t_us: 300u64, x: 1u16, y: 1u16, on: true },
+    ]
+    let events_chunk1: Vec<RecordingEvent> = [
+        RecordingEvent { t_us: 400u64, x: 2u16, y: 2u16, on: true },
+        RecordingEvent { t_us: 1_000u64, x: 3u16, y: 1u16, on: false },
+    ]
+    let triggers_chunk0: Vec<RecordingTrigger> = [
+        RecordingTrigger { t_us: 150u64, id: 1u8, rising: true },
+        RecordingTrigger { t_us: 350u64, id: 1u8, rising: false },
+    ]
+    let payload_events0 = encode_recording_events(events_chunk0.view_of(), geometry)?
+    let payload_events1 = encode_recording_events(events_chunk1.view_of(), geometry)?
+    let payload_triggers0 = encode_recording_triggers(triggers_chunk0.view_of())?
+    let inner0: Vec<u8> = []
+    re_message_record(mut inner0, RECORDING_EVENT_CHANNEL_ID, 0u32, 1_000u64, payload_events0.view_of())
+    re_message_record(mut inner0, RECORDING_TRIGGER_CHANNEL_ID, 1u32, 2_000u64, payload_triggers0.view_of())
+    let inner1: Vec<u8> = []
+    re_message_record(mut inner1, RECORDING_EVENT_CHANNEL_ID, 2u32, 3_000u64, payload_events1.view_of())
+    let out: Vec<u8> = []
+    out.push_bytes(MCAP_FILE_MAGIC)
+    let header: Vec<u8> = []
+    re_push_string(mut header, "")
+    re_push_string(mut header, "replay-export-test")
+    re_push_record(mut out, 1u8, header)
+    re_schema_record(mut out, RECORDING_EVENT_SCHEMA_ID, MCAP_EVENT_SCHEMA_NAME, RecordingTopic.Event.schema_text())
+    re_schema_record(mut out, RECORDING_TRIGGER_SCHEMA_ID, MCAP_TRIGGER_SCHEMA_NAME, RecordingTopic.Trigger.schema_text())
+    re_channel_record(mut out, RECORDING_EVENT_CHANNEL_ID, RECORDING_EVENT_SCHEMA_ID, MCAP_EVENT_TOPIC)
+    re_channel_record(mut out, RECORDING_TRIGGER_CHANNEL_ID, RECORDING_TRIGGER_SCHEMA_ID, MCAP_TRIGGER_TOPIC)
+    re_metadata_record(mut out, 8u64, 8u64, 5u64, 2u64)
+    re_chunk_record(mut out, inner0, 1_000u64, 2_000u64)
+    re_chunk_record(mut out, inner1, 3_000u64, 3_000u64)
+    re_mcap_suffix(mut out)
+    out
+}
+
+priv fn re_open_export(bytes: [u8]) -> ReplaySession fails { ReplaySessionError } {
+    ReplaySession.from_bytes("/exported.mcap", bytes)?
+}
+
+priv fn re_export_request(destination: str, start_us: u64, end_us_inclusive: u64, mode: ReplayUiExportMode) -> ReplayExportRequest {
+    ReplayExportRequest {
+        destination: destination.clone()
+        start_us: start_us
+        end_us_inclusive: end_us_inclusive
+        mode: mode
+    }
+}
+
+test "replay export round trips original and filtered clips without mutating source" {
+    let source = re_source_mcap()?
+    let source_before = source.clone()
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/source.mcap", source.clone())?
+        let original_request = re_export_request("/clip-original.mcap", 150u64, 400u64, ReplayUiExportMode.OriginalEvents)
+        let original_report = export_replay_clip(source.view_of(), original_request)?
+        assert original_report.mode is .OriginalEvents
+        assert original_report.start_us == 150u64 && original_report.end_us_inclusive == 400u64
+        assert original_report.source_event_count == 3u64
+        assert original_report.output_event_count == 3u64
+        assert original_report.output_trigger_count == 2u64
+        assert original_report.filtered_out_event_count == 0u64
+        assert original_report.filter_counts is .None
+        assert original_report.total_bytes > 0u64
+        assert original_report.chunks_written == 2u64
+        assert std.sys.Fs.exists("/clip-original.mcap")?
+        let exported = std.sys.Fs.read("/clip-original.mcap")?
+        let session = re_open_export(exported.view_of())?
+        assert session.state is .Loaded
+        assert session.metadata.event_count == 3u64
+        assert session.metadata.trigger_count == 2u64
+        assert session.metadata.declared_event_count == .Some(3u64)
+        assert session.metadata.declared_trigger_count == .Some(2u64)
+        assert session.metadata.first_timestamp_us == .Some(150u64)
+        assert session.metadata.last_timestamp_us == .Some(400u64)
+        let batch = session.decode_window_range(150u64, 400u64)?
+        assert batch.events.len() == 3u64
+        assert batch.triggers.len() == 2u64
+        assert batch.on_count == 2u64 && batch.off_count == 1u64
+        let .Some(first_event) = batch.events.get_cloned(0u64) else { assert false; return }
+        let .Some(last_event) = batch.events.get_cloned(2u64) else { assert false; return }
+        assert first_event.t_us == 200u64 && first_event.x == 2u16 && !first_event.on
+        assert last_event.t_us == 400u64 && last_event.x == 2u16 && last_event.y == 2u16 && last_event.on
+        let .Some(first_trigger) = batch.triggers.get_cloned(0u64) else { assert false; return }
+        let .Some(second_trigger) = batch.triggers.get_cloned(1u64) else { assert false; return }
+        assert first_trigger.t_us == 150u64 && first_trigger.rising
+        assert second_trigger.t_us == 350u64 && !second_trigger.rising
+
+        let filtered_request = ReplayExportRequest {
+            destination: "/clip-filtered.mcap"
+            start_us: 150u64
+            end_us_inclusive: 400u64
+            mode: ReplayUiExportMode.FilteredDerived
+            filters: [event_filter_polarity_spec(true, false)]
+        }
+        let filtered_report = export_replay_clip(source.view_of(), filtered_request)?
+        assert filtered_report.mode is .FilteredDerived
+        assert filtered_report.source_event_count == 3u64
+        assert filtered_report.output_event_count == 2u64
+        assert filtered_report.output_trigger_count == 2u64
+        assert filtered_report.filtered_out_event_count == 1u64
+        assert filtered_report.filter_input_count == 3u64
+        assert filtered_report.filter_retained_count == 2u64
+        let filter_counts = match filtered_report.filter_counts.clone() {
+            .Some(value) => value
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert filter_counts.input_count == 3u64 && filter_counts.retained_count == 2u64
+        assert filter_counts.stages.len() == 1u64
+        let .Some(stage) = filter_counts.stages.get_cloned(0u64) else { assert false; return }
+        assert stage.kind is .Polarity && stage.enabled
+        assert stage.input_count == 3u64 && stage.retained_count == 2u64
+        let filtered_bytes = std.sys.Fs.read("/clip-filtered.mcap")?
+        let filtered_session = re_open_export(filtered_bytes.view_of())?
+        assert filtered_session.metadata.event_count == 2u64
+        assert filtered_session.metadata.trigger_count == 2u64
+        let filtered_batch = filtered_session.decode_window_range(200u64, 400u64)?
+        assert filtered_batch.events.len() == 2u64
+        assert filtered_batch.on_count == 2u64 && filtered_batch.off_count == 0u64
+        let .Some(filtered_first) = filtered_batch.events.get_cloned(0u64) else { assert false; return }
+        assert filtered_first.t_us == 300u64 && filtered_first.on
+        assert std.bytes.eq(source.view_of(), source_before.view_of())
+        let source_after = std.sys.Fs.read("/source.mcap")?
+        assert std.bytes.eq(source_after.view_of(), source_before.view_of())
+    }
+}
+
+test "replay export job reports progress and cancellation leaves no destination" {
+    let source = re_source_mcap()?
+    provide { std.sys.MemFs } {
+        let request = re_export_request("/clip-cancelled.mcap", 150u64, 400u64, ReplayUiExportMode.OriginalEvents)
+        let job = ReplayExportJob.new(source.view_of(), request)?
+        assert job.phase() is .Reading
+        assert job.destination() == "/clip-cancelled.mcap"
+        let initial = job.progress()
+        assert initial.phase is .Reading
+        assert initial.total_chunks == 2u64
+        assert initial.chunks_read == 0u64
+        assert initial.percent() is .None
+        let p1 = job.step(1u64)?
+        match p1 {
+            ReplayExportStep.InProgress { progress } => {
+                assert progress.phase is .Reading
+                assert progress.chunks_read == 1u64
+                assert progress.source_events_seen == 3u64
+            }
+            _ => assert false,
+        }
+        let p2 = job.step(1u64)?
+        match p2 {
+            ReplayExportStep.InProgress { progress } => {
+                assert progress.chunks_read == 2u64
+                assert progress.source_events_seen == 5u64
+                assert progress.selected_events_in_range == 3u64
+                assert progress.selected_triggers_in_range == 2u64
+            }
+            _ => assert false,
+        }
+        let p3 = job.step(1u64)?
+        match p3 {
+            ReplayExportStep.InProgress { progress } => {
+                assert progress.phase is .Writing
+                assert progress.retained_events == 3u64
+            }
+            _ => assert false,
+        }
+        assert job.cancel()
+        assert job.cancel()
+        let cancelled = job.step(1u64)?
+        match cancelled {
+            ReplayExportStep.Cancelled { progress } => {
+                assert progress.phase is .Cancelled
+                assert !progress.is_active()
+            }
+            _ => assert false,
+        }
+        assert job.phase() is .Cancelled
+        assert job.is_cancelled()
+        assert !job.cancel()
+        assert !std.sys.Fs.exists("/clip-cancelled.mcap")?
+
+        let writing_request = re_export_request("/clip-progress.mcap", 150u64, 400u64, ReplayUiExportMode.OriginalEvents)
+        let progress_job = ReplayExportJob.new(source.view_of(), writing_request)?
+        let finished = false
+        let report: Option<ReplayExportReport> = .None
+        let saw_partial_writing = false
+        while !finished {
+            let step = progress_job.step(1u64)?
+            match step {
+                ReplayExportStep.InProgress { progress } => {
+                    if progress.phase is .Writing && progress.events_encoded > 0u64 {
+                        saw_partial_writing = true
+                        assert progress.encoded_bytes > 0u64
+                        assert progress.percent() is .None
+                    }
+                    if progress.phase is .Finalizing {
+                        assert progress.events_encoded == 3u64
+                        assert progress.triggers_encoded == 2u64
+                        assert progress.chunks_written == 5u64
+                        assert progress.percent() is .None
+                    }
+                }
+                ReplayExportStep.Completed { report: final_report } => {
+                    report = .Some(final_report)
+                    finished = true
+                }
+                ReplayExportStep.Cancelled { .. } => {
+                    assert false
+                    finished = true
+                }
+            }
+        }
+        assert saw_partial_writing
+        assert progress_job.phase() is .Completed
+        let completed_progress = progress_job.progress()
+        assert completed_progress.phase is .Completed
+        assert completed_progress.events_encoded == 3u64
+        assert completed_progress.triggers_encoded == 2u64
+        assert completed_progress.chunks_written == 5u64
+        let completed_total = match completed_progress.total_bytes {
+            .Some(value) => value
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert completed_progress.encoded_bytes == completed_total
+        assert completed_progress.percent() == .Some(100u64)
+        let .Some(final_report) = report else { assert false; return }
+        assert final_report.total_bytes == completed_progress.encoded_bytes
+        assert final_report.chunks_written == 5u64
+        assert final_report.output_event_count == 3u64
+        assert final_report.output_trigger_count == 2u64
+        assert std.sys.Fs.exists("/clip-progress.mcap")?
+    }
+}
+
+test "replay export rejects invalid ranges empty clips filtered empty and bad sources" {
+    let source = re_source_mcap()?
+    provide { std.sys.MemFs } {
+        let empty_destination = re_export_request("", 150u64, 400u64, ReplayUiExportMode.OriginalEvents)
+        let dest_error = try {
+            let _ = ReplayExportJob.new(source.view_of(), empty_destination)?;
+            Option<ReplayExportError>.None
+        } catch {
+            error => .Some(error)
+        }
+        match dest_error {
+            .Some(ReplayExportError.EmptyDestination) => {}
+            _ => assert false,
+        }
+        let reversed = re_export_request("/reversed.mcap", 400u64, 150u64, ReplayUiExportMode.OriginalEvents)
+        let range_error = try {
+            let _ = ReplayExportJob.new(source.view_of(), reversed)?;
+            Option<ReplayExportError>.None
+        } catch {
+            error => .Some(error)
+        }
+        match range_error {
+            .Some(ReplayExportError.InvalidRange { start_us, end_us_inclusive }) => {
+                assert start_us == 400u64 && end_us_inclusive == 150u64
+            }
+            _ => assert false,
+        }
+        let outside_request = re_export_request("/outside.mcap", 50u64, 400u64, ReplayUiExportMode.OriginalEvents)
+        let outside_job = ReplayExportJob.new(source.view_of(), outside_request)?
+        let outside_error = try {
+            let _ = outside_job.step(0u64)?;
+            let _ = outside_job.step(0u64)?;
+            let _ = outside_job.step(0u64)?;
+            Option<ReplayExportError>.None
+        } catch {
+            error => .Some(error)
+        }
+        match outside_error {
+            .Some(ReplayExportError.RangeOutsideRecording { start_us, end_us_inclusive, first_us, last_us }) => {
+                assert start_us == 50u64 && end_us_inclusive == 400u64
+                assert first_us == 100u64 && last_us == 1_000u64
+            }
+            _ => assert false,
+        }
+        assert outside_job.phase() is .Failed
+        assert outside_job.progress().phase is .Failed
+        assert !std.sys.Fs.exists("/outside.mcap")?
+        let repeated_error = try {
+            let _ = outside_job.step(0u64)?;
+            Option<ReplayExportError>.None
+        } catch {
+            error => .Some(error)
+        }
+        match repeated_error {
+            .Some(ReplayExportError.AlreadyFailed) => {}
+            _ => assert false,
+        }
+
+        let empty_request = re_export_request("/empty.mcap", 500u64, 600u64, ReplayUiExportMode.OriginalEvents)
+        let empty_job = ReplayExportJob.new(source.view_of(), empty_request)?
+        let empty_error = try {
+            let _ = empty_job.step(0u64)?;
+            let _ = empty_job.step(0u64)?;
+            let _ = empty_job.step(0u64)?;
+            Option<ReplayExportError>.None
+        } catch {
+            error => .Some(error)
+        }
+        match empty_error {
+            .Some(ReplayExportError.EmptyClip) => {}
+            _ => assert false,
+        }
+        assert empty_job.phase() is .Failed
+        assert !std.sys.Fs.exists("/empty.mcap")?
+
+        let filtered_empty_request = ReplayExportRequest {
+            destination: "/filtered-empty.mcap"
+            start_us: 200u64
+            end_us_inclusive: 200u64
+            mode: ReplayUiExportMode.FilteredDerived
+            filters: [event_filter_polarity_spec(true, false)]
+        }
+        let filtered_job = ReplayExportJob.new(source.view_of(), filtered_empty_request)?
+        let filtered_error = try {
+            let _ = filtered_job.step(0u64)?;
+            let _ = filtered_job.step(0u64)?;
+            let _ = filtered_job.step(0u64)?;
+            Option<ReplayExportError>.None
+        } catch {
+            error => .Some(error)
+        }
+        match filtered_error {
+            .Some(ReplayExportError.EmptyFilteredClip) => {}
+            _ => assert false,
+        }
+        assert filtered_job.phase() is .Failed
+        assert !std.sys.Fs.exists("/filtered-empty.mcap")?
+
+        let short_source: Vec<u8> = []
+        short_source.push_bytes(b"broken")
+        let bad_request = re_export_request("/bad.mcap", 0u64, 10u64, ReplayUiExportMode.OriginalEvents)
+        let source_error = try {
+            let _ = ReplayExportJob.new(short_source.view_of(), bad_request)?;
+            Option<ReplayExportError>.None
+        } catch {
+            error => .Some(error)
+        }
+        match source_error {
+            .Some(ReplayExportError.Source { source: McapError.TooShort { .. } }) => {}
+            _ => assert false,
+        }
+        let invalid_filter_request = ReplayExportRequest {
+            destination: "/bad-filter.mcap"
+            start_us: 150u64
+            end_us_inclusive: 400u64
+            mode: ReplayUiExportMode.FilteredDerived
+            filters: [EventFilterSpec.PerPixelRefractory { refractory_us: 0u64 }]
+        }
+        let filter_error = try {
+            let _ = ReplayExportJob.new(source.view_of(), invalid_filter_request)?;
+            Option<ReplayExportError>.None
+        } catch {
+            error => .Some(error)
+        }
+        match filter_error {
+            .Some(ReplayExportError.Filter { source: EventFilterError.ZeroRefractory }) => {}
+            _ => assert false,
+        }
+        let missing_request = re_export_request("/missing-clip.mcap", 150u64, 400u64, ReplayUiExportMode.OriginalEvents)
+        let missing_error = try {
+            let _ = export_replay_clip_from_path("/missing-source.mcap", missing_request)?;
+            Option<ReplayExportError>.None
+        } catch {
+            error => .Some(error)
+        }
+        match missing_error {
+            .Some(ReplayExportError.SourceIo { path, .. }) => assert path == "/missing-source.mcap",
+            _ => assert false,
+        }
+        assert !std.sys.Fs.exists("/missing-clip.mcap")?
+        let io_failure = ReplayExportError.Io {
+            destination: "/target.mcap"
+            source: std.sys.IoError { kind: std.sys.IoKind.NotFound, path: "/target.mcap" }
+        }
+        assert io_failure.message().contains("/target.mcap")
+    }
+}
+
+test "replay export filter chain applies across chunks with temporal bounds" {
+    let source = re_source_mcap()?
+    provide { std.sys.MemFs } {
+        let roi = event_filter_spatial_roi_spec(0u32, 0u32, 4u32, 3u32)?
+        let polarity = event_filter_polarity_spec(true, false)
+        let refractory = event_filter_refractory_spec(50u64)?
+        let request = ReplayExportRequest {
+            destination: "/clip-chain.mcap"
+            start_us: 100u64
+            end_us_inclusive: 1_000u64
+            mode: ReplayUiExportMode.FilteredDerived
+            filters: [roi, polarity, refractory]
+        }
+        let report = export_replay_clip(source.view_of(), request)?
+        assert report.source_event_count == 5u64
+        assert report.output_event_count == 3u64
+        assert report.output_trigger_count == 2u64
+        assert report.filter_input_count == 5u64
+        assert report.filter_retained_count == 3u64
+        assert report.filtered_out_event_count == 2u64
+        let counts = match report.filter_counts.clone() {
+            .Some(value) => value
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert counts.stages.len() == 3u64
+        let .Some(stage0) = counts.stages.get_cloned(0u64) else { assert false; return }
+        let .Some(stage1) = counts.stages.get_cloned(1u64) else { assert false; return }
+        let .Some(stage2) = counts.stages.get_cloned(2u64) else { assert false; return }
+        assert stage0.kind is .SpatialRoi && stage0.input_count == 5u64 && stage0.retained_count == 5u64
+        assert stage1.kind is .Polarity && stage1.input_count == 5u64 && stage1.retained_count == 3u64
+        assert stage2.kind is .PerPixelRefractory && stage2.input_count == 3u64 && stage2.retained_count == 3u64
+        let bytes = std.sys.Fs.read("/clip-chain.mcap")?
+        let session = re_open_export(bytes.view_of())?
+        assert session.metadata.event_count == 3u64
+        let batch = session.decode_window_range(100u64, 400u64)?
+        assert batch.on_count == 3u64 && batch.off_count == 0u64
+        let .Some(first_event) = batch.events.get_cloned(0u64) else { assert false; return }
+        assert first_event.t_us == 100u64
+    }
+}

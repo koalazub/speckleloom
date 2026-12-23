@@ -1,0 +1,1621 @@
+namespace prophesee_capture
+
+priv fn live_tests_setup_ready() -> SetupSnapshot {
+    SetupSnapshot {
+        control: DeviceCheck.Ready
+        camera: DeviceCheck.Ready
+        source: SourceSelection.Synthetic
+        destination: DestinationFolder.Configured { path: "/recordings" }
+        context: ContextEntry.Supplied {
+            declaration: RecordingDeclaration {
+                intent: RecordingLockIntent.Bench
+                loading: RecordingLoading.NoContact
+                calibration: RecordingCalibration.Uncalibrated
+            }
+        }
+        provenance: ProvenanceEntry.Available
+        requirements: RequirementsEntry.Supplied {
+            requirements: HardwareRequirements {
+                auto_connect_camera: true
+                calibrate_hot_pixels: true
+                darken_displays: true
+                bench_enabled: true
+                bench_targets: BenchTargets.Both
+            }
+        }
+    }
+}
+
+priv fn live_tests_readback(output: prophesee_capture.safety.SwitchTruth) -> prophesee_capture.safety.WavegenHardwareReadback {
+    let readback = prophesee_capture.safety.WavegenHardwareReadback {}
+    readback.link_available = true
+    readback.output = output
+    readback.sync = output
+    readback
+}
+
+priv fn live_tests_runtime_synthetic_off() -> Runtime {
+    let runtime = Runtime.new()
+    runtime.observe_wavegen_readback(live_tests_readback(prophesee_capture.safety.SwitchTruth.Off))
+    assert runtime.open_source(Source.Synthetic, 1u64).is_ok()
+    runtime
+}
+
+priv fn live_tests_runtime_camera_ready() -> Runtime {
+    let runtime = Runtime.new()
+    runtime.observe_wavegen_readback(live_tests_readback(prophesee_capture.safety.SwitchTruth.Off))
+    assert runtime.open_source(Source.Camera, 1u64).is_ok()
+    assert runtime.mark_camera_ready(1u64).is_ok()
+    runtime
+}
+
+priv fn live_tests_filename() -> RecordingFilenameState {
+    match RecordingFilenameState.from_saved("trial.mcap") {
+        .Ok(state) => state,
+        .Err(_) => {
+            assert false
+            RecordingFilenameState {}
+        }
+    }
+}
+
+priv fn live_tests_ready_bench_state() -> SetupBenchState {
+    let state = SetupBenchState {}
+    state.setup.control = DeviceCheck.Ready
+    state.setup.camera = DeviceCheck.Ready
+    state.setup.source = SourceSelection.Camera
+    state.setup.destination = DestinationFolder.Configured { path: "/recordings" }
+    state.bench.control = DeviceCheck.Ready
+    state.bench.piezo = DeviceCheck.Ready
+    state.bench.wavegen = DeviceCheck.Ready
+    state.bench.wavegen_parameters = WavegenParameters.Supplied {
+        function: WavegenFunction.Sine
+        amplitude_vpp: 0.36
+        offset_v: 0.0
+        frequency_hz: 0.5
+    }
+    state.bench.wavegen_load = LoadReadback.FiftyOhm
+    state.bench.wavegen_sync = SyncReadback.On
+    state.bench.wavegen_output = ShakerOutput.ConfirmedOff
+    state.bench.wavegen_envelope = WavegenEnvelope {
+        min_amplitude_vpp: LimitValue.Known(0.001)
+        max_amplitude_vpp: LimitValue.Known(10.0)
+        max_abs_offset_v: LimitValue.Known(5.0)
+        min_frequency_hz: LimitValue.Known(0.000001)
+        max_frequency_hz: LimitValue.Known(30_000_000.0)
+        required_load_ohm: LimitValue.Known(50.0)
+        shaker_max_amplitude_vpp: LimitValue.Known(0.36)
+        shaker_max_abs_offset_v: LimitValue.Known(0.18)
+        shaker_max_frequency_hz: LimitValue.Known(0.5)
+        guard_authority: GuardAuthority.NominalGuard
+    }
+    state.wavegen.function = Option.Some(WavegenFunction.Sine)
+    state.wavegen.amplitude_text = "0.36"
+    state.wavegen.offset_text = "0"
+    state.wavegen.frequency_text = "0.5"
+    state.wavegen.load = Option.Some(WavegenLoad.Ohm50)
+    state.wavegen.sync = SyncChoice.On
+    state.bench.scope = DeviceCheck.Ready
+    state.bench.scope_readback = ScopeReadback.Supplied {
+        channel: ScopeChannel.Four
+        scale_v_per_div: 0.2
+        timebase_s_per_div: 0.5
+        coupling: ScopeCoupling.Dc
+    }
+    state.bench.scope_limits = ScopeLimits {
+        min_scale_v_per_div: LimitValue.Known(0.001)
+        max_scale_v_per_div: LimitValue.Known(10.0)
+        min_timebase_s_per_div: LimitValue.Known(0.000000002)
+        max_timebase_s_per_div: LimitValue.Known(50.0)
+    }
+    state.scope.channel = Option.Some(ScopeChannel.Four)
+    state.scope.scaling_text = "0.2"
+    state.scope.timebase_text = "0.5"
+    state.scope.coupling = Option.Some(ScopeCoupling.Dc)
+    state.bench.needle_calibration = NeedleCalibrationReading.Supplied {
+        zero_voltage_v: 2.5
+        volts_per_mm: 1.25
+    }
+    state.bench.needle_soft_limits = NeedleLimitsReading.Configured { min_mm: -2.0, max_mm: 2.0 }
+    state.bench.needle_half_travel_mm = LimitValue.Known(2.0)
+    state.needle.min_text = "-2"
+    state.needle.max_text = "2"
+    state.bench.display_restore = DisplayRestoreState.Restorable
+    state
+}
+
+priv fn live_tests_value_row(rows: Vec<LiveValueRow>, key: str) -> Option<LiveValueRow> {
+    for index in 0..rows.len() {
+        match rows.get_cloned(index) {
+            Option.Some(row) => if row.key == key {
+                return Option.Some(row)
+            }
+            Option.None => ()
+        }
+    }
+    Option.None
+}
+
+priv fn live_tests_toggle(models: Vec<LiveToggleModel>, toggle: LiveOperatorToggle) -> Option<LiveToggleModel> {
+    for index in 0..models.len() {
+        match models.get_cloned(index) {
+            Option.Some(model) => if model.toggle == toggle {
+                return Option.Some(model)
+            }
+            Option.None => ()
+        }
+    }
+    Option.None
+}
+
+test "live rails separate recording from replay and group replay clip filters export" {
+    assert live_surface_mode(SourceSelection.Camera, false) is LiveSurfaceMode.Live
+    assert live_surface_mode(SourceSelection.Replay, false) is LiveSurfaceMode.Replay
+    assert live_surface_mode(SourceSelection.Camera, true) is LiveSurfaceMode.Replay
+
+    let setup = live_tests_setup_ready()
+    let live_tabs = live_left_rail_model(LiveSurfaceMode.Live, BenchTab.Setup, setup)
+    assert live_tabs.len() == 3u64
+    match live_tabs.get_cloned(0u64) {
+        Option.Some(tab) => {
+            assert tab.tab is BenchTab.Source
+            assert tab.label == "Source"
+            assert !tab.selected
+            assert tab.state.is_enabled()
+        }
+        Option.None => assert false
+    }
+    match live_tabs.get_cloned(1u64) {
+        Option.Some(tab) => {
+            assert tab.tab is BenchTab.Setup
+            assert tab.selected
+            assert tab.state.is_enabled()
+        }
+        Option.None => assert false
+    }
+    let replay_tabs = live_left_rail_model(LiveSurfaceMode.Replay, BenchTab.Source, setup)
+    assert replay_tabs.len() == 3u64
+    match replay_tabs.get_cloned(0u64) {
+        Option.Some(tab) => assert tab.state.is_enabled(),
+        Option.None => assert false
+    }
+    match replay_tabs.get_cloned(1u64) {
+        Option.Some(tab) => match tab.state {
+            LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.LiveOnly,
+            LiveActionState.Enabled => assert false
+        }
+        Option.None => assert false
+    }
+    match replay_tabs.get_cloned(2u64) {
+        Option.Some(tab) => match tab.state {
+            LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.LiveOnly,
+            LiveActionState.Enabled => assert false
+        }
+        Option.None => assert false
+    }
+
+    let empty_replay = ReplayUiModel {}
+    let unavailable_groups = live_replay_rail_model(empty_replay)
+    assert unavailable_groups.len() == 3u64
+    match unavailable_groups.get_cloned(0u64) {
+        Option.Some(group) => {
+            assert group.kind is LiveReplayGroupKind.Clip
+            assert group.title == "Clip"
+            match group.state {
+                LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ReplayUnavailable,
+                LiveActionState.Enabled => assert false
+            }
+        }
+        Option.None => assert false
+    }
+    match unavailable_groups.get_cloned(2u64) {
+        Option.Some(group) => {
+            assert group.kind is LiveReplayGroupKind.Export
+            match group.state {
+                LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ReplayUnavailable,
+                LiveActionState.Enabled => assert false
+            }
+        }
+        Option.None => assert false
+    }
+
+    let replay = ReplayUiModel {}
+    assert replay_ui_load_started(mut replay, "trial.mcap").is_ok()
+    assert replay_ui_load_succeeded(
+        mut replay,
+        ReplayUiBounds { start_us: 0u64, end_us_inclusive: 1_000u64 },
+        Option.Some(ReplayUiRate.Normal),
+        false,
+    ).is_ok()
+    assert replay_ui_confirm_range(
+        mut replay,
+        ReplayUiRangeSelection.Loop {
+            range: ReplayUiRange { start_us: 0u64, end_us: 500u64 }
+        },
+    )
+    assert replay_ui_confirm_filters(mut replay, [], false)
+    let groups = live_replay_rail_model(replay)
+    assert groups.len() == 3u64
+    for index in 0..groups.len() {
+        match groups.get_cloned(index) {
+            Option.Some(group) => assert group.state.is_enabled(),
+            Option.None => assert false
+        }
+    }
+
+    let live_input = LiveRightRailInput {}
+    let live_model = live_right_rail_model(live_input)
+    assert live_model.mode is LiveSurfaceMode.Live
+    assert live_model.live_recording.visible
+    assert live_model.live_recording.title == "Recording"
+    match live_model.live_recording.start.state {
+        LiveActionState.Disabled { reason } => match reason {
+            LiveDisabledReason.Rail(rail) => assert rail is RailReason.SupervisorUnknown,
+            _ => assert false
+        }
+        LiveActionState.Enabled => assert false
+    }
+    let replay_input = LiveRightRailInput { mode: LiveSurfaceMode.Replay }
+    let replay_model = live_right_rail_model(replay_input)
+    assert replay_model.mode is LiveSurfaceMode.Replay
+    assert !replay_model.live_recording.visible
+    match replay_model.live_recording.start.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ReplayMode,
+        LiveActionState.Enabled => assert false
+    }
+    assert replay_model.replay_groups.len() == 3u64
+}
+
+test "recording controls gate hardware and emit only validated effects" {
+    let runtime = live_tests_runtime_synthetic_off()
+    let setup = live_tests_setup_ready()
+    let filename = live_tests_filename()
+    let gate = LiveRecordingGate {
+        mode: LiveSurfaceMode.Live
+        runtime
+        setup: setup.clone()
+        filename: filename.clone()
+    }
+    assert live_recording_control_label(LiveRecordingControlAction.Start) == "Start Recording"
+    assert live_recording_control_label(LiveRecordingControlAction.Stop) == "Stop Recording"
+    assert live_recording_control_label(LiveRecordingControlAction.PlayAgain) == "Play Again"
+    assert live_recording_control_label(LiveRecordingControlAction.CancelPreparation) == "Cancel"
+    assert live_recording_control_label(LiveRecordingControlAction.CalibrateHotPixelsAndRecord) == "Calibrate Hot Pixels + Record"
+    assert live_recording_control_model(LiveRecordingControlAction.Start, gate).is_enabled()
+    match live_recording_effect(
+        LiveRecordingControlAction.Start,
+        gate,
+        RecordingDeclaration {},
+        CapturePreparationPlan {},
+    ) {
+        .Ok(effect) => match effect {
+            LiveRecordingEffect.StartRecording { filename: name, .. } => assert name == "trial.mcap",
+            _ => assert false
+        }
+        .Err(_) => assert false
+    }
+    match live_recording_effect(
+        LiveRecordingControlAction.Stop,
+        gate,
+        RecordingDeclaration {},
+        CapturePreparationPlan {},
+    ) {
+        .Err(reason) => assert reason is LiveDisabledReason.RecordingNotActive,
+        .Ok(_) => assert false
+    }
+    match live_recording_effect(
+        LiveRecordingControlAction.PlayAgain,
+        gate,
+        RecordingDeclaration {},
+        CapturePreparationPlan {},
+    ) {
+        .Err(reason) => assert reason is LiveDisabledReason.NoCompletedRecording,
+        .Ok(_) => assert false
+    }
+    match live_recording_effect(
+        LiveRecordingControlAction.CalibrateHotPixelsAndRecord,
+        gate,
+        RecordingDeclaration {},
+        CapturePreparationPlan {},
+    ) {
+        .Err(reason) => assert reason is LiveDisabledReason.CalibrationNeedsCamera,
+        .Ok(_) => assert false
+    }
+
+    assert runtime.start_recording(RecordingDeclaration {}, 1u64).is_ok()
+    assert runtime.confirm_recording_started(1u64).is_ok()
+    let recording_gate = LiveRecordingGate {
+        mode: LiveSurfaceMode.Live
+        runtime
+        setup: setup.clone()
+        filename: filename.clone()
+    }
+    match live_recording_effect(
+        LiveRecordingControlAction.Stop,
+        recording_gate,
+        RecordingDeclaration {},
+        CapturePreparationPlan {},
+    ) {
+        .Ok(effect) => assert effect is LiveRecordingEffect.StopRecording,
+        .Err(_) => assert false
+    }
+    match live_recording_control_model(LiveRecordingControlAction.PlayAgain, recording_gate).state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.NoCompletedRecording,
+        LiveActionState.Enabled => assert false
+    }
+    assert runtime.stop_recording().is_ok()
+    let flushing_gate = LiveRecordingGate {
+        mode: LiveSurfaceMode.Live
+        runtime
+        setup: setup.clone()
+        filename: filename.clone()
+    }
+    match live_recording_control_model(LiveRecordingControlAction.Stop, flushing_gate).state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.RecordingStopping,
+        LiveActionState.Enabled => assert false
+    }
+    assert runtime.complete_recording(1u64).is_ok()
+    let completed_gate = LiveRecordingGate {
+        mode: LiveSurfaceMode.Live
+        runtime
+        setup: setup.clone()
+        filename: filename.clone()
+    }
+    assert live_recording_control_model(LiveRecordingControlAction.PlayAgain, completed_gate).is_enabled()
+    match live_recording_effect(
+        LiveRecordingControlAction.PlayAgain,
+        completed_gate,
+        RecordingDeclaration {},
+        CapturePreparationPlan {},
+    ) {
+        .Ok(effect) => match effect {
+            LiveRecordingEffect.PlayAgain { filename: name } => assert name == "trial.mcap",
+            _ => assert false
+        }
+        .Err(_) => assert false
+    }
+
+    let prep_runtime = live_tests_runtime_synthetic_off()
+    assert prep_runtime
+        .prepare_recording(
+            RecordingDeclaration {},
+            2u64,
+            CapturePreparationPlan { calibrate_hot_pixels: true },
+            100u64,
+        )
+        .is_ok()
+    let prep_gate = LiveRecordingGate {
+        mode: LiveSurfaceMode.Live
+        runtime: prep_runtime
+        setup: setup.clone()
+        filename: filename.clone()
+    }
+    match live_recording_effect(
+        LiveRecordingControlAction.CancelPreparation,
+        prep_gate,
+        RecordingDeclaration {},
+        CapturePreparationPlan {},
+    ) {
+        .Ok(effect) => match effect {
+            LiveRecordingEffect.CancelPreparation { generation } => assert generation == 2u64,
+            _ => assert false
+        }
+        .Err(_) => assert false
+    }
+    match live_recording_control_model(LiveRecordingControlAction.Stop, prep_gate).state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.RecordingPending,
+        LiveActionState.Enabled => assert false
+    }
+
+    let camera_runtime = live_tests_runtime_camera_ready()
+    let camera_setup = live_tests_setup_ready()
+    camera_setup.source = SourceSelection.Camera
+    let camera_gate = LiveRecordingGate {
+        mode: LiveSurfaceMode.Live
+        runtime: camera_runtime
+        setup: camera_setup
+        filename: filename.clone()
+    }
+    assert live_recording_control_model(LiveRecordingControlAction.CalibrateHotPixelsAndRecord, camera_gate).is_enabled()
+    match live_recording_effect(
+        LiveRecordingControlAction.CalibrateHotPixelsAndRecord,
+        camera_gate,
+        RecordingDeclaration {},
+        CapturePreparationPlan { darken_displays: true, arm_bench: true },
+    ) {
+        .Ok(effect) => match effect {
+            LiveRecordingEffect.PrepareRecording { filename: name, plan, .. } => {
+                assert name == "trial.mcap"
+                assert plan.calibrate_hot_pixels
+                assert plan.darken_displays
+                assert plan.arm_bench
+            }
+            _ => assert false
+        }
+        .Err(_) => assert false
+    }
+
+    let replay_gate = LiveRecordingGate {
+        mode: LiveSurfaceMode.Replay
+        runtime: live_tests_runtime_synthetic_off()
+        setup: setup.clone()
+        filename: filename.clone()
+    }
+    match live_recording_control_model(LiveRecordingControlAction.Start, replay_gate).state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ReplayMode,
+        LiveActionState.Enabled => assert false
+    }
+    match live_recording_control_model(LiveRecordingControlAction.ReconnectAll, replay_gate).state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ReplayMode,
+        LiveActionState.Enabled => assert false
+    }
+
+    let editing_name = live_tests_filename()
+    editing_name.begin_edit()
+    let edit_gate = LiveRecordingGate {
+        mode: LiveSurfaceMode.Live
+        runtime: live_tests_runtime_synthetic_off()
+        setup: setup.clone()
+        filename: editing_name
+    }
+    match live_recording_control_model(LiveRecordingControlAction.Start, edit_gate).state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.FilenameEditPending,
+        LiveActionState.Enabled => assert false
+    }
+    let bad_name = RecordingFilenameState { saved: "bad/name", draft: "bad/name" }
+    let bad_gate = LiveRecordingGate {
+        mode: LiveSurfaceMode.Live
+        runtime: live_tests_runtime_synthetic_off()
+        setup: setup.clone()
+        filename: bad_name
+    }
+    match live_recording_control_model(LiveRecordingControlAction.Start, bad_gate).state {
+        LiveActionState.Disabled { reason } => match reason {
+            LiveDisabledReason.Filename(error) => assert error is RecordingFilenameError.ContainsPathSeparator,
+            _ => assert false
+        }
+        LiveActionState.Enabled => assert false
+    }
+    let no_destination = live_tests_setup_ready()
+    no_destination.destination = DestinationFolder.Unknown
+    let no_destination_gate = LiveRecordingGate {
+        mode: LiveSurfaceMode.Live
+        runtime: live_tests_runtime_synthetic_off()
+        setup: no_destination
+        filename: filename.clone()
+    }
+    match live_recording_control_model(LiveRecordingControlAction.Start, no_destination_gate).state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.DestinationNotConfigured,
+        LiveActionState.Enabled => assert false
+    }
+
+    let unknown_runtime = Runtime.new()
+    assert unknown_runtime.open_source(Source.Synthetic, 1u64).is_ok()
+    let unknown_gate = LiveRecordingGate {
+        mode: LiveSurfaceMode.Live
+        runtime: unknown_runtime
+        setup: setup.clone()
+        filename: filename.clone()
+    }
+    match live_recording_control_model(LiveRecordingControlAction.Start, unknown_gate).state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.SafetyUnknown,
+        LiveActionState.Enabled => assert false
+    }
+    let pending_runtime = live_tests_runtime_synthetic_off()
+    let pending_plan = pending_runtime.disarm_shaker()
+    let pending_gate = LiveRecordingGate {
+        mode: LiveSurfaceMode.Live
+        runtime: pending_runtime
+        setup: setup.clone()
+        filename: filename.clone()
+    }
+    match live_recording_control_model(LiveRecordingControlAction.Start, pending_gate).state {
+        LiveActionState.Disabled { reason } => match reason {
+            LiveDisabledReason.SafetyPending { generation, trigger } => {
+                assert generation == pending_plan.generation
+                assert trigger is prophesee_capture.safety.DisarmTrigger.ManualDisarm
+            }
+            _ => assert false
+        }
+        LiveActionState.Enabled => assert false
+    }
+    let faulted_runtime = live_tests_runtime_synthetic_off()
+    let faulted_plan = faulted_runtime.disarm_shaker()
+    assert faulted_runtime
+        .fail_disarm(faulted_plan.generation, prophesee_capture.safety.DisarmFault.CommandFailed)
+        .is_ok()
+    let faulted_gate = LiveRecordingGate {
+        mode: LiveSurfaceMode.Live
+        runtime: faulted_runtime
+        setup: setup.clone()
+        filename: filename.clone()
+    }
+    match live_recording_control_model(LiveRecordingControlAction.Start, faulted_gate).state {
+        LiveActionState.Disabled { reason } => match reason {
+            LiveDisabledReason.SafetyFaulted { cause } => {
+                assert cause is prophesee_capture.safety.DisarmFault.CommandFailed
+            }
+            _ => assert false
+        }
+        LiveActionState.Enabled => assert false
+    }
+    let energized_runtime = Runtime.new()
+    energized_runtime.observe_wavegen_readback(live_tests_readback(prophesee_capture.safety.SwitchTruth.On))
+    assert energized_runtime.open_source(Source.Synthetic, 1u64).is_ok()
+    let energized_gate = LiveRecordingGate {
+        mode: LiveSurfaceMode.Live
+        runtime: energized_runtime
+        setup: setup.clone()
+        filename: filename.clone()
+    }
+    match live_recording_control_model(LiveRecordingControlAction.Start, energized_gate).state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.SafetyEnergized,
+        LiveActionState.Enabled => assert false
+    }
+    let closed_gate = LiveRecordingGate {
+        mode: LiveSurfaceMode.Live
+        runtime: Runtime.new()
+        setup: setup.clone()
+        filename: filename.clone()
+    }
+    match live_recording_control_model(LiveRecordingControlAction.Start, closed_gate).state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.SourceClosed,
+        LiveActionState.Enabled => assert false
+    }
+
+    let amplifier_unknown = live_amplifier_model(prophesee_capture.safety.WavegenOutputState.Unknown, false)
+    assert !amplifier_unknown.checked()
+    assert amplifier_unknown.requires_hazard_style()
+    assert amplifier_unknown.caption().contains("verify the amplifier physically")
+    assert amplifier_unknown.tone() is LiveTone.Warning
+    match amplifier_unknown.toggle_state() {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.SafetyUnknown,
+        LiveActionState.Enabled => assert false
+    }
+    assert amplifier_unknown.toggle_action() is LiveAmplifierToggleAction.None
+    let disarm_unknown = live_disarm_action(prophesee_capture.safety.WavegenOutputState.Unknown)
+    assert disarm_unknown.label == "Disarm Shaker"
+    assert disarm_unknown.is_enabled()
+    assert disarm_unknown.detail.contains("OUTPut OFF")
+    assert disarm_unknown.detail.contains("verify the amplifier physically")
+    let amplifier_on = live_amplifier_model(prophesee_capture.safety.WavegenOutputState.ConfirmedOn, true)
+    assert amplifier_on.checked()
+    assert amplifier_on.requires_hazard_style()
+    assert amplifier_on.tone() is LiveTone.Hazard
+    assert amplifier_on.caption().contains("shaker energized")
+    assert amplifier_on.toggle_action() is LiveAmplifierToggleAction.Disarm
+    let amplifier_off = live_amplifier_model(prophesee_capture.safety.WavegenOutputState.ConfirmedOff, true)
+    assert !amplifier_off.checked()
+    assert !amplifier_off.requires_hazard_style()
+    assert amplifier_off.tone() is LiveTone.Ok
+    assert amplifier_off.toggle_action() is LiveAmplifierToggleAction.Arm
+    let amplifier_off_blocked = live_amplifier_model(prophesee_capture.safety.WavegenOutputState.ConfirmedOff, false)
+    match amplifier_off_blocked.toggle_state() {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.SafetyUnknown,
+        LiveActionState.Enabled => assert false
+    }
+    assert amplifier_off_blocked.toggle_action() is LiveAmplifierToggleAction.None
+}
+
+test "recording options toggles folder notes preset and filename stay validated" {
+    let settings = Settings.default()
+    let models = live_toggle_models(settings, LiveVoiceEngineState.Unknown)
+    assert models.len() == 7u64
+    match live_tests_toggle(models, LiveOperatorToggle.AutoSetupBench) {
+        Option.Some(model) => {
+            assert model.label == "Auto-setup bench"
+            assert !model.checked
+            assert model.state.is_enabled()
+        }
+        Option.None => assert false
+    }
+    match live_tests_toggle(live_toggle_models(settings, LiveVoiceEngineState.Unknown), LiveOperatorToggle.VoiceCommands) {
+        Option.Some(model) => {
+            assert model.checked
+            assert model.state.is_enabled()
+        }
+        Option.None => assert false
+    }
+    match live_apply_toggle(settings, LiveOperatorToggle.AutoConnectCamera, false, LiveVoiceEngineState.Unknown) {
+        .Ok(next) => assert !next.auto_setup_camera_connect,
+        .Err(_) => assert false
+    }
+    match live_apply_toggle(settings, LiveOperatorToggle.VoiceCommands, true, LiveVoiceEngineState.Unknown) {
+        .Err(error) => match error {
+            LiveToggleError.VoiceUnavailable { reason } => {
+                assert reason is LiveVoiceUnavailableReason.EngineUnavailable
+            }
+            LiveToggleError.Settings { .. } => assert false
+        }
+        .Ok(_) => assert false
+    }
+    match live_apply_toggle(settings, LiveOperatorToggle.VoiceCommands, false, LiveVoiceEngineState.Unknown) {
+        .Ok(next) => assert !next.voice_commands,
+        .Err(_) => assert false
+    }
+    let voice_off = live_apply_toggle(
+        settings,
+        LiveOperatorToggle.VoiceCommands,
+        false,
+        LiveVoiceEngineState.Unknown,
+    )
+    match voice_off {
+        .Ok(next) => {
+            match live_tests_toggle(live_toggle_models(next.clone(), LiveVoiceEngineState.Unknown), LiveOperatorToggle.VoiceCommands) {
+                Option.Some(model) => match model.state {
+                    LiveActionState.Disabled { reason } => match reason {
+                        LiveDisabledReason.VoiceUnavailable { reason: voice_reason } => {
+                            assert voice_reason is LiveVoiceUnavailableReason.EngineUnavailable
+                        }
+                        _ => assert false
+                    }
+                    LiveActionState.Enabled => assert false
+                }
+                Option.None => assert false
+            }
+            let voice = live_voice_model(next, LiveVoiceEngineState.Unknown)
+            assert voice.status_label == "Voice: Unknown"
+            assert voice.status_detail.contains("unknown")
+            assert voice.status_tone is LiveTone.Warning
+        }
+        .Err(_) => assert false
+    }
+    let ready_voice = live_voice_model(settings, LiveVoiceEngineState.Ready { listening: false })
+    assert ready_voice.status_label == "Voice: Ready"
+    assert !ready_voice.status_label.contains("Listening")
+    let listening_voice = live_voice_model(settings, LiveVoiceEngineState.Ready { listening: true })
+    assert listening_voice.status_label == "Voice: Listening"
+    assert listening_voice.status_tone is LiveTone.Ok
+    match live_voice_toggle_request(listening_voice) {
+        .Ok(next) => assert !next,
+        .Err(_) => assert false
+    }
+    let denied_voice = live_voice_model(
+        Settings.default(),
+        LiveVoiceEngineState.Unavailable { reason: LiveVoiceUnavailableReason.MicrophoneDenied },
+    )
+    assert denied_voice.status_label == "Voice: Unavailable"
+    assert denied_voice.status_detail.contains("Microphone access")
+    let denied_settings = match live_apply_toggle(
+        Settings.default(),
+        LiveOperatorToggle.VoiceCommands,
+        false,
+        LiveVoiceEngineState.Unavailable { reason: LiveVoiceUnavailableReason.MicrophoneDenied },
+    ) {
+        .Ok(next) => next,
+        .Err(_) => {
+            assert false
+            Settings.default()
+        }
+    }
+    match live_voice_toggle_request(live_voice_model(
+        denied_settings,
+        LiveVoiceEngineState.Unavailable { reason: LiveVoiceUnavailableReason.MicrophoneDenied },
+    )) {
+        .Err(error) => match error {
+            LiveToggleError.VoiceUnavailable { reason } => {
+                assert reason is LiveVoiceUnavailableReason.MicrophoneDenied
+            }
+            LiveToggleError.Settings { .. } => assert false
+        }
+        .Ok(_) => assert false
+    }
+    let bad_settings = Settings.default()
+    bad_settings.bench_preset.wavegen.frequency_hz = 0.0
+    match live_apply_toggle(bad_settings, LiveOperatorToggle.AutoSetupBench, true, LiveVoiceEngineState.Unknown) {
+        .Err(error) => match error {
+            LiveToggleError.Settings { source } => match source {
+                SettingsError.BenchPreset { .. } => {}
+                _ => assert false
+            },
+            LiveToggleError.VoiceUnavailable { .. } => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let folder = live_folder_model(
+        LiveSurfaceMode.Live,
+        DestinationFolder.Configured { path: "/recordings" },
+    )
+    assert folder.path_label == "/recordings"
+    assert folder.choose.is_enabled()
+    assert folder.open.is_enabled()
+    assert folder.explanation.contains("destination folder")
+    assert folder.read_only_note.contains("never writes")
+    let missing_folder = live_folder_model(LiveSurfaceMode.Live, DestinationFolder.Unknown)
+    assert missing_folder.path_label == "Not set"
+    assert missing_folder.open.state.reason() == Option.Some(LiveDisabledReason.DestinationNotConfigured)
+    let unavailable_folder = live_folder_model(
+        LiveSurfaceMode.Live,
+        DestinationFolder.Unavailable { reason: RailReason.DestinationUnavailable },
+    )
+    match unavailable_folder.open.state.reason() {
+        Option.Some(reason) => match reason {
+            LiveDisabledReason.Rail(rail) => assert rail is RailReason.DestinationUnavailable,
+            _ => assert false
+        }
+        Option.None => assert false
+    }
+    let replay_folder = live_folder_model(
+        LiveSurfaceMode.Replay,
+        DestinationFolder.Configured { path: "/recordings" },
+    )
+    assert replay_folder.explanation.contains("read-only")
+    assert replay_folder.read_only_note.contains("never writes")
+    match replay_folder.choose.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ReplayMode,
+        LiveActionState.Enabled => assert false
+    }
+    match replay_folder.open.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ReplayMode,
+        LiveActionState.Enabled => assert false
+    }
+
+    let clean_context = InteractiveContextState {}
+    let clean_notes = live_recording_notes_model(clean_context)
+    assert clean_notes.notes_text == ""
+    assert clean_notes.save.state.reason() == Option.Some(LiveDisabledReason.NoPendingChanges)
+    let editable_context = InteractiveContextState {
+        draft: RecordingContext {
+            intent: RecordingIntent.Bench
+            loading: RecordingLoadingMode.NoContact
+            calibration: RecordingCalibrationStatus.Uncalibrated
+            notes: RecordingContextText.Unknown
+        }
+    }
+    let (dirty_context, edit_effect) = live_recording_notes_edit(editable_context, "operator note")
+    assert dirty_context.status is InteractiveContextStatus.Dirty
+    assert edit_effect is InteractiveEffect.None
+    let dirty_notes = live_recording_notes_model(dirty_context)
+    assert dirty_notes.notes_text == "operator note"
+    assert dirty_notes.notes_display == "operator note"
+    assert dirty_notes.status_label == "Unsaved"
+    assert dirty_notes.status_tone is LiveTone.Warning
+    assert dirty_notes.save.is_enabled()
+    assert dirty_notes.revert.is_enabled()
+    let (reverted, revert_effect) = match live_recording_notes_revert(dirty_context) {
+        .Ok(pair) => pair,
+        .Err(_) => {
+            assert false
+            (InteractiveContextState {}, InteractiveEffect.None)
+        }
+    }
+    assert reverted.status is InteractiveContextStatus.Clean
+    assert revert_effect is InteractiveEffect.None
+    let (saving, save_effect) = match live_recording_notes_save(dirty_context) {
+        .Ok(pair) => pair,
+        .Err(_) => {
+            assert false
+            (InteractiveContextState {}, InteractiveEffect.None)
+        }
+    }
+    assert saving.status is InteractiveContextStatus.Applying
+    match save_effect {
+        InteractiveEffect.Command(command) => match command {
+            InteractiveCommand.UpdateRecordingDeclaration { .. } => {}
+            _ => assert false
+        }
+        _ => assert false
+    }
+    let applying_notes = live_recording_notes_model(saving)
+    match applying_notes.save.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ContextApplying,
+        LiveActionState.Enabled => assert false
+    }
+
+    let ready_bench = live_tests_ready_bench_state()
+    let preset_model = live_bench_preset_model(
+        LiveSurfaceMode.Live,
+        Settings.default(),
+        live_tests_setup_ready(),
+        ready_bench.bench,
+    )
+    assert preset_model.key == "bench-preset"
+    assert preset_model.rows.len() == 8u64
+    assert preset_model.apply.is_enabled()
+    match live_tests_value_row(preset_model.rows, "bench-preset-wavegen-sync") {
+        Option.Some(row) => assert row.value == "On",
+        Option.None => assert false
+    }
+    let invalid_settings = Settings.default()
+    invalid_settings.bench_preset.wavegen.amplitude_vpp = 100.0
+    let invalid_preset = live_bench_preset_model(
+        LiveSurfaceMode.Live,
+        invalid_settings,
+        live_tests_setup_ready(),
+        ready_bench.bench,
+    )
+    match invalid_preset.apply.state {
+        LiveActionState.Disabled { reason } => match reason {
+            LiveDisabledReason.BenchPreset { error } => assert error is BenchPresetError.WavegenAmplitudeRange,
+            _ => assert false
+        }
+        LiveActionState.Enabled => assert false
+    }
+    let replay_preset = live_bench_preset_model(
+        LiveSurfaceMode.Replay,
+        Settings.default(),
+        live_tests_setup_ready(),
+        ready_bench.bench,
+    )
+    match replay_preset.apply.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ReplayMode,
+        LiveActionState.Enabled => assert false
+    }
+    let unknown_bench = BenchSnapshot {}
+    let unknown_preset = live_bench_preset_model(
+        LiveSurfaceMode.Live,
+        Settings.default(),
+        live_tests_setup_ready(),
+        unknown_bench,
+    )
+    match unknown_preset.apply.state {
+        LiveActionState.Disabled { reason } => match reason {
+            LiveDisabledReason.Rail(rail) => assert rail is RailReason.SupervisorUnknown,
+            _ => assert false
+        }
+        LiveActionState.Enabled => assert false
+    }
+    match live_apply_bench_preset(Settings.default(), BenchPreset.new()) {
+        .Ok(next) => assert next.bench_preset.wavegen.sync,
+        .Err(_) => assert false
+    }
+    let bad_preset = BenchPreset.new()
+    bad_preset.scope.ch4_scale_v_per_div = 100.0
+    match live_apply_bench_preset(Settings.default(), bad_preset) {
+        .Err(error) => match error {
+            LiveToggleError.Settings { source } => match source {
+                SettingsError.BenchPreset { source: defect } => {
+                    assert defect is BenchPresetError.ScopeScaleRange
+                }
+                _ => assert false
+            },
+            LiveToggleError.VoiceUnavailable { .. } => assert false
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "setup card reports hardware preview details and inspection truthfully" {
+    let setup = live_tests_setup_ready()
+    let bench_state = live_tests_ready_bench_state()
+    let bench = bench_state.bench
+    let runtime = live_tests_runtime_synthetic_off()
+    assert runtime.start_preview().is_ok()
+    let provenance = InteractiveProvenanceState {}
+    let card = live_setup_card(
+        LiveSurfaceMode.Live,
+        setup,
+        bench,
+        runtime,
+        provenance,
+        "/recordings/trial.mcap",
+        false,
+    )
+    assert card.hardware.len() == 5u64
+    match card.hardware_row(HardwareDomain.Camera) {
+        Option.Some(row) => {
+            assert row.title == "Camera"
+            assert row.status == "Ready"
+            assert row.tone is LiveTone.Ok
+        }
+        Option.None => assert false
+    }
+    match card.hardware_row(HardwareDomain.Display) {
+        Option.Some(row) => {
+            assert row.status == "Restorable"
+            assert row.tone is LiveTone.Ok
+        }
+        Option.None => assert false
+    }
+    match card.preview {
+        LivePreviewConnection.Running { source } => assert source is Source.Synthetic,
+        _ => assert false
+    }
+    assert card.recheck_camera.is_enabled()
+    assert card.camera_controls.is_enabled()
+    assert card.folder.open.is_enabled()
+    assert card.edit_recording_context.is_enabled()
+    assert card.inspect_recording_file.is_enabled()
+    match card.cancel_inspection.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.NoInspection,
+        LiveActionState.Enabled => assert false
+    }
+    assert card.read_only_note.contains("never writes")
+    assert card.context_label.contains("Bench")
+    assert card.context_label.contains("No contact")
+    assert card.context_label.contains("Uncalibrated")
+    assert card.recording_details_label == "Unavailable"
+    assert card.recording_details_detail.contains("Choose a recording")
+
+    let loaded_provenance = InteractiveProvenanceState {}
+    let load_effect = loaded_provenance.update(InteractiveProvenanceMsg.Loaded {
+        summary: InteractiveProvenanceSummary {}
+    })
+    assert load_effect is InteractiveEffect.None
+    assert loaded_provenance.status is InteractiveProvenanceStatus.Loaded
+    let loaded_card = live_setup_card(
+        LiveSurfaceMode.Live,
+        setup,
+        bench,
+        runtime,
+        loaded_provenance,
+        "",
+        true,
+    )
+    assert loaded_card.recording_details_label == "Loaded"
+    assert loaded_card.recording_details_detail.contains("Read-only")
+    match loaded_card.inspect_recording_file.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.InspectionActive,
+        LiveActionState.Enabled => assert false
+    }
+    assert loaded_card.cancel_inspection.is_enabled()
+    let no_file = loaded_provenance.update(InteractiveProvenanceMsg.Loaded {
+        summary: InteractiveProvenanceSummary {}
+    })
+    assert no_file is InteractiveEffect.None
+    let no_file_card = live_setup_card(
+        LiveSurfaceMode.Live,
+        setup,
+        bench,
+        runtime,
+        loaded_provenance,
+        "   ",
+        false,
+    )
+    match no_file_card.inspect_recording_file.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.FileNotSelected,
+        LiveActionState.Enabled => assert false
+    }
+
+    let replay_card = live_setup_card(
+        LiveSurfaceMode.Replay,
+        setup,
+        bench,
+        runtime,
+        provenance,
+        "/recordings/trial.mcap",
+        false,
+    )
+    match replay_card.edit_recording_context.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ReplayMode,
+        LiveActionState.Enabled => assert false
+    }
+    match replay_card.recheck_camera.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ReplayMode,
+        LiveActionState.Enabled => assert false
+    }
+    match replay_card.folder.choose.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ReplayMode,
+        LiveActionState.Enabled => assert false
+    }
+    assert replay_card.read_only_note.contains("never writes")
+
+    let recording_runtime = live_tests_runtime_synthetic_off()
+    assert recording_runtime
+        .prepare_recording(RecordingDeclaration {}, 1u64, CapturePreparationPlan { calibrate_hot_pixels: true }, 0u64)
+        .is_ok()
+    let recording_card = live_setup_card(
+        LiveSurfaceMode.Live,
+        setup,
+        bench,
+        recording_runtime,
+        provenance,
+        "/recordings/trial.mcap",
+        false,
+    )
+    match recording_card.edit_recording_context.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.RecordingActive,
+        LiveActionState.Enabled => assert false
+    }
+
+    let closed = live_preview_connection(Runtime.new(), setup)
+    assert closed is LivePreviewConnection.Disconnected
+    let camera_runtime = Runtime.new()
+    assert camera_runtime.open_source(Source.Camera, 1u64).is_ok()
+    let connecting = live_preview_connection(camera_runtime, setup)
+    match connecting {
+        LivePreviewConnection.Connecting { source } => assert source is Source.Camera,
+        _ => assert false
+    }
+    assert camera_runtime.mark_camera_ready(1u64).is_ok()
+    let camera_ready = live_preview_connection(camera_runtime, setup)
+    match camera_ready {
+        LivePreviewConnection.Ready { source } => assert source is Source.Camera,
+        _ => assert false
+    }
+    assert camera_runtime.start_preview().is_ok()
+    let running = live_preview_connection(camera_runtime, setup)
+    match running {
+        LivePreviewConnection.Running { source } => assert source is Source.Camera,
+        _ => assert false
+    }
+    assert camera_runtime.pause_preview().is_ok()
+    let paused = live_preview_connection(camera_runtime, setup)
+    match paused {
+        LivePreviewConnection.Paused { source } => assert source is Source.Camera,
+        _ => assert false
+    }
+    assert camera_runtime.fail_preview(PreviewFault.Frame).is_ok()
+    let failed = live_preview_connection(camera_runtime, setup)
+    match failed {
+        LivePreviewConnection.Failed { failure } => assert failure is PreviewFault.Frame,
+        _ => assert false
+    }
+    assert failed.label().contains("Frame")
+    assert failed.tone() is LiveTone.Danger
+
+    let source_failed_runtime = live_tests_runtime_synthetic_off()
+    assert source_failed_runtime.fail_source(SourceFault.CameraCommunication).is_ok()
+    let source_failed = live_preview_connection(source_failed_runtime, setup)
+    match source_failed {
+        LivePreviewConnection.SourceFailed { source, fault } => {
+            assert source is Source.Synthetic
+            assert fault is SourceFault.CameraCommunication
+        }
+        _ => assert false
+    }
+    assert source_failed.detail().contains("Reconnect")
+}
+
+test "bench instrument descriptors expose readbacks limits and fail closed output" {
+    let unknown_state = SetupBenchState {}
+    let unknown = live_bench_model(unknown_state)
+    assert unknown.piezo.status == "Unknown"
+    match unknown.piezo.reconnect.state {
+        LiveActionState.Disabled { reason } => match reason {
+            LiveDisabledReason.Rejection(rejection) => match rejection {
+                SetupBenchRejection.Unavailable(rail) => assert rail is RailReason.SupervisorUnknown,
+                _ => assert false
+            }
+            _ => assert false
+        }
+        LiveActionState.Enabled => assert false
+    }
+    assert unknown.wavegen.status == "Unknown"
+    assert unknown.wavegen.function == "Unknown"
+    assert unknown.wavegen.amplitude == "Unknown"
+    assert unknown.wavegen.offset == "Unknown"
+    assert unknown.wavegen.frequency == "Unknown"
+    assert unknown.wavegen.load == "Unknown"
+    assert unknown.wavegen.sync == "Unknown"
+    assert unknown.wavegen.output is ShakerOutput.Unknown
+    assert unknown.wavegen.output_label == "Shaker output unknown"
+    assert unknown.wavegen.output_caption.contains("verify amplifier physically")
+    assert !unknown.wavegen.output_caption.contains("Shaker output off")
+    assert unknown.wavegen.output_hazard
+    assert unknown.wavegen.envelope_rows.len() == 10u64
+    match live_tests_value_row(unknown.wavegen.envelope_rows.clone(), "bench-envelope-amplitude-max") {
+        Option.Some(row) => {
+            assert row.value == "Unknown"
+            assert !row.known
+            assert row.tone is LiveTone.Warning
+        }
+        Option.None => assert false
+    }
+    match live_tests_value_row(unknown.wavegen.envelope_rows.clone(), "bench-envelope-guard") {
+        Option.Some(row) => {
+            assert row.known
+            assert row.value.contains("Nominal guard")
+        }
+        Option.None => assert false
+    }
+    match unknown.wavegen.apply.state {
+        LiveActionState.Disabled { reason } => match reason {
+            LiveDisabledReason.Rejection(rejection) => match rejection {
+                SetupBenchRejection.Unavailable(rail) => assert rail is RailReason.SupervisorUnknown,
+                _ => assert false
+            }
+            _ => assert false
+        }
+        LiveActionState.Enabled => assert false
+    }
+    match unknown.wavegen.arm.state {
+        LiveActionState.Disabled { .. } => {}
+        LiveActionState.Enabled => assert false
+    }
+    assert unknown.wavegen.disarm.is_enabled()
+    assert unknown.wavegen.disarm.key == "bench-disarm-shaker"
+    assert unknown.wavegen.disarm.detail.contains("OUTPut OFF")
+    assert unknown.wavegen.disarm.detail.contains("verify the amplifier physically")
+    assert unknown.scope.status == "Unknown"
+    assert unknown.scope.channel == "Unknown"
+    assert unknown.scope.scale == "Unknown"
+    assert unknown.scope.timebase == "Unknown"
+    assert unknown.scope.coupling == "Unknown"
+    assert unknown.scope.limit_rows.len() == 4u64
+    match live_tests_value_row(unknown.scope.limit_rows, "bench-scope-scale-max") {
+        Option.Some(row) => {
+            assert row.value == "Unknown"
+            assert !row.known
+        }
+        Option.None => assert false
+    }
+    match unknown.scope.apply.state {
+        LiveActionState.Disabled { .. } => {}
+        LiveActionState.Enabled => assert false
+    }
+    assert unknown.needle.calibration_label == "Unknown"
+    assert unknown.needle.zero_voltage == "Unknown"
+    assert unknown.needle.sensitivity == "Unknown"
+    assert !unknown.needle.soft_limits_known
+    assert !unknown.needle.half_travel_known
+    assert unknown.needle.soft_limits == "Unknown"
+    assert unknown.needle.half_travel == "Unknown"
+    match unknown.needle.calibrate.state {
+        LiveActionState.Disabled { .. } => {}
+        LiveActionState.Enabled => assert false
+    }
+    match unknown.needle.apply_limits.state {
+        LiveActionState.Disabled { .. } => {}
+        LiveActionState.Enabled => assert false
+    }
+    assert unknown.display.label == "Unknown"
+    match unknown.display.restore.state {
+        LiveActionState.Disabled { .. } => {}
+        LiveActionState.Enabled => assert false
+    }
+    match unknown.recheck_usb.state {
+        LiveActionState.Disabled { reason } => match reason {
+            LiveDisabledReason.Rail(rail) => assert rail is RailReason.SupervisorUnknown,
+            _ => assert false
+        }
+        LiveActionState.Enabled => assert false
+    }
+
+    let ready_state = live_tests_ready_bench_state()
+    let ready = live_bench_model(ready_state)
+    assert ready.piezo.status == "Ready"
+    assert ready.piezo.reconnect.is_enabled()
+    assert ready.wavegen.status == "Ready"
+    assert ready.wavegen.function == "Sine"
+    assert ready.wavegen.amplitude == "0.36 Vpp"
+    assert ready.wavegen.offset.contains("V")
+    assert ready.wavegen.frequency == "0.5 Hz"
+    assert ready.wavegen.load == "50 Ω"
+    assert ready.wavegen.sync == "On"
+    assert ready.wavegen.output is ShakerOutput.ConfirmedOff
+    assert ready.wavegen.output_caption == "Shaker output off"
+    assert !ready.wavegen.output_hazard
+    match live_tests_value_row(ready.wavegen.envelope_rows, "bench-envelope-amplitude-min") {
+        Option.Some(row) => {
+            assert row.value == "0.001 Vpp"
+            assert row.known
+            assert row.tone is LiveTone.Neutral
+        }
+        Option.None => assert false
+    }
+    assert ready.wavegen.apply.is_enabled()
+    assert ready.wavegen.arm.is_enabled()
+    assert ready.wavegen.disarm.is_enabled()
+    assert ready.scope.status == "Ready"
+    assert ready.scope.channel == "CH4"
+    assert ready.scope.scale == "0.2 V/div"
+    assert ready.scope.timebase == "0.5 s/div"
+    assert ready.scope.coupling == "DC"
+    assert ready.scope.apply.is_enabled()
+    assert ready.needle.calibration_label == "Available"
+    assert ready.needle.zero_voltage == "2.5 V"
+    assert ready.needle.sensitivity == "1.25 V/mm"
+    assert ready.needle.soft_limits_known
+    assert ready.needle.soft_limits.contains("-2")
+    assert ready.needle.half_travel == "2.0 mm"
+    assert ready.needle.half_travel_known
+    assert ready.needle.calibrate.is_enabled()
+    assert ready.needle.apply_limits.is_enabled()
+    assert ready.display.label == "Restorable"
+    assert ready.display.restore.is_enabled()
+    assert ready.recheck_usb.is_enabled()
+
+    let invalid_state = live_tests_ready_bench_state()
+    invalid_state.wavegen.amplitude_text = "abc"
+    let invalid = live_bench_model(invalid_state)
+    match invalid.wavegen.apply.state {
+        LiveActionState.Disabled { reason } => match reason {
+            LiveDisabledReason.Rejection(rejection) => match rejection {
+                SetupBenchRejection.Validation(validation) => match validation {
+                    RailValidation.InvalidNumber(field) => {
+                        assert field is BenchNumberField.WavegenAmplitudeVpp
+                    }
+                    _ => assert false
+                }
+                _ => assert false
+            }
+            _ => assert false
+        }
+        LiveActionState.Enabled => assert false
+    }
+    assert invalid.wavegen.apply.state.label().contains("valid number")
+    match invalid.wavegen.arm.state {
+        LiveActionState.Disabled { .. } => {}
+        LiveActionState.Enabled => assert false
+    }
+
+    let energized_state = live_tests_ready_bench_state()
+    energized_state.bench.wavegen_output = ShakerOutput.ConfirmedOn
+    let energized = live_bench_model(energized_state)
+    assert energized.wavegen.output is ShakerOutput.ConfirmedOn
+    assert energized.wavegen.output_hazard
+    assert energized.wavegen.output_caption.contains("shaker energized")
+    assert energized.wavegen.disarm.is_enabled()
+
+    let unavailable_state = live_tests_ready_bench_state()
+    unavailable_state.bench.wavegen = DeviceCheck.Unavailable {
+        reason: RailReason.DeviceUnavailable(HardwareDomain.WaveformGenerator)
+    }
+    let unavailable = live_bench_model(unavailable_state)
+    assert unavailable.wavegen.status.contains("Unavailable")
+    assert unavailable.wavegen.status_detail.contains("waveform generator")
+    match unavailable.wavegen.apply.state {
+        LiveActionState.Disabled { reason } => match reason {
+            LiveDisabledReason.Rejection(rejection) => match rejection {
+                SetupBenchRejection.Unavailable(rail) => {
+                    assert rail is RailReason.DeviceUnavailable(HardwareDomain.WaveformGenerator)
+                }
+                _ => assert false
+            }
+            _ => assert false
+        }
+        LiveActionState.Enabled => assert false
+    }
+    assert unavailable.wavegen.disarm.is_enabled()
+    assert live_bench_apply_state_tone(BenchApplyState.Pending { generation: 1u64, deadline_ms: 10u64 }) is LiveTone.Warning
+    assert live_bench_apply_state_tone(BenchApplyState.Confirmed { generation: 1u64 }) is LiveTone.Ok
+}
+
+test "metrics telemetry diagnostics voice and rerun hooks stay truthful" {
+    let unknown_events = live_event_metrics(
+        false,
+        0u64,
+        0u64,
+        0u64,
+        LimitValue.Unknown,
+        PreviewLifecycle.Stopped,
+    )
+    assert unknown_events is LiveEventMetrics.Unknown
+    assert unknown_events.summary().contains("Unknown")
+    match unknown_events.total_count() {
+        Option.None => {}
+        Option.Some(_) => assert false
+    }
+    let failed_events = live_event_metrics(
+        false,
+        0u64,
+        0u64,
+        0u64,
+        LimitValue.Unknown,
+        PreviewLifecycle.Failed { failure: PreviewFault.Frame },
+    )
+    match failed_events {
+        LiveEventMetrics.Unavailable { reason } => assert reason is LiveMetricReason.PreviewFailed,
+        _ => assert false
+    }
+    let empty_events = live_event_metrics(
+        true,
+        1u64,
+        0u64,
+        0u64,
+        LimitValue.Unknown,
+        PreviewLifecycle.Running,
+    )
+    match empty_events {
+        LiveEventMetrics.Empty { sequence } => assert sequence == 1u64,
+        _ => assert false
+    }
+    assert empty_events.total_count() == Option.Some(0u64)
+    let measured_events = live_event_metrics(
+        true,
+        3u64,
+        5u64,
+        2u64,
+        LimitValue.Known(1_000.0),
+        PreviewLifecycle.Running,
+    )
+    assert measured_events.summary() == "Events: 7 · ON 5 · OFF 2"
+    assert measured_events.total_count() == Option.Some(7u64)
+    assert measured_events.detail().contains("Frame 3")
+    assert measured_events.detail().contains("1000.0 ev/s")
+    assert measured_events.tone() is LiveTone.Ok
+
+    let unknown_piezo = live_piezo_metrics(
+        DeviceCheck.Unknown,
+        Option.None,
+        0u64,
+        LimitValue.Unknown,
+        LimitValue.Unknown,
+        LivePiezoContact.Unknown,
+    )
+    assert unknown_piezo is LivePiezoMetrics.Unknown
+    assert unknown_piezo.summary().contains("Unknown")
+    let no_samples_yet = live_piezo_metrics(
+        DeviceCheck.Ready,
+        Option.None,
+        0u64,
+        LimitValue.Unknown,
+        LimitValue.Unknown,
+        LivePiezoContact.Unknown,
+    )
+    assert no_samples_yet is LivePiezoMetrics.Unknown
+    assert no_samples_yet.summary() != "Piezo: 0 samples"
+    let empty_piezo = live_piezo_metrics(
+        DeviceCheck.Ready,
+        Option.Some(0u64),
+        0u64,
+        LimitValue.Unknown,
+        LimitValue.Unknown,
+        LivePiezoContact.Unknown,
+    )
+    match empty_piezo {
+        LivePiezoMetrics.Empty { sample_count } => assert sample_count == 0u64,
+        _ => assert false
+    }
+    let measured_piezo = live_piezo_metrics(
+        DeviceCheck.Ready,
+        Option.Some(4u64),
+        1u64,
+        LimitValue.Known(1_000.0),
+        LimitValue.Known(250.0),
+        LivePiezoContact.Unknown,
+    )
+    assert measured_piezo.summary().contains("4 samples")
+    assert measured_piezo.summary().contains("1 dropped")
+    assert measured_piezo.summary().contains("Unknown")
+    assert measured_piezo.detail().contains("1000.0 counts")
+    assert measured_piezo.detail().contains("250.0 counts")
+    assert measured_piezo.tone() is LiveTone.Warning
+
+    let replay_rerun = live_rerun_model(
+        LiveSurfaceMode.Replay,
+        RerunChannelLifecycle.Disabled,
+        true,
+    )
+    assert replay_rerun.status_label().contains("Unavailable in Replay")
+    match replay_rerun.toggle_state() {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ReplayMode,
+        LiveActionState.Enabled => assert false
+    }
+    assert replay_rerun.toggle_action() is RerunToggleAction.None
+    let off_rerun = live_rerun_model(
+        LiveSurfaceMode.Live,
+        RerunChannelLifecycle.Disabled,
+        true,
+    )
+    assert off_rerun.status_label() == "Rerun: Off"
+    assert off_rerun.toggle_state().is_enabled()
+    assert off_rerun.toggle_action() is RerunToggleAction.Enable
+    assert off_rerun.toggle_label() == "Connect Rerun"
+    let connecting_rerun = live_rerun_model(
+        LiveSurfaceMode.Live,
+        RerunChannelLifecycle.Connecting { generation: 4u64 },
+        true,
+    )
+    assert connecting_rerun.status_label().contains("Connecting")
+    assert !connecting_rerun.status_label().contains("Off")
+    match connecting_rerun.toggle_state() {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.RerunPending,
+        LiveActionState.Enabled => assert false
+    }
+    assert connecting_rerun.toggle_action() is RerunToggleAction.None
+    let connected_rerun = live_rerun_model(
+        LiveSurfaceMode.Live,
+        RerunChannelLifecycle.Connected { generation: 4u64 },
+        true,
+    )
+    assert connected_rerun.checked()
+    assert connected_rerun.status_label() == "Rerun: On"
+    assert connected_rerun.toggle_action() is RerunToggleAction.Disable
+    assert connected_rerun.toggle_label() == "Disconnect Rerun"
+    assert connected_rerun.status_tone() is LiveTone.Ok
+    let failed_rerun = live_rerun_model(
+        LiveSurfaceMode.Live,
+        RerunChannelLifecycle.Failed { generation: 4u64, fault: DerivedFault.RerunDisconnected },
+        true,
+    )
+    assert failed_rerun.status_label().contains("Faulted")
+    assert !failed_rerun.status_label().contains("Off")
+    assert failed_rerun.toggle_state().is_enabled()
+    assert failed_rerun.toggle_action() is RerunToggleAction.Retry
+    assert failed_rerun.status_detail().contains("Raw capture continues")
+    let blocked_rerun = live_rerun_model(
+        LiveSurfaceMode.Live,
+        RerunChannelLifecycle.Failed { generation: 4u64, fault: DerivedFault.RerunDisconnected },
+        false,
+    )
+    match blocked_rerun.toggle_state() {
+        LiveActionState.Disabled { reason } => match reason {
+            LiveDisabledReason.RerunFaulted { fault } => assert fault is DerivedFault.RerunDisconnected,
+            _ => assert false
+        }
+        LiveActionState.Enabled => assert false
+    }
+
+    let empty_entries: Vec<SessionDiagnostic> = []
+    let empty_notices: Vec<NoticeRecord> = []
+    let empty_diagnostics = live_diagnostics_model(empty_entries, empty_notices)
+    assert empty_diagnostics.status.contains("No diagnostics")
+    assert empty_diagnostics.groups.len() == 5u64
+    assert empty_diagnostics.notice_count == 0u64
+    let entries: Vec<SessionDiagnostic> = []
+    entries.push(SessionDiagnostic.new(
+        DiagnosticCategory.RecordingFinish,
+        DeviceIdentity {},
+        "disk write failed",
+    ))
+    entries.push(SessionDiagnostic.new(
+        DiagnosticCategory.PreviewFrame,
+        DeviceIdentity {},
+        "frame failed",
+    ))
+    let notices: Vec<NoticeRecord> = []
+    let registry = NotificationRegistry.new()
+    let warning = Notice.new(
+        NoticeSeverity.Warning,
+        NoticeTopic.Recording,
+        NoticeCode.RecordingFailed,
+        "Recording failed",
+    )
+    match registry.publish(warning, NoticeSurface.Diagnostics) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    for index in 0..registry.active.len() {
+        match registry.active.get_cloned(index) {
+            Option.Some(record) => notices.push(record),
+            Option.None => ()
+        }
+    }
+    let diagnostics = live_diagnostics_model(entries, notices)
+    assert diagnostics.has_data_integrity
+    assert diagnostics.notice_count == 1u64
+    match diagnostics.primary {
+        Option.Some(category) => assert category is DiagnosticCategory.RecordingFinish,
+        Option.None => assert false
+    }
+    match diagnostics.group(DiagnosticGroup.Recording) {
+        Option.Some(group) => {
+            assert group.count == 1u64
+            assert group.data_integrity_count == 1u64
+            assert group.summary.contains("data integrity")
+        }
+        Option.None => assert false
+    }
+    match diagnostics.group(DiagnosticGroup.Preview) {
+        Option.Some(group) => {
+            assert group.count == 1u64
+            assert group.data_integrity_count == 0u64
+        }
+        Option.None => assert false
+    }
+
+    let rerun = live_rerun_model(LiveSurfaceMode.Live, RerunChannelLifecycle.Disabled, true)
+    let telemetry_model = live_telemetry_model(
+        LiveSurfaceMode.Live,
+        Runtime.new(),
+        LiveEventMetrics.Unknown,
+        LivePiezoMetrics.Unknown,
+        rerun,
+    )
+    assert telemetry_model.details.len() == 8u64
+    match telemetry_model.row("telemetry-event-rate") {
+        Option.Some(row) => {
+            assert row.value == "Unknown"
+            assert !row.known
+        }
+        Option.None => assert false
+    }
+    match telemetry_model.row("telemetry-shaker") {
+        Option.Some(row) => {
+            assert row.value.contains("Shaker output unknown")
+            assert !row.known
+            assert row.tone is LiveTone.Warning
+        }
+        Option.None => assert false
+    }
+    let measured_telemetry = live_telemetry_model(
+        LiveSurfaceMode.Live,
+        live_tests_runtime_synthetic_off(),
+        measured_events,
+        measured_piezo,
+        connected_rerun,
+    )
+    match measured_telemetry.row("telemetry-events") {
+        Option.Some(row) => {
+            assert row.value == "Events: 7 · ON 5 · OFF 2"
+            assert row.known
+        }
+        Option.None => assert false
+    }
+    match measured_telemetry.row("telemetry-shaker") {
+        Option.Some(row) => assert row.value == "Shaker output off",
+        Option.None => assert false
+    }
+    let voice = live_voice_model(Settings.default(), LiveVoiceEngineState.Ready { listening: true })
+    let status = live_status_model(
+        LiveSurfaceMode.Live,
+        live_tests_runtime_synthetic_off(),
+        measured_events,
+        measured_piezo,
+        connected_rerun,
+        voice,
+    )
+    assert status.source_label == "Test source"
+    assert status.preview_label == "Stopped"
+    assert status.recording_label == "Not recording"
+    assert status.shaker_caption == "Shaker output off"
+    assert status.rerun_label == "Rerun: On"
+    assert status.voice_label == "Voice: Listening"
+    assert status.telemetry_summary.contains("Not recording")
+    assert status.tone is LiveTone.Neutral
+}
+
+test "right rail aggregate wires live pane controls metrics diagnostics and replay groups" {
+    let input = LiveRightRailInput {}
+    input.runtime = live_tests_runtime_synthetic_off()
+    input.setup = live_tests_setup_ready()
+    let bench_state = live_tests_ready_bench_state()
+    input.bench = bench_state.bench
+    input.filename = live_tests_filename()
+    input.voice_engine = LiveVoiceEngineState.Ready { listening: false }
+    input.can_arm = true
+    let model = live_right_rail_model(input)
+    assert model.mode is LiveSurfaceMode.Live
+    let pane = model.live_recording.clone()
+    assert pane.visible
+    assert pane.title == "Recording"
+    assert pane.status.label() == "Not recording"
+    assert pane.filename.display_name() == "trial.mcap"
+    assert pane.filename_error == ""
+    assert pane.start.is_enabled()
+    match pane.stop.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.RecordingNotActive,
+        LiveActionState.Enabled => assert false
+    }
+    match pane.play_again.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.NoCompletedRecording,
+        LiveActionState.Enabled => assert false
+    }
+    match pane.cancel_preparation.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.PreparationNotActive,
+        LiveActionState.Enabled => assert false
+    }
+    match pane.calibrate_hot_pixels_and_record.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.CalibrationNeedsCamera,
+        LiveActionState.Enabled => assert false
+    }
+    assert pane.reconnect_all.is_enabled()
+    assert pane.amplifier.caption() == "Shaker output off"
+    assert !pane.amplifier.checked()
+    assert pane.amplifier_toggle.is_enabled()
+    assert pane.disarm.is_enabled()
+    assert pane.folder.open.is_enabled()
+    assert pane.toggles.len() == 7u64
+    assert pane.bench_preset.apply.is_enabled()
+    assert pane.notes.notes_text == ""
+    assert pane.voice.status_label == "Voice: Ready"
+    assert pane.event_metrics is LiveEventMetrics.Unknown
+    assert pane.piezo_metrics is LivePiezoMetrics.Unknown
+    assert pane.telemetry.summary.contains("Not recording")
+    assert pane.rerun.status_label() == "Rerun: Off"
+    assert pane.rerun_toggle.label == "Connect Rerun"
+    assert pane.rerun_toggle.is_enabled()
+    assert pane.diagnostics.status.contains("No diagnostics")
+    assert model.replay_groups.len() == 3u64
+
+    let replay_input = LiveRightRailInput {}
+    replay_input.mode = LiveSurfaceMode.Replay
+    let replay_model = live_right_rail_model(replay_input)
+    assert !replay_model.live_recording.visible
+    match replay_model.live_recording.start.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ReplayMode,
+        LiveActionState.Enabled => assert false
+    }
+    match replay_model.live_recording.reconnect_all.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ReplayMode,
+        LiveActionState.Enabled => assert false
+    }
+    match replay_model.live_recording.folder.choose.state {
+        LiveActionState.Disabled { reason } => assert reason is LiveDisabledReason.ReplayMode,
+        LiveActionState.Enabled => assert false
+    }
+    assert replay_model.replay_groups.len() == 3u64
+}

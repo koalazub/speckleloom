@@ -207,6 +207,18 @@ priv fn rs_two_chunk_mcap() -> Vec<u8> fails { RecordingError } {
     out
 }
 
+priv fn rs_long_preview_mcap() -> Vec<u8> fails { RecordingError } {
+    let geometry = RecordingGeometry { width: 8u32, height: 8u32 }
+    let events: Vec<RecordingEvent> = [
+        RecordingEvent { t_us: 100u64, x: 1u16, y: 2u16, on: true },
+        RecordingEvent { t_us: 100_000u64, x: 3u16, y: 4u16, on: false },
+    ]
+    let event_payload = encode_recording_events(events.view_of(), geometry)?
+    let inner: Vec<u8> = []
+    rs_push_message(mut inner, RECORDING_EVENT_CHANNEL_ID, 0u32, 1_000u64, event_payload.view_of())
+    rs_build_mcap(8u64, 8u64, 2u64, 0u64, false, false, inner, 1_000u64, 1_000u64)
+}
+
 priv fn rs_piezo_fixture() -> Vec<u8> fails { RecordingError } {
     let geometry = RecordingGeometry { width: 8u32, height: 8u32 }
     let events: Vec<RecordingEvent> = [
@@ -512,6 +524,99 @@ test "replay session preview renders palette pixels and clears history across se
     assert rs_pixel_is(empty_pixels, 8u64, 1u64, 2u64, PREVIEW_BACKGROUND_RGBA)
     assert rs_pixel_is(empty_pixels, 8u64, 3u64, 4u64, PREVIEW_BACKGROUND_RGBA)
     assert session.retained_bytes() == retained_after_wide
+}
+
+test "replay session event stepping crosses chunks and clamps at event boundaries" {
+    let bytes = rs_base_mcap()?
+    let session = ReplaySession.from_bytes("/fixtures/event-step.mcap", bytes.view_of())?
+    assert session.cursor_us == 100u64
+    assert session.step_backward_event()? == 100u64
+    assert session.step_forward_event()? == 105u64
+    assert session.cursor_us == 105u64
+    assert session.step_forward_event()? == 205u64
+    assert session.step_forward_event()? == 20_000u64
+    assert session.step_forward_event()? == 20_000u64
+    assert session.step_backward_event()? == 205u64
+    assert session.step_backward_event()? == 105u64
+    assert session.step_backward_event()? == 100u64
+    assert session.step_backward_event()? == 100u64
+
+    let crossed = rs_two_chunk_mcap()?
+    let split = ReplaySession.from_bytes("/fixtures/two-chunk-step.mcap", crossed.view_of())?
+    assert split.cursor_us == 1_000u64
+    assert split.step_forward_event()? == 5_000u64
+    assert split.cursor_us == 5_000u64
+    assert split.cached_chunk_ordinal() == Option.Some(1u64)
+    assert split.step_backward_event()? == 1_000u64
+    assert split.cursor_us == 1_000u64
+    assert split.cached_chunk_ordinal() == Option.Some(0u64)
+    assert split.step_forward_event()? == 5_000u64
+    assert split.step_forward_event()? == 5_000u64
+    assert split.step_backward_event()? == 1_000u64
+
+    let unloaded = ReplaySession.unloaded()
+    let rejected = try {
+        let _ = unloaded.step_forward_event()?
+        false
+    } catch {
+        ReplaySessionError.NotLoaded => true
+        _ => false
+    }
+    assert rejected
+    let unloaded_back = try {
+        let _ = unloaded.step_backward_event()?
+        false
+    } catch {
+        ReplaySessionError.NotLoaded => true
+        _ => false
+    }
+    assert unloaded_back
+}
+
+test "replay session preview handles short windows and sequential playback ticks" {
+    let bytes = rs_base_mcap()?
+    let session = ReplaySession.from_bytes("/fixtures/short-preview.mcap", bytes.view_of())?
+    let tiny = session.preview_frame(1u64)?
+    assert tiny.sequence == 1u64
+    assert tiny.window_start_us == 100u64 && tiny.timestamp_us == 100u64
+    assert tiny.on_count == 1u64 && tiny.off_count == 0u64 && tiny.event_count == 1u64
+    let tiny_pixels: [u8] = tiny.pixels.view_of()
+    assert rs_pixel_is(tiny_pixels, 8u64, 1u64, 2u64, PREVIEW_POSITIVE_RGBA)
+    let first_window = session.preview_frame(10_000u64)?
+    assert first_window.sequence == 2u64
+    assert first_window.window_start_us == 100u64 && first_window.timestamp_us == 10_099u64
+    assert first_window.on_count == 1u64 && first_window.off_count == 2u64 && first_window.event_count == 3u64
+    assert session.seek(10_100u64)? == 10_100u64
+    let tick = session.preview_frame(10_000u64)?
+    assert tick.sequence == 3u64
+    assert tick.window_start_us == 10_100u64 && tick.timestamp_us == 20_000u64
+    assert tick.on_count == 1u64 && tick.off_count == 0u64 && tick.event_count == 1u64
+    let tick_pixels: [u8] = tick.pixels.view_of()
+    assert rs_pixel_is(tick_pixels, 8u64, 5u64, 6u64, PREVIEW_POSITIVE_RGBA)
+    assert rs_pixel_is(tick_pixels, 8u64, 1u64, 2u64, PREVIEW_BACKGROUND_RGBA)
+
+    let long_bytes = rs_long_preview_mcap()?
+    let long = ReplaySession.from_bytes("/fixtures/long-preview.mcap", long_bytes.view_of())?
+    let first = long.preview_frame(10_000u64)?
+    assert first.sequence == 1u64
+    assert first.timestamp_us == 10_099u64
+    assert first.on_count == 1u64 && first.off_count == 0u64
+    let retained_after_first = long.retained_bytes()
+    assert long.seek(10_100u64)? == 10_100u64
+    let second = long.preview_frame(10_000u64)?
+    assert second.sequence == 2u64
+    assert second.window_start_us == 10_100u64 && second.timestamp_us == 20_099u64
+    assert second.on_count == 0u64 && second.off_count == 0u64 && second.event_count == 0u64
+    let second_pixels: [u8] = second.pixels.view_of()
+    assert rs_pixel_is(second_pixels, 8u64, 1u64, 2u64, PREVIEW_BACKGROUND_RGBA)
+    assert long.retained_bytes() == retained_after_first
+    assert long.seek(100_000u64)? == 100_000u64
+    let end = long.preview_frame(10_000u64)?
+    assert end.sequence == 3u64
+    assert end.timestamp_us == 100_000u64
+    assert end.on_count == 0u64 && end.off_count == 1u64 && end.event_count == 1u64
+    let end_pixels: [u8] = end.pixels.view_of()
+    assert rs_pixel_is(end_pixels, 8u64, 3u64, 4u64, PREVIEW_NEGATIVE_RGBA)
 }
 
 test "replay session needle mapping exposes piezo provenance and unavailable channels" {

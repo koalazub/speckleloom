@@ -28,6 +28,11 @@ priv fn commands_test_reason_snapshot(reason: DisabledReason) -> str {
         DisabledReason.ReplayEmpty => "replay_empty"
         DisabledReason.SupervisorUnavailable => "supervisor_unavailable"
         DisabledReason.SafetyFaulted => "safety_faulted"
+        DisabledReason.CentreViewAlreadyActive => "centre_view_already_active"
+        DisabledReason.RerunUnavailable => "rerun_unavailable"
+        DisabledReason.RerunAlreadyActive => "rerun_already_active"
+        DisabledReason.RerunNotActive => "rerun_not_active"
+        DisabledReason.RerunNotFailed => "rerun_not_failed"
     }
 }
 
@@ -57,6 +62,8 @@ priv fn commands_test_error_snapshot(error: ShortcutBindingError) -> str {
         ShortcutBindingError.UnsupportedUiKey { key } => "unsupported_ui_key:${key}"
         ShortcutBindingError.MissingBinding { action } => "missing_binding:${action.config_key()}"
         ShortcutBindingError.Conflict { binding, existing, incoming } => "conflict:${binding}:${existing.config_key()}:${incoming.config_key()}"
+        ShortcutBindingError.ModifierRequired { binding } => "modifier_required:${binding}"
+        ShortcutBindingError.Reserved { binding } => "reserved:${binding}"
     }
 }
 
@@ -1203,7 +1210,7 @@ test "shortcut menu renders full configured list as overlay without layout shift
 test "command palette and shortcut overlay render concise operator copy without repeated sections" {
     assert DisabledReason.MissingHardware(HardwareCapability.Camera).label() == "Connect a camera"
     assert DisabledReason.RecordingAlreadyActive.label() == "Stop recording first"
-    let reasons: [DisabledReason; 18] = [
+    let reasons: [DisabledReason; 23] = [
         DisabledReason.MissingHardware(HardwareCapability.Camera),
         DisabledReason.MissingHardware(HardwareCapability.Piezo),
         DisabledReason.MissingHardware(HardwareCapability.Wavegen),
@@ -1222,6 +1229,11 @@ test "command palette and shortcut overlay render concise operator copy without 
         DisabledReason.ReplayEmpty,
         DisabledReason.SupervisorUnavailable,
         DisabledReason.SafetyFaulted,
+        DisabledReason.CentreViewAlreadyActive,
+        DisabledReason.RerunUnavailable,
+        DisabledReason.RerunAlreadyActive,
+        DisabledReason.RerunNotActive,
+        DisabledReason.RerunNotFailed,
     ]
     for reason in reasons {
         assert reason.label().len() > 0u64
@@ -1297,4 +1309,463 @@ test "command palette and shortcut overlay render concise operator copy without 
     let row0_label = w_menu.a11y.speak(list.child("shortcut-menu-row-0").child("label"))
     assert row0_label.contains("Disarm Shaker")
     assert !prophesee_capture.operator_copy_contains_stale_terms(row0_label)
+}
+
+test "command palette slash and command-k openings respect text entry and overlays" {
+    let state = CommandsState {}
+    let shortcut_key = ui.KeyIn.Char { ch: COMMAND_PALETTE_SHORTCUT_CHAR }
+    let slash_key = ui.KeyIn.Char { ch: COMMAND_PALETTE_SLASH_CHAR }
+    let cmd_mods = ui.Mods { cmd: true }
+    let no_mods = ui.Mods {}
+    assert COMMAND_PALETTE_SLASH == "/"
+    assert COMMAND_PALETTE_SLASH_CHAR == 47u32
+    assert COMMAND_PALETTE_SHORTCUT_CHAR == 107u32
+    assert COMMAND_PALETTE_OPEN_TRIGGERS.len() == 2u64
+    assert PaletteOpenTrigger.Slash.label() == "/"
+    assert PaletteOpenTrigger.Shortcut.key_name() == "shortcut"
+    assert palette_open_trigger_for_key(shortcut_key, cmd_mods, false, CommandOverlay.None) == .Some(PaletteOpenTrigger.Shortcut)
+    assert palette_open_trigger_for_key(shortcut_key, cmd_mods, true, CommandOverlay.None) == .Some(PaletteOpenTrigger.Shortcut)
+    assert palette_open_trigger_for_key(slash_key, no_mods, false, CommandOverlay.None) == .Some(PaletteOpenTrigger.Slash)
+    assert palette_open_trigger_for_key(slash_key, no_mods, true, CommandOverlay.None) is .None
+    assert palette_open_trigger_for_key(slash_key, no_mods, false, CommandOverlay.Palette) is .None
+    assert palette_open_trigger_for_key(slash_key, cmd_mods, false, CommandOverlay.None) is .None
+
+    let opened = apply_palette_open_trigger(mut state, PaletteOpenTrigger.Slash, false)
+    assert opened is .PaletteOpened
+    assert state.overlay is CommandOverlay.Palette
+    let slash_again = apply_palette_open_trigger(mut state, PaletteOpenTrigger.Slash, false)
+    assert slash_again is .Noop
+    assert state.overlay is CommandOverlay.Palette
+    let closed = apply_palette_open_trigger(mut state, PaletteOpenTrigger.Shortcut, false)
+    assert closed is .PaletteClosed
+    assert state.overlay is CommandOverlay.None
+    let typed_slash = apply_palette_open_trigger(mut state, PaletteOpenTrigger.Slash, true)
+    assert typed_slash is .Noop
+    assert state.overlay is CommandOverlay.None
+}
+
+test "palette row descriptors expose title detail selection and auto-scroll windows" {
+    let context = CommandContext {}
+    let state = CommandsState {}
+    state.overlay = CommandOverlay.Palette
+    state.palette.visible_rows = 5u64
+    let top_rows = palette_row_descriptors("", state, context)
+    assert top_rows.len() == 5u64
+    match top_rows.get_cloned(0u64) {
+        .Some(row) => {
+            assert row.index == 0u64
+            assert row.command == CommandId.SourceCamera
+            assert row.title == CommandId.SourceCamera.title()
+            assert row.detail == CommandId.SourceCamera.detail()
+            assert row.selected
+            assert row.availability.is_enabled() == false
+        }
+        .None => assert false
+    }
+    match top_rows.get_cloned(1u64) {
+        .Some(row) => assert !row.selected && row.detail.len() > 0u64,
+        .None => assert false
+    }
+    let top_window = palette_scroll_window(state.palette, 38u64)
+    assert top_window.selected == 0u64 && top_window.scroll_top == 0u64
+    assert top_window.visible_start == 0u64 && top_window.visible_end == 5u64
+
+    state.palette.navigate(PaletteKey.End, 38u64)
+    assert state.palette.selected == 37u64 && state.palette.scroll_top == 33u64
+    let end_window = palette_scroll_window(state.palette, 38u64)
+    assert end_window.selected == 37u64 && end_window.scroll_top == 33u64
+    assert end_window.visible_start == 33u64 && end_window.visible_end == 38u64
+    let end_rows = palette_row_descriptors("", state, context)
+    assert end_rows.len() == 5u64
+    match end_rows.get_cloned(4u64) {
+        .Some(row) => {
+            assert row.index == 37u64
+            assert row.selected
+            assert row.title.len() > 0u64 && row.detail.len() > 0u64
+        }
+        .None => assert false
+    }
+    state.palette.navigate(PaletteKey.Home, 38u64)
+    assert state.palette.selected == 0u64 && state.palette.scroll_top == 0u64
+    state.palette.navigate(PaletteKey.PageDown, 38u64)
+    assert state.palette.selected == 5u64 && state.palette.scroll_top == 1u64
+    state.palette.navigate(PaletteKey.PageDown, 38u64)
+    assert state.palette.selected == 10u64 && state.palette.scroll_top == 6u64
+    state.palette.navigate(PaletteKey.PageUp, 38u64)
+    assert state.palette.selected == 5u64 && state.palette.scroll_top == 5u64
+    let after_page_up = palette_scroll_window(state.palette, 38u64)
+    assert after_page_up.selected == 5u64 && after_page_up.visible_start == 5u64 && after_page_up.visible_end == 10u64
+    let (selected, top) = palette_scroll_after_selection(0u64, 0u64, 5u64, 0u64)
+    assert selected == 0u64 && top == 0u64
+    let (clamped_selected, clamped_top) = palette_scroll_after_selection(99u64, 99u64, 5u64, 38u64)
+    assert clamped_selected == 37u64 && clamped_top == 33u64
+}
+
+test "settings groups preserve labels and bounded stepping" {
+    assert prophesee_capture.SETTINGS_GROUPS.len() == 6u64
+    assert prophesee_capture.SettingsGroup.Startup.label() == "Startup"
+    assert prophesee_capture.SettingsGroup.Recordings.label() == "Recordings"
+    assert prophesee_capture.SettingsGroup.Preview.label() == "Preview"
+    assert prophesee_capture.SettingsGroup.Playback.label() == "Playback shortcuts"
+    assert prophesee_capture.SettingsGroup.Bench.label() == "Bench instruments"
+    assert prophesee_capture.SettingsGroup.Developer.label() == "Developer"
+    assert prophesee_capture.SettingsGroup.Startup.key() == "startup"
+    assert prophesee_capture.SettingsGroup.Playback.key() == "playback"
+    for group in prophesee_capture.SETTINGS_GROUPS {
+        assert settings_group_detail(group).len() > 0u64
+        assert settings_group_keywords(group).contains("settings")
+        assert !prophesee_capture.operator_copy_contains_stale_terms(group.label())
+        assert !prophesee_capture.operator_copy_contains_stale_terms(settings_group_detail(group))
+    }
+    assert settings_group_step(prophesee_capture.SettingsGroup.Startup, 1i64) is prophesee_capture.SettingsGroup.Recordings
+    assert settings_group_step(prophesee_capture.SettingsGroup.Developer, 1i64) is prophesee_capture.SettingsGroup.Developer
+    assert settings_group_step(prophesee_capture.SettingsGroup.Startup, -1i64) is prophesee_capture.SettingsGroup.Startup
+    assert settings_group_step(prophesee_capture.SettingsGroup.Bench, 2i64) is prophesee_capture.SettingsGroup.Developer
+    assert settings_group_at(3u64) == .Some(prophesee_capture.SettingsGroup.Playback)
+    assert settings_group_at(99u64) is .None
+}
+
+test "extended palette catalog covers settings centre views rerun preview capture and disarm" {
+    let context = CommandContext {}
+    let actions = palette_catalog_actions()
+    assert actions.len() == 53u64
+    let settings_action = PaletteAction.SettingsGroup(prophesee_capture.SettingsGroup.Preview)
+    assert palette_action_availability(settings_action, context).is_enabled()
+    assert palette_action_dispatch(settings_action, context) == PaletteActionDecision.Allowed(PaletteActionEffect.OpenSettingsGroup {
+        group: prophesee_capture.SettingsGroup.Preview
+    })
+    assert palette_action_title(settings_action) == "Open settings: Preview"
+    assert palette_action_detail(settings_action) == settings_group_detail(prophesee_capture.SettingsGroup.Preview)
+    assert palette_action_category(settings_action) is CommandCategory.Settings
+
+    let events_action = PaletteAction.CentreView(prophesee_capture.CentreView.Events)
+    assert palette_action_availability(events_action, context).is_enabled()
+    assert palette_action_dispatch(events_action, context) == PaletteActionDecision.Allowed(PaletteActionEffect.SetCentreView {
+        view: prophesee_capture.CentreView.Events
+    })
+    context.centre_view = .Some(prophesee_capture.CentreView.Events)
+    assert palette_action_availability(events_action, context).reason() == .Some(DisabledReason.CentreViewAlreadyActive)
+    assert palette_action_availability(PaletteAction.CentreView(prophesee_capture.CentreView.Split), context).is_enabled()
+
+    let preview_start = PaletteAction.Preview(PreviewPaletteAction.Start)
+    let preview_stop = PaletteAction.Preview(PreviewPaletteAction.Stop)
+    assert palette_action_availability(preview_start, context).reason() == .Some(DisabledReason.PreviewUnavailable)
+    assert palette_action_availability(preview_stop, context).reason() == .Some(DisabledReason.PreviewUnavailable)
+    context.preview = PreviewStatus.Stopped
+    assert palette_action_availability(preview_start, context).is_enabled()
+    assert palette_action_dispatch(preview_start, context) == PaletteActionDecision.Allowed(PaletteActionEffect.StartPreview)
+    assert palette_action_availability(preview_stop, context).reason() == .Some(DisabledReason.PreviewNotRunning)
+    context.preview = PreviewStatus.Running
+    assert palette_action_availability(preview_start, context).reason() == .Some(DisabledReason.PreviewAlreadyRunning)
+    assert palette_action_availability(preview_stop, context).is_enabled()
+    assert palette_action_dispatch(preview_stop, context) == PaletteActionDecision.Allowed(PaletteActionEffect.StopPreview)
+
+    let rerun_enable = PaletteAction.Rerun(RerunPaletteAction.Enable)
+    let rerun_disable = PaletteAction.Rerun(RerunPaletteAction.Disable)
+    let rerun_reconnect = PaletteAction.Rerun(RerunPaletteAction.Reconnect)
+    assert palette_action_availability(rerun_enable, context).reason() == .Some(DisabledReason.RerunUnavailable)
+    context.rerun = RerunState.Disabled
+    assert palette_action_dispatch(rerun_enable, context) == PaletteActionDecision.Allowed(PaletteActionEffect.EnableRerun)
+    assert palette_action_availability(rerun_disable, context).reason() == .Some(DisabledReason.RerunNotActive)
+    assert palette_action_availability(rerun_reconnect, context).reason() == .Some(DisabledReason.RerunNotFailed)
+    context.rerun = RerunState.Connected
+    assert palette_action_dispatch(rerun_disable, context) == PaletteActionDecision.Allowed(PaletteActionEffect.DisableRerun)
+    assert palette_action_availability(rerun_enable, context).reason() == .Some(DisabledReason.RerunAlreadyActive)
+    context.rerun = RerunState.Failed
+    assert palette_action_dispatch(rerun_reconnect, context) == PaletteActionDecision.Allowed(PaletteActionEffect.ReconnectRerun)
+    assert palette_action_dispatch(rerun_enable, context) == PaletteActionDecision.Allowed(PaletteActionEffect.EnableRerun)
+
+    let capture_start = PaletteAction.Capture(CapturePaletteAction.Start)
+    let capture_stop = PaletteAction.Capture(CapturePaletteAction.Stop)
+    context.hardware.camera = CapabilityAvailability.Unavailable
+    context.hardware.wavegen = CapabilityAvailability.Unavailable
+    assert palette_action_availability(capture_start, context).reason() == .Some(DisabledReason.MissingHardware(HardwareCapability.Camera))
+    context.hardware.camera = CapabilityAvailability.Available
+    context.hardware.wavegen = CapabilityAvailability.Available
+    assert palette_action_dispatch(capture_start, context) == PaletteActionDecision.Allowed(PaletteActionEffect.Command {
+        command: CommandId.RecordingStart
+        effect: CommandEffect.StartRecording
+    })
+    assert palette_action_availability(capture_stop, context).reason() == .Some(DisabledReason.RecordingNotActive)
+    context.recording_phase = prophesee_capture.RecordingPhase.Recording
+    assert palette_action_dispatch(capture_stop, context) == PaletteActionDecision.Allowed(PaletteActionEffect.Command {
+        command: CommandId.RecordingStop
+        effect: CommandEffect.StopRecording
+    })
+    assert palette_action_availability(capture_start, context).reason() == .Some(DisabledReason.RecordingAlreadyActive)
+
+    let disarm = PaletteAction.DisarmShaker
+    assert palette_action_availability(disarm, context).is_enabled()
+    assert palette_action_dispatch(disarm, context) == PaletteActionDecision.Allowed(PaletteActionEffect.Command {
+        command: CommandId.SafetyDisarmShaker
+        effect: CommandEffect.RequestDisarm
+    })
+
+    let by_settings = palette_action_results("settings startup", context)
+    assert by_settings.get_cloned(0) == .Some(PaletteAction.SettingsGroup(prophesee_capture.SettingsGroup.Startup))
+    let by_view = palette_action_results("split view", context)
+    assert by_view.contains(PaletteAction.CentreView(prophesee_capture.CentreView.Split))
+    let by_rerun = palette_action_results("rerun", context)
+    assert by_rerun.contains(rerun_enable) && by_rerun.contains(rerun_disable) && by_rerun.contains(rerun_reconnect)
+    let by_capture = palette_action_results("capture", context)
+    assert by_capture.contains(capture_start) && by_capture.contains(capture_stop)
+    let by_disarm = palette_action_results("disarm", context)
+    assert by_disarm.get_cloned(0) == .Some(PaletteAction.DisarmShaker)
+
+    let palette_state = CommandsState {}
+    palette_state.overlay = CommandOverlay.Palette
+    palette_state.palette.visible_rows = 4u64
+    let rows = palette_action_rows("preview", palette_state, context)
+    assert rows.len() > 0u64
+    for row in rows {
+        assert row.title.len() > 0u64
+        assert row.detail.len() > 0u64
+    }
+
+    let action_state = CommandsState {}
+    action_state.overlay = CommandOverlay.Palette
+    let allowed = apply_palette_action(mut action_state, settings_action, context)
+    assert allowed == PaletteActionOutcome.Allowed {
+        action: settings_action
+        effect: PaletteActionEffect.OpenSettingsGroup { group: prophesee_capture.SettingsGroup.Preview }
+    }
+    assert action_state.overlay is CommandOverlay.None
+    action_state.overlay = CommandOverlay.Palette
+    action_state.safety_generation = 4u64
+    let disarmed = apply_palette_action(mut action_state, disarm, context)
+    assert disarmed == PaletteActionOutcome.SafetyDisarmRequested {
+        action: disarm
+        generation: 5u64
+        source: DisarmRequestSource.CommandPalette
+    }
+    assert action_state.safety is ShakerSafetyState.DisarmPending
+    assert action_state.overlay is CommandOverlay.None
+}
+
+test "shortcut editor captures cancels and rejects unsupported modifierless reserved and conflicting bindings" {
+    let config = ShortcutConfiguration.from_settings(prophesee_capture.Settings.default(), CommandShortcuts.new())
+    let editor = ShortcutEditorState {}
+    assert !editor.is_capturing()
+    assert editor.cancel_capture() is .Noop
+    let started = editor.begin_capture(ShortcutAction.DisarmShaker)
+    assert started is .CaptureStarted { action: ShortcutAction.DisarmShaker }
+    assert editor.is_capturing()
+    assert editor.capturing_action() == .Some(ShortcutAction.DisarmShaker)
+    assert editor.status_message.contains("Disarm Shaker")
+    let cancelled = editor.cancel_capture()
+    assert cancelled is .CaptureCancelled { action: ShortcutAction.DisarmShaker }
+    assert !editor.is_capturing()
+    assert editor.status_message == "Shortcut editing cancelled."
+
+    editor.begin_capture(ShortcutAction.DisarmShaker)
+    let modifierless = editor.apply_chord(mut config, parse_shortcut_binding("d")?)
+    assert modifierless is .CaptureRejected {
+        action: ShortcutAction.DisarmShaker
+        error: ShortcutBindingError.ModifierRequired { binding: "d" }
+    }
+    assert editor.is_capturing()
+    assert ShortcutEditOutcome.status_message(modifierless) == shortcut_binding_error_message(ShortcutBindingError.ModifierRequired { binding: "d" })
+
+    let reserved_chord = parse_shortcut_binding("escape")?
+    let reserved = editor.apply_chord(mut config, reserved_chord)
+    assert reserved is .CaptureRejected {
+        action: ShortcutAction.DisarmShaker
+        error: ShortcutBindingError.Reserved { binding: "escape" }
+    }
+    assert shortcut_chord_reserved(parse_shortcut_binding("cmd-q")?) == .Some(ReservedShortcut.Quit)
+    assert shortcut_chord_reserved(parse_shortcut_binding("cmd-w")?) == .Some(ReservedShortcut.CloseWindow)
+    assert shortcut_chord_reserved(parse_shortcut_binding("cmd-h")?) == .Some(ReservedShortcut.HideApp)
+    assert shortcut_chord_reserved(parse_shortcut_binding("cmd-m")?) == .Some(ReservedShortcut.MinimizeWindow)
+    assert shortcut_chord_reserved(parse_shortcut_binding("tab")?) == .Some(ReservedShortcut.FocusTraversal)
+    assert shortcut_chord_reserved(parse_shortcut_binding("cmd-t")?) is .None
+
+    let unsupported = editor.apply_chord(mut config, KeyChord {
+        ctrl: false
+        alt: false
+        shift: false
+        cmd: false
+        function: true
+        key: ShortcutKey.Char { ch: 97u32 }
+    })
+    assert unsupported is .CaptureRejected {
+        action: ShortcutAction.DisarmShaker
+        error: ShortcutBindingError.UnsupportedUiKey { key: "fn-a" }
+    }
+
+    let conflict = editor.apply_chord(mut config, parse_shortcut_binding("cmd-k")?)
+    assert conflict is .CaptureRejected {
+        action: ShortcutAction.DisarmShaker
+        error: ShortcutBindingError.Conflict {
+            binding: "cmd-k"
+            existing: ShortcutAction.ToggleCommandPalette
+            incoming: ShortcutAction.DisarmShaker
+        }
+    }
+    assert config.bindings(ShortcutAction.DisarmShaker).get_cloned(0) == .Some("shift-cmd-d")
+    assert editor.last_error == .Some(ShortcutBindingError.Conflict {
+        binding: "cmd-k"
+        existing: ShortcutAction.ToggleCommandPalette
+        incoming: ShortcutAction.DisarmShaker
+    })
+
+    let applied = editor.apply_chord(mut config, parse_shortcut_binding("cmd-alt-d")?)
+    assert applied is .BindingApplied {
+        action: ShortcutAction.DisarmShaker
+        binding: "alt-cmd-d"
+    }
+    assert !editor.is_capturing()
+    assert editor.status_message == "Set Disarm Shaker to alt-cmd-d."
+    assert config.bindings(ShortcutAction.DisarmShaker).get_cloned(0) == .Some("alt-cmd-d")
+    config.validate()?
+
+    editor.begin_capture(ShortcutAction.Playback(prophesee_capture.PlaybackAction.SeekBackward))
+    let playback_plain = editor.apply_chord(mut config, parse_shortcut_binding("h")?)
+    assert playback_plain is .BindingApplied {
+        action: ShortcutAction.Playback(prophesee_capture.PlaybackAction.SeekBackward)
+        binding: "h"
+    }
+    assert config.bindings(ShortcutAction.Playback(prophesee_capture.PlaybackAction.SeekBackward)).get_cloned(0) == .Some("h")
+
+    editor.begin_capture(ShortcutAction.OpenRecording)
+    let ui_applied = editor.apply_ui_key(mut config, ui.KeyIn.Char { ch: 114u32 }, ui.Mods { cmd: true, shift: true })
+    assert ui_applied is .BindingApplied {
+        action: ShortcutAction.OpenRecording
+        binding: "shift-cmd-r"
+    }
+    assert config.bindings(ShortcutAction.OpenRecording).get_cloned(0) == .Some("shift-cmd-r")
+}
+
+test "shortcut editor reset restores defaults transactionally with status message" {
+    let config = ShortcutConfiguration.from_settings(prophesee_capture.Settings.default(), CommandShortcuts.new())
+    let editor = ShortcutEditorState {}
+    let custom_disarm: Vec<str> = ["cmd-d"]
+    config.set_binding(ShortcutAction.DisarmShaker, custom_disarm)?
+    let custom_playback: Vec<str> = ["shift-space"]
+    config.set_binding(ShortcutAction.Playback(prophesee_capture.PlaybackAction.TogglePlayback), custom_playback)?
+    assert config.bindings(ShortcutAction.DisarmShaker).get_cloned(0) == .Some("cmd-d")
+    editor.begin_capture(ShortcutAction.OpenShortcutMenu)
+    let reset = editor.reset_defaults(mut config)?
+    assert reset is .DefaultsRestored { total_bindings: 21u64 }
+    assert editor.status_message == "Shortcuts reset to defaults."
+    assert ShortcutEditOutcome.status_message(reset) == "Shortcuts reset to defaults."
+    assert !editor.is_capturing()
+    assert editor.last_error is .None
+    assert config.bindings(ShortcutAction.DisarmShaker).get_cloned(0) == .Some("shift-cmd-d")
+    assert config.bindings(ShortcutAction.Playback(prophesee_capture.PlaybackAction.TogglePlayback)).get_cloned(0) == .Some("space")
+    assert config.bindings(ShortcutAction.Playback(prophesee_capture.PlaybackAction.TogglePlayback)).get_cloned(1) == .Some("k")
+    config.validate()?
+    let settings = config.apply_to_settings(prophesee_capture.Settings.default())?
+    assert settings.playback_shortcuts.bindings(prophesee_capture.PlaybackAction.TogglePlayback).get_cloned(0) == .Some("space")
+}
+
+test "shortcut scoping separates replay playback from global commands during text entry" {
+    assert ShortcutAction.ToggleCommandPalette.scope() is ShortcutScope.Global
+    assert ShortcutAction.DisarmShaker.scope() is ShortcutScope.Global
+    assert ShortcutAction.Playback(prophesee_capture.PlaybackAction.TogglePlayback).scope() is ShortcutScope.ReplayPlayback
+    assert !shortcut_section_allows_modifierless(ShortcutSection.Global)
+    assert !shortcut_section_allows_modifierless(ShortcutSection.Safety)
+    assert shortcut_section_allows_modifierless(ShortcutSection.Playback)
+    let global_action = ShortcutAction.ToggleCommandPalette
+    let playback_action = ShortcutAction.Playback(prophesee_capture.PlaybackAction.TogglePlayback)
+    let cmd_k = parse_shortcut_binding("cmd-k")?
+    let cmd_o = parse_shortcut_binding("cmd-o")?
+    let plain_k = parse_shortcut_binding("k")?
+    let space = parse_shortcut_binding("space")?
+    let idle = ShortcutInputState {}
+    assert shortcut_dispatch_decision(playback_action, space, idle) == ShortcutDispatchDecision.Blocked(ShortcutBlockReason.ReplayUnavailable)
+    assert shortcut_dispatch_decision(global_action, cmd_k, idle) is ShortcutDispatchDecision.Allowed
+    let replay_ready = ShortcutInputState { replay_ready: true }
+    assert shortcut_dispatch_decision(playback_action, space, replay_ready) is ShortcutDispatchDecision.Allowed
+    assert shortcut_dispatch_decision(playback_action, space, replay_ready).is_allowed()
+    let typing = ShortcutInputState { replay_ready: true, text_entry_focused: true }
+    assert shortcut_dispatch_decision(playback_action, space, typing) == ShortcutDispatchDecision.Blocked(ShortcutBlockReason.TextEntryFocused)
+    assert shortcut_dispatch_decision(global_action, cmd_o, typing) is ShortcutDispatchDecision.Allowed
+    assert shortcut_dispatch_decision(ShortcutAction.ToggleFocusView, plain_k, typing) == ShortcutDispatchDecision.Blocked(ShortcutBlockReason.TextEntryFocused)
+    let timecode = ShortcutInputState { replay_ready: true, timecode_editing: true }
+    assert shortcut_dispatch_decision(playback_action, space, timecode) == ShortcutDispatchDecision.Blocked(ShortcutBlockReason.TimecodeEditing)
+    assert shortcut_dispatch_decision(global_action, cmd_o, timecode) is ShortcutDispatchDecision.Allowed
+    let picker = ShortcutInputState { replay_ready: true, recording_picker_open: true }
+    assert shortcut_dispatch_decision(playback_action, space, picker) == ShortcutDispatchDecision.Blocked(ShortcutBlockReason.RecordingPickerOpen)
+    assert shortcut_dispatch_decision(global_action, cmd_o, picker) == ShortcutDispatchDecision.Blocked(ShortcutBlockReason.RecordingPickerOpen)
+    let dialog = ShortcutInputState { replay_ready: true, dialog_open: true }
+    assert shortcut_dispatch_decision(global_action, cmd_o, dialog) == ShortcutDispatchDecision.Blocked(ShortcutBlockReason.DialogOpen)
+    let capturing = ShortcutInputState { replay_ready: true, capturing_shortcut: true }
+    assert shortcut_dispatch_decision(global_action, cmd_o, capturing) == ShortcutDispatchDecision.Blocked(ShortcutBlockReason.CapturingShortcut)
+    assert shortcut_dispatch_decision(playback_action, space, capturing) == ShortcutDispatchDecision.Blocked(ShortcutBlockReason.CapturingShortcut)
+    assert ShortcutBlockReason.TextEntryFocused.label().len() > 0u64
+    assert ShortcutScope.ReplayPlayback.label() == "replay playback"
+}
+
+test "native menu mapping covers every command and derives dynamic enabled and checked state" {
+    let all_commands = prophesee_capture.platform.native_menu_commands_in_order()
+    assert all_commands.len() == 29u64
+    assert prophesee_capture.platform.MENU_SECTIONS.len() == 7u64
+    let context = CommandContext {}
+    for command in all_commands {
+        let dispatch = menu_dispatch_action(command)
+        match dispatch {
+            MenuDispatchAction.Command(id) => {
+                assert command_for_menu_command(command) == .Some(id)
+                assert menu_command_for(id) == .Some(command)
+                assert menu_command_availability(command, context).is_enabled()
+                    == command_availability(id, context).is_enabled()
+            }
+            MenuDispatchAction.Edit(action) => assert action.label() == command.label()
+            MenuDispatchAction.Window(action) => assert action.label() == command.label()
+            MenuDispatchAction.Application(action) => assert action.label() == command.label()
+            MenuDispatchAction.ToggleFullScreen => assert command == prophesee_capture.platform.MenuCommand.EnterFullScreen
+        }
+        assert command.action_code() > 0i32
+        assert prophesee_capture.platform.menu_command_from_action_code(command.action_code()) == .Some(command)
+        assert command.label().len() > 0u64
+    }
+    assert menu_dispatch_action(prophesee_capture.platform.MenuCommand.Quit) == MenuDispatchAction.Application(MenuApplicationAction.Quit)
+    assert menu_dispatch_action(prophesee_capture.platform.MenuCommand.CloseWindow) == MenuDispatchAction.Window(MenuWindowAction.Close)
+    assert menu_dispatch_action(prophesee_capture.platform.MenuCommand.EnterFullScreen) == MenuDispatchAction.ToggleFullScreen
+    assert menu_dispatch_action(prophesee_capture.platform.MenuCommand.Copy) == MenuDispatchAction.Edit(MenuEditAction.Copy)
+    assert menu_dispatch_action(prophesee_capture.platform.MenuCommand.Paste) == MenuDispatchAction.Edit(MenuEditAction.Paste)
+    assert menu_dispatch_action(prophesee_capture.platform.MenuCommand.SelectAll) == MenuDispatchAction.Edit(MenuEditAction.SelectAll)
+
+    assert menu_command_availability(prophesee_capture.platform.MenuCommand.StopRecording, context).reason() == .Some(DisabledReason.RecordingNotActive)
+    assert menu_command_availability(prophesee_capture.platform.MenuCommand.StartRecording, context).reason() == .Some(DisabledReason.HardwareUnknown(HardwareCapability.Camera))
+    assert menu_command_availability(prophesee_capture.platform.MenuCommand.DisarmShaker, context).is_enabled()
+    assert menu_command_availability(prophesee_capture.platform.MenuCommand.Quit, context).is_enabled()
+    assert menu_command_disabled_reason(prophesee_capture.platform.MenuCommand.StopRecording, context) == .Some(DisabledReason.RecordingNotActive)
+    assert menu_command_disabled_reason(prophesee_capture.platform.MenuCommand.Quit, context) is .None
+    assert !menu_command_checked(prophesee_capture.platform.MenuCommand.ToggleFocus, context)
+    assert !menu_command_checked(prophesee_capture.platform.MenuCommand.EnterFullScreen, context)
+    context.focus_view = FocusViewMode.Focus
+    context.full_screen = true
+    context.theme_light = true
+    assert menu_command_checked(prophesee_capture.platform.MenuCommand.ToggleFocus, context)
+    assert menu_command_checked(prophesee_capture.platform.MenuCommand.EnterFullScreen, context)
+    assert menu_command_checked(prophesee_capture.platform.MenuCommand.ToggleTheme, context)
+    let focus_state = menu_command_state(prophesee_capture.platform.MenuCommand.ToggleFocus, context)
+    assert focus_state.enabled && focus_state.checked
+    let fullscreen_title = menu_command_dynamic_title(prophesee_capture.platform.MenuCommand.EnterFullScreen, context)
+    assert fullscreen_title == "Exit Full Screen"
+
+    context.recording_phase = prophesee_capture.RecordingPhase.Recording
+    let recording_state = menu_command_state(prophesee_capture.platform.MenuCommand.StopRecording, context)
+    assert recording_state.enabled && !recording_state.checked
+    let plan = native_menu_install_plan(context)
+    assert plan.roots.len() == 7u64
+    assert plan.item_count() == 29u64
+    assert plan.contains_command(prophesee_capture.platform.MenuCommand.Quit)
+    assert plan.contains_command(prophesee_capture.platform.MenuCommand.CloseWindow)
+    assert plan.contains_command(prophesee_capture.platform.MenuCommand.EnterFullScreen)
+    assert plan.contains_command(prophesee_capture.platform.MenuCommand.SelectAll)
+    assert plan.state_for(prophesee_capture.platform.MenuCommand.ToggleFocus) == .Some(prophesee_capture.platform.MenuCommandState {
+        enabled: true
+        checked: true
+    })
+    assert plan.state_for(prophesee_capture.platform.MenuCommand.StopRecording) == .Some(prophesee_capture.platform.MenuCommandState {
+        enabled: true
+        checked: false
+    })
+    assert plan.state_for(prophesee_capture.platform.MenuCommand.EnterFullScreen) == .Some(prophesee_capture.platform.MenuCommandState {
+        enabled: true
+        checked: true
+    })
+    assert menu_command_state_entries(context).len() == 29u64
 }

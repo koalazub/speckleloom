@@ -1,0 +1,530 @@
+namespace prophesee_capture
+
+priv fn ra_test_effects(result: Result<Vec<ReplayRerunEffect>, ReplayRerunError>) -> Vec<ReplayRerunEffect> {
+    match result {
+        .Ok(value) => value.clone()
+        .Err(_) => {
+            assert false
+            Vec.new<ReplayRerunEffect>()
+        }
+    }
+}
+
+priv fn ra_test_error(result: Result<Vec<ReplayRerunEffect>, ReplayRerunError>) -> Option<ReplayRerunError> {
+    match result {
+        .Ok(_) => .None
+        .Err(error) => .Some(error)
+    }
+}
+
+priv fn ra_test_unit_error(result: Result<(), ReplayRerunError>) -> Option<ReplayRerunError> {
+    match result {
+        .Ok(()) => .None
+        .Err(error) => .Some(error)
+    }
+}
+
+priv fn ra_test_loaded_context() -> ReplayRerunContext {
+    ReplayRerunContext {
+        session: ReplaySessionState.Loaded
+        replay: ReplayTransportLifecycle.Ready { generation: 1u64 }
+        rerun: RerunChannelLifecycle.Connected { generation: 1u64 }
+        replay_selection: ReplaySelection.Empty
+        replay_generation: Option.Some(1u64)
+        first_timestamp_us: Option.Some(100u64)
+        last_timestamp_us: Option.Some(1_000u64)
+        event_count: Option.Some(5u64)
+        trigger_count: Option.Some(2u64)
+        has_piezo_channel: true
+        has_lvdt_channel: false
+        rerun_generation: 0u64
+    }
+}
+
+test "rerun actions follow supervisor connection and job lifecycle" {
+    let runtime = Runtime.new()
+    assert runtime.replay is .Unloaded
+    assert runtime.rerun is .Disabled
+    assert runtime.load_replay(1u64).is_ok()
+    assert runtime.replay_ready(1u64).is_ok()
+    assert runtime.enable_rerun(1u64).is_ok()
+    assert runtime.rerun_connected(1u64).is_ok()
+    assert runtime.play_replay().is_ok()
+    let base_context = ReplayRerunContext.from_runtime(runtime)
+    let context = base_context.with_recording(
+        ReplaySessionState.Loaded,
+        Option.Some(100u64),
+        Option.Some(1_000u64),
+        5u64,
+        2u64,
+        true,
+        false,
+    )
+    assert context.replay_generation == Option.Some(1u64)
+    assert context.event_count == Option.Some(5u64)
+    assert context.trigger_count == Option.Some(2u64)
+    assert replay_rerun_connection(context) == ReplayRerunConnectionState.Connected { generation: 1u64 }
+    let state = ReplayRerunState {}
+    assert !state.is_busy()
+    assert state.active_job_kind() is .None
+    assert state.details_label() == "Show details"
+    assert state.playback_label() == "Link playback"
+    assert ReplayRerunAction.OpenInRerun.label() == "Open in Rerun"
+    assert ReplayRerunAction.OpenSelection.label() == "Open Selection interval"
+    assert ReplayRerunAction.LinkPlayback.label() == "Link playback"
+    assert ReplayRerunAction.UnlinkPlayback.label() == "Unlink playback"
+    assert ReplayRerunAction.ToggleDetails.label() == "Details"
+    assert ReplayRerunAction.CancelJob.label() == "Cancel job"
+    assert ReplayRerunAction.ExportArrays.label() == "Export Arrays"
+    assert ReplayAnalysisScope.WholeRecording.label() == "Whole recording"
+    let selected_scope = ReplayAnalysisScope.SelectedInterval { start_us: 200u64, end_us_exclusive: 400u64 }
+    assert selected_scope.label() == "Selection 0.200 - 0.400 ms"
+    assert replay_rerun_provenance_label() == "Archived replay recording"
+
+    let coverage = replay_rerun_coverage(state, context)
+    assert coverage.session is .Loaded
+    assert coverage.event_count == Option.Some(5u64)
+    assert coverage.trigger_count == Option.Some(2u64)
+    assert coverage.piezo is .Recorded
+    assert coverage.lvdt is .NotRecorded
+    assert coverage.scope is .None
+    assert !coverage.playback_linked
+    let coverage_label = coverage.label()
+    assert coverage_label.contains("Replay source")
+    assert coverage_label.contains("events 5")
+    assert coverage_label.contains("triggers 2")
+    assert coverage_label.contains("piezo Recorded")
+    assert coverage_label.contains("LVDT Not recorded")
+    assert !std.text.lower(coverage_label).contains("live")
+    let status_line = replay_rerun_status_line(state, context)
+    assert status_line.contains("Rerun connected to archived replay (generation 1)")
+    assert status_line.contains("Replay source")
+    assert !std.text.lower(status_line).contains("live")
+
+    let link_effects = ra_test_effects(state.apply_action(ReplayRerunAction.LinkPlayback, context))
+    assert link_effects.len() == 1u64
+    assert link_effects.get_cloned(0u64) == .Some(ReplayRerunEffect.SetPlaybackLink { linked: true })
+    assert state.playback_linked
+    assert state.playback_label() == "Unlink playback"
+    assert state.last_error is .None
+    match ra_test_error(state.apply_action(ReplayRerunAction.LinkPlayback, context)) {
+        .Some(ReplayRerunError.PlaybackAlreadyLinked) => {}
+        _ => assert false,
+    }
+    assert state.last_error == .Some(ReplayRerunError.PlaybackAlreadyLinked)
+    let unlink_effects = ra_test_effects(state.apply_action(ReplayRerunAction.UnlinkPlayback, context))
+    assert unlink_effects.get_cloned(0u64) == .Some(ReplayRerunEffect.SetPlaybackLink { linked: false })
+    assert !state.playback_linked
+    assert state.last_error is .None
+    match ra_test_error(state.apply_action(ReplayRerunAction.UnlinkPlayback, context)) {
+        .Some(ReplayRerunError.PlaybackNotLinked) => {}
+        _ => assert false,
+    }
+    let details_effects = ra_test_effects(state.apply_action(ReplayRerunAction.ToggleDetails, context))
+    assert details_effects.len() == 0u64
+    assert state.details_open
+    assert state.details_label() == "Hide details"
+    let _ = ra_test_effects(state.apply_action(ReplayRerunAction.ToggleDetails, context))
+    assert !state.details_open
+
+    let export_effects = ra_test_effects(state.apply_action(ReplayRerunAction.ExportArrays, context))
+    assert export_effects.get_cloned(0u64) == .Some(ReplayRerunEffect.ExportArrays {
+        scope: ReplayAnalysisScope.WholeRecording
+    })
+    assert state.is_busy()
+    assert state.active_job_kind() == Option.Some(ReplayRerunJobKind.ExportArrays)
+    assert state.job is .Some(.Running { .. })
+    match ra_test_error(state.apply_action(ReplayRerunAction.OpenInRerun, context)) {
+        .Some(ReplayRerunError.JobAlreadyRunning { kind }) => kind is .ExportArrays,
+        _ => assert false,
+    }
+    assert state.last_error == .Some(ReplayRerunError.JobAlreadyRunning { kind: ReplayRerunJobKind.ExportArrays })
+    assert ra_test_unit_error(state.job_progress(ReplayRerunJobKind.ExportArrays, 1u64, Option.Some(4u64))) is .None
+    let running_job = match state.job {
+        .Some(value) => value
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert running_job.progress_percent() == Option.Some(25u64)
+    assert running_job.label().contains("25%")
+    assert ra_test_unit_error(state.job_progress(ReplayRerunJobKind.OpenInRerun, 2u64, Option.None)) == .Some(
+        ReplayRerunError.JobKindMismatch {
+            expected: ReplayRerunJobKind.ExportArrays
+            received: ReplayRerunJobKind.OpenInRerun
+        },
+    )
+    let cancel_effects = ra_test_effects(state.apply_action(ReplayRerunAction.CancelJob, context))
+    assert cancel_effects.get_cloned(0u64) == .Some(ReplayRerunEffect.CancelJob { kind: ReplayRerunJobKind.ExportArrays })
+    assert state.job is .Some(.Cancelling { .. })
+    assert state.last_error is .None
+    match ra_test_error(state.apply_action(ReplayRerunAction.CancelJob, context)) {
+        .Some(ReplayRerunError.JobCancelling { kind }) => kind is .ExportArrays,
+        _ => assert false,
+    }
+    assert ra_test_unit_error(state.job_progress(ReplayRerunJobKind.ExportArrays, 3u64, Option.Some(4u64))) == .Some(
+        ReplayRerunError.JobCancelling { kind: ReplayRerunJobKind.ExportArrays },
+    )
+    assert ra_test_unit_error(state.job_completed(ReplayRerunJobKind.ExportArrays)) == .Some(
+        ReplayRerunError.JobCancelling { kind: ReplayRerunJobKind.ExportArrays },
+    )
+    assert ra_test_unit_error(state.job_cancelled(ReplayRerunJobKind.ExportArrays)) is .None
+    assert state.job is .Some(.Cancelled { .. })
+    assert state.active_job_kind() is .None
+    assert ra_test_unit_error(state.job_cancelled(ReplayRerunJobKind.ExportArrays)) == .Some(
+        ReplayRerunError.JobNotActive { kind: ReplayRerunJobKind.ExportArrays },
+    )
+    match ra_test_error(state.apply_action(ReplayRerunAction.CancelJob, context)) {
+        .Some(ReplayRerunError.JobNotActive { kind }) => assert kind is .ExportArrays,
+        _ => assert false,
+    }
+    assert state.last_error == .Some(ReplayRerunError.JobNotActive { kind: ReplayRerunJobKind.ExportArrays })
+
+    let _ = ra_test_effects(state.apply_action(ReplayRerunAction.ExportArrays, context))
+    assert ra_test_unit_error(state.job_completed(ReplayRerunJobKind.ExportArrays)) is .None
+    assert state.job is .Some(.Completed { .. })
+    assert !state.is_busy()
+    let completed_job = match state.job {
+        .Some(value) => value
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert completed_job.progress_percent() == Option.Some(100u64)
+    assert completed_job.label().contains("complete")
+    let _ = ra_test_effects(state.apply_action(ReplayRerunAction.ExportArrays, context))
+    assert ra_test_unit_error(state.job_failed(ReplayRerunJobKind.ExportArrays, ReplayRerunError.ReplayNotReady)) is .None
+    assert state.job is .Some(.Failed { .. })
+    assert state.last_error == .Some(ReplayRerunError.ReplayNotReady)
+    let failed_job = match state.job {
+        .Some(value) => value
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert failed_job.progress_percent() is .None
+    assert failed_job.label().contains("Export Arrays failed")
+    assert ra_test_unit_error(state.job_completed(ReplayRerunJobKind.ExportArrays)) == .Some(
+        ReplayRerunError.JobNotActive { kind: ReplayRerunJobKind.ExportArrays },
+    )
+
+    assert runtime.fail_rerun(1u64, DerivedFault.RerunDisconnected).is_ok()
+    let failed_base = ReplayRerunContext.from_runtime(runtime)
+    let failed_context = failed_base.with_recording(
+        ReplaySessionState.Loaded,
+        Option.Some(100u64),
+        Option.Some(1_000u64),
+        5u64,
+        2u64,
+        false,
+        true,
+    )
+    assert replay_rerun_connection(failed_context) == ReplayRerunConnectionState.Failed {
+        generation: 1u64
+        fault: DerivedFault.RerunDisconnected
+    }
+    assert replay_rerun_connection_label(replay_rerun_connection(failed_context)).contains("Rerun connection failed")
+    let failed_state = ReplayRerunState {}
+    assert !replay_rerun_action_enabled(failed_state, failed_context, ReplayRerunAction.OpenSelection)
+    match ra_test_error(failed_state.apply_action(ReplayRerunAction.OpenSelection, failed_context)) {
+        .Some(ReplayRerunError.RerunFailed { generation, fault }) => {
+            assert generation == 1u64 && fault is .RerunDisconnected
+        }
+        _ => assert false,
+    }
+    let failed_state_retry = ReplayRerunState {}
+    match ra_test_error(failed_state_retry.apply_action(ReplayRerunAction.OpenInRerun, failed_context)) {
+        .Some(ReplayRerunError.GenerationUnavailable) => {}
+        _ => assert false,
+    }
+    let retry_context = ReplayRerunContext {
+        rerun_generation: 2u64
+        ..failed_context
+    }
+    let retry_probe = ReplayRerunState {}
+    assert replay_rerun_action_availability(retry_probe, retry_context, ReplayRerunAction.OpenInRerun) is .Enabled
+    let retry_state = ReplayRerunState {}
+    let retry_effects = ra_test_effects(retry_state.apply_action(ReplayRerunAction.OpenInRerun, retry_context))
+    assert retry_effects.len() == 2u64
+    assert retry_effects.get_cloned(0u64) == .Some(ReplayRerunEffect.EnableRerun { generation: 2u64 })
+    assert retry_effects.get_cloned(1u64) == .Some(ReplayRerunEffect.RequestOpen {
+        kind: ReplayRerunJobKind.OpenInRerun
+        scope: ReplayAnalysisScope.WholeRecording
+        linked_playback: false
+    })
+    assert retry_state.job is .Some(.Running { kind: ReplayRerunJobKind.OpenInRerun, .. })
+}
+
+test "rerun selection export and playback actions validate bounds and availability" {
+    let context = ra_test_loaded_context()
+    let state = ReplayRerunState {}
+    match ra_test_error(state.apply_action(ReplayRerunAction.OpenSelection, context)) {
+        .Some(ReplayRerunError.SelectionUnavailable) => {}
+        _ => assert false,
+    }
+    assert state.last_error == .Some(ReplayRerunError.SelectionUnavailable)
+    let export_whole = ra_test_effects(state.apply_action(ReplayRerunAction.ExportArrays, context))
+    assert export_whole.get_cloned(0u64) == .Some(ReplayRerunEffect.ExportArrays {
+        scope: ReplayAnalysisScope.WholeRecording
+    })
+    assert state.job is .Some(.Running { kind: ReplayRerunJobKind.ExportArrays, scope: ReplayAnalysisScope.WholeRecording, .. })
+
+    let selected_context = ReplayRerunContext {
+        replay_selection: ReplaySelection.Loaded {
+            generation: 1u64
+            looping: ReplayLoop.Off
+            range: ReplayRangeSelection.Selected {
+                range: ReplayRange {
+                    start_sensor_time_us: 200u64
+                    end_sensor_time_us_exclusive: 400u64
+                }
+            }
+        }
+        ..context
+    }
+    let selection_state = ReplayRerunState {}
+    let selection_effects = ra_test_effects(selection_state.apply_action(ReplayRerunAction.OpenSelection, selected_context))
+    assert selection_effects.get_cloned(0u64) == .Some(ReplayRerunEffect.RequestOpen {
+        kind: ReplayRerunJobKind.OpenSelection
+        scope: ReplayAnalysisScope.SelectedInterval { start_us: 200u64, end_us_exclusive: 400u64 }
+        linked_playback: false
+    })
+    assert selection_state.job is .Some(.Running {
+        kind: ReplayRerunJobKind.OpenSelection
+        scope: ReplayAnalysisScope.SelectedInterval { start_us: 200u64, end_us_exclusive: 400u64 }
+        ..
+    })
+    let linked_state = ReplayRerunState { playback_linked: true }
+    let linked_effects = ra_test_effects(linked_state.apply_action(ReplayRerunAction.OpenSelection, selected_context))
+    assert linked_effects.get_cloned(0u64) == .Some(ReplayRerunEffect.RequestOpen {
+        kind: ReplayRerunJobKind.OpenSelection
+        scope: ReplayAnalysisScope.SelectedInterval { start_us: 200u64, end_us_exclusive: 400u64 }
+        linked_playback: true
+    })
+    let selected_export_state = ReplayRerunState {}
+    let selected_export_effects = ra_test_effects(selected_export_state.apply_action(ReplayRerunAction.ExportArrays, selected_context))
+    assert selected_export_effects.get_cloned(0u64) == .Some(ReplayRerunEffect.ExportArrays {
+        scope: ReplayAnalysisScope.SelectedInterval { start_us: 200u64, end_us_exclusive: 400u64 }
+    })
+    assert replay_rerun_coverage(selected_export_state, selected_context).scope == .Some(
+        ReplayAnalysisScope.SelectedInterval { start_us: 200u64, end_us_exclusive: 400u64 },
+    )
+    assert replay_rerun_status_line(selected_export_state, selected_context).contains("Selection 0.200 - 0.400 ms")
+
+    let reversed_context = ReplayRerunContext {
+        replay_selection: ReplaySelection.Loaded {
+            generation: 1u64
+            looping: ReplayLoop.Off
+            range: ReplayRangeSelection.Selected {
+                range: ReplayRange {
+                    start_sensor_time_us: 400u64
+                    end_sensor_time_us_exclusive: 200u64
+                }
+            }
+        }
+        ..context
+    }
+    let reversed_state = ReplayRerunState {}
+    match ra_test_error(reversed_state.apply_action(ReplayRerunAction.OpenSelection, reversed_context)) {
+        .Some(ReplayRerunError.InvalidSelection { start_us, end_us_exclusive }) => {
+            assert start_us == 400u64 && end_us_exclusive == 200u64
+        }
+        _ => assert false,
+    }
+    assert reversed_state.last_error == .Some(ReplayRerunError.InvalidSelection {
+        start_us: 400u64
+        end_us_exclusive: 200u64
+    })
+    match ra_test_error(reversed_state.apply_action(ReplayRerunAction.ExportArrays, reversed_context)) {
+        .Some(ReplayRerunError.InvalidSelection { .. }) => {}
+        _ => assert false,
+    }
+    let outside_context = ReplayRerunContext {
+        replay_selection: ReplaySelection.Loaded {
+            generation: 1u64
+            looping: ReplayLoop.Off
+            range: ReplayRangeSelection.Selected {
+                range: ReplayRange {
+                    start_sensor_time_us: 50u64
+                    end_sensor_time_us_exclusive: 200u64
+                }
+            }
+        }
+        ..context
+    }
+    let scratch = ReplayRerunState {}
+    match ra_test_error(scratch.apply_action(ReplayRerunAction.OpenSelection, outside_context)) {
+        .Some(ReplayRerunError.SelectionOutOfRecording { start_us, end_us_exclusive, first_us, last_us }) => {
+            assert start_us == 50u64 && end_us_exclusive == 200u64
+            assert first_us == 100u64 && last_us == 1_000u64
+        }
+        _ => assert false,
+    }
+
+    let linked_state = ReplayRerunState {}
+    let linked_effects = ra_test_effects(linked_state.apply_action(ReplayRerunAction.LinkPlayback, context))
+    assert linked_effects.get_cloned(0u64) == .Some(ReplayRerunEffect.SetPlaybackLink { linked: true })
+    let disabled_rerun_context = ReplayRerunContext {
+        rerun: RerunChannelLifecycle.Disabled
+        ..context
+    }
+    let scratch_disabled = ReplayRerunState {}
+    match ra_test_error(scratch_disabled.apply_action(ReplayRerunAction.LinkPlayback, disabled_rerun_context)) {
+        .Some(ReplayRerunError.RerunDisabled) => {}
+        _ => assert false,
+    }
+    let connecting_context = ReplayRerunContext {
+        rerun: RerunChannelLifecycle.Connecting { generation: 3u64 }
+        ..context
+    }
+    let scratch_connecting = ReplayRerunState {}
+    match ra_test_error(scratch_connecting.apply_action(ReplayRerunAction.OpenInRerun, connecting_context)) {
+        .Some(ReplayRerunError.RerunConnecting { generation }) => assert generation == 3u64,
+        _ => assert false,
+    }
+    let not_ready_context = ReplayRerunContext {
+        replay: ReplayTransportLifecycle.Loading { generation: 1u64 }
+        ..context
+    }
+    let scratch_not_ready = ReplayRerunState {}
+    match ra_test_error(scratch_not_ready.apply_action(ReplayRerunAction.LinkPlayback, not_ready_context)) {
+        .Some(ReplayRerunError.ReplayNotReady) => {}
+        _ => assert false,
+    }
+    let no_recording_context = ReplayRerunContext {
+        session: ReplaySessionState.Unloaded
+        ..context
+    }
+    let scratch_no_recording = ReplayRerunState {}
+    match ra_test_error(scratch_no_recording.apply_action(ReplayRerunAction.OpenInRerun, no_recording_context)) {
+        .Some(ReplayRerunError.NoRecording) => {}
+        _ => assert false,
+    }
+    let empty_base = context.clone()
+    let empty_context = empty_base.with_recording(
+        ReplaySessionState.Empty,
+        Option.None,
+        Option.None,
+        0u64,
+        0u64,
+        false,
+        false,
+    )
+    assert empty_context.event_count is .None
+    assert replay_rerun_connection(empty_context) is .EmptyRecording
+    let empty_coverage = replay_rerun_coverage(ReplayRerunState {}, empty_context)
+    assert empty_coverage.piezo is .Unknown
+    assert empty_coverage.event_count is .None
+    let scratch_empty = ReplayRerunState {}
+    match ra_test_error(scratch_empty.apply_action(ReplayRerunAction.ExportArrays, empty_context)) {
+        .Some(ReplayRerunError.RecordingEmpty) => {}
+        _ => assert false,
+    }
+    let failed_context = ReplayRerunContext {
+        session: ReplaySessionState.Failed
+        ..context
+    }
+    assert replay_rerun_connection(failed_context) is .FailedSession
+    let scratch_failed = ReplayRerunState {}
+    match ra_test_error(scratch_failed.apply_action(ReplayRerunAction.OpenInRerun, failed_context)) {
+        .Some(ReplayRerunError.ReplaySessionFailed) => {}
+        _ => assert false,
+    }
+}
+
+test "rerun action labels and availability describe every typed state" {
+    let context = ra_test_loaded_context()
+    let state = ReplayRerunState {}
+    assert replay_rerun_action_availability(state, context, ReplayRerunAction.OpenInRerun) is .Enabled
+    assert replay_rerun_action_availability(state, context, ReplayRerunAction.ToggleDetails) is .Enabled
+    assert replay_rerun_action_availability(state, context, ReplayRerunAction.ExportArrays) is .Enabled
+    let disabled = replay_rerun_action_availability(state, context, ReplayRerunAction.CancelJob)
+    assert disabled is .Disabled { .. }
+    assert disabled.label().contains("Disabled:")
+    assert ReplayRerunConnectionState.label(ReplayRerunConnectionState.NoRecording) == "No replay recording loaded."
+    assert ReplayRerunConnectionState.label(ReplayRerunConnectionState.EmptyRecording) == "Replay recording contains no sensor messages."
+    assert ReplayRerunConnectionState.label(ReplayRerunConnectionState.FailedSession) == "Replay recording failed to load."
+    assert ReplayRerunConnectionState.label(ReplayRerunConnectionState.Disabled) == "Rerun is closed for this replay."
+    let connecting = ReplayRerunConnectionState.Connecting { generation: 4u64 }
+    assert connecting.label() == "Connecting Rerun (generation 4)…"
+    let connected = ReplayRerunConnectionState.Connected { generation: 4u64 }
+    assert connected.label().contains("Rerun connected to archived replay")
+    let failed = ReplayRerunConnectionState.Failed {
+        generation: 4u64
+        fault: DerivedFault.OutputFinalize
+    }
+    assert failed.label().contains("derived output finalize failed")
+    assert ReplayRerunStreamCoverage.Unknown.label() == "Unknown"
+    assert ReplayRerunStreamCoverage.NotRecorded.label() == "Not recorded"
+    assert ReplayRerunStreamCoverage.Recorded.label() == "Recorded"
+    assert ReplayRerunJobKind.OpenInRerun.label() == "Open in Rerun"
+    assert ReplayRerunJobKind.OpenSelection.label() == "Open Selection interval"
+    assert ReplayRerunJobKind.ExportArrays.label() == "Export Arrays"
+    assert ReplayRerunError.NoRecording.message().len() > 0u64
+    let invalid_selection_error = ReplayRerunError.InvalidSelection { start_us: 4u64, end_us_exclusive: 2u64 }
+    assert invalid_selection_error.message().contains("4..2")
+    let busy_error = ReplayRerunError.JobAlreadyRunning { kind: ReplayRerunJobKind.ExportArrays }
+    assert busy_error.message().contains("Export Arrays")
+    assert ReplayRerunError.PlaybackAlreadyLinked.message().len() > 0u64
+    assert ReplayRerunError.PlaybackNotLinked.message().len() > 0u64
+    assert ReplayRerunError.GenerationUnavailable.message().len() > 0u64
+    let enable_effect = ReplayRerunEffect.EnableRerun { generation: 3u64 }
+    assert enable_effect.label() == "Enable Rerun generation 3"
+    let request_effect = ReplayRerunEffect.RequestOpen {
+        kind: ReplayRerunJobKind.ExportArrays
+        scope: ReplayAnalysisScope.WholeRecording
+        linked_playback: true
+    }
+    assert request_effect.label().contains("linked playback")
+    let link_effect = ReplayRerunEffect.SetPlaybackLink { linked: false }
+    assert link_effect.label() == "Unlink playback"
+    let cancel_effect = ReplayRerunEffect.CancelJob { kind: ReplayRerunJobKind.OpenSelection }
+    assert cancel_effect.label().contains("Cancel")
+    let export_effect = ReplayRerunEffect.ExportArrays {
+        scope: ReplayAnalysisScope.SelectedInterval { start_us: 1_000u64, end_us_exclusive: 2_000u64 }
+    }
+    assert export_effect.label().contains("Selection 1.000 - 2.000 ms")
+    let job_running = ReplayRerunJobState.Running {
+        kind: ReplayRerunJobKind.OpenInRerun
+        scope: ReplayAnalysisScope.WholeRecording
+        completed_units: 0u64
+        total_units: Option.None
+    }
+    assert job_running.label() == "Open in Rerun running"
+    assert job_running.progress_percent() is .None
+    assert job_running.is_active()
+    let job_cancelling = ReplayRerunJobState.Cancelling {
+        kind: ReplayRerunJobKind.OpenSelection
+        scope: ReplayAnalysisScope.SelectedInterval { start_us: 100u64, end_us_exclusive: 200u64 }
+        completed_units: 1u64
+        total_units: Option.Some(2u64)
+    }
+    assert job_cancelling.label() == "Open Selection interval cancelling"
+    assert job_cancelling.progress_percent() == Option.Some(50u64)
+    assert job_cancelling.is_active()
+    let job_completed = ReplayRerunJobState.Completed {
+        kind: ReplayRerunJobKind.ExportArrays
+        scope: ReplayAnalysisScope.WholeRecording
+    }
+    assert job_completed.label() == "Export Arrays complete"
+    assert job_completed.progress_percent() == Option.Some(100u64)
+    assert !job_completed.is_active()
+    let job_cancelled = ReplayRerunJobState.Cancelled {
+        kind: ReplayRerunJobKind.ExportArrays
+        scope: ReplayAnalysisScope.WholeRecording
+    }
+    assert job_cancelled.label() == "Export Arrays cancelled"
+    assert job_cancelled.progress_percent() is .None
+    let job_failed = ReplayRerunJobState.Failed {
+        kind: ReplayRerunJobKind.ExportArrays
+        scope: ReplayAnalysisScope.WholeRecording
+        error: ReplayRerunError.ReplayNotReady
+    }
+    assert job_failed.label().contains("Export Arrays failed")
+    assert job_failed.kind() is .ExportArrays
+    assert job_failed.scope() is .WholeRecording
+    assert job_failed.progress_percent() is .None
+}

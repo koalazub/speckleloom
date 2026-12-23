@@ -1147,3 +1147,216 @@ test "provenance inspector copies only inspected values and fences installs" {
     assert rejected_inspector.loaded_summary().is_none()
     assert unknown_path_inspector.loaded_summary().is_some()
 }
+
+test "recording context copy frozen completeness and conversions stay compatible" {
+    let context = context_ui_test_context()
+    let editor = RecordingContextEditor.new(context.clone())
+    assert editor.copy_frozen_summary().is_none()
+    let summary = editor.freeze_for_recording()?
+    let copied = match editor.copy_frozen_summary() {
+        .Some(value) => value,
+        .None => { assert false; return }
+    }
+    assert copied.text == render_frozen_context_summary(summary.clone())
+    assert copied.summary.complete == false
+    assert copied.text.contains("qualification=operator_declaration_not_validation")
+    assert copied.text.contains("intent=Research;loading=Shear;calibration=Calibrated")
+    assert copied.text.contains("missing=[rig_identity,profile_sha256]")
+    assert !copied.summary.missing.is_empty()
+
+    let incomplete = recording_context_completeness(RecordingContextEditor.new(context.clone()))
+    assert incomplete.label() == "Incomplete"
+    match incomplete.clone() {
+        ContextCompletenessState.Incomplete { missing } => {
+            assert missing.len() == 2u64
+            assert context_ui_missing_fields_label(missing).contains("rig_identity")
+        }
+        _ => assert false,
+    }
+    let no_missing: Vec<str> = []
+    assert context_ui_missing_fields_label(no_missing) == "None"
+    let complete_context = context.clone()
+    complete_context.rig_identity = ContextText.Known("rig-1")
+    complete_context.profile_sha256 = ContextText.Known(context_ui_test_sha())
+    let complete_editor = RecordingContextEditor.new(complete_context)
+    let complete_state = recording_context_completeness(complete_editor.clone())
+    assert complete_state is ContextCompletenessState.Complete
+    assert complete_state.label() == "Complete"
+    let complete_outline = context_editor_outline(complete_editor, 14.0)
+    let complete_rows = complete_outline.sections.clone()
+    let found_completeness = false
+    for section in complete_rows {
+        if section.key == "context-status" {
+            let rows = section.rows.clone()
+            for row in rows {
+                if row.key == "context.research-completeness" {
+                    assert row.value == "Complete"
+                    found_completeness = true
+                }
+            }
+        }
+    }
+    assert found_completeness
+    let invalid_editor = RecordingContextEditor.default()
+    invalid_editor.enter_field_text(ContextField.Text(TextField.SkinSample), "   ")
+    assert recording_context_completeness(invalid_editor) is ContextCompletenessState.ValidationPending
+    assert recording_context_completeness(invalid_editor).label().contains("validation")
+
+    let wire = recording_context_to_wire_context(RecordingContext {
+        intent: RecordingIntent.ResearchDeclared
+        loading: RecordingLoadingMode.Shear
+        calibration: RecordingCalibrationStatus.Uncalibrated
+        notes: RecordingContextText.Known("operator note".clone())
+    })
+    let converted = match wire {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    assert converted.intent is WireRecordingIntent.ResearchDeclared
+    assert converted.loading_mode is LoadingMode.Shear
+    assert converted.calibration_status is CalibrationStatus.Uncalibrated
+    assert ContextText.value_text(converted.notes.clone()) == "operator note"
+    let back = recording_context_from_wire_context(converted)
+    assert back.intent is RecordingIntent.ResearchDeclared
+    assert back.loading is RecordingLoadingMode.Shear
+    assert back.calibration is RecordingCalibrationStatus.Uncalibrated
+    match back.notes {
+        RecordingContextText.Known(text) => assert text == "operator note",
+        _ => assert false,
+    }
+    match recording_context_to_wire_context(RecordingContext {
+        intent: RecordingIntent.Unknown
+        loading: RecordingLoadingMode.Unknown
+        calibration: RecordingCalibrationStatus.Unknown
+        notes: RecordingContextText.Unknown
+    }) {
+        .Err(error) => {
+            assert error is ContextUiConversionError.IntentUnknown
+            assert error.label().contains("intent")
+        }
+        .Ok(_) => assert false,
+    }
+    match recording_context_to_wire_context(RecordingContext {
+        intent: RecordingIntent.Bench
+        loading: RecordingLoadingMode.NoContact
+        calibration: RecordingCalibrationStatus.OperatorDeclaredCalibrated
+        notes: RecordingContextText.NotApplicable
+    }) {
+        .Err(error) => match error {
+            ContextUiConversionError.InvalidContext { source } => {
+                assert source is ProtocolError.MissingCalibrationReference
+            }
+            _ => assert false,
+        }
+        .Ok(_) => assert false,
+    }
+    let not_applicable = recording_context_from_wire_context(WireRecordingContext.new())
+    assert not_applicable.intent is RecordingIntent.Bench
+    assert not_applicable.loading is RecordingLoadingMode.Unknown
+    assert not_applicable.calibration is RecordingCalibrationStatus.Unknown
+    match not_applicable.notes {
+        RecordingContextText.Unknown => ()
+        _ => assert false,
+    }
+}
+
+test "about descriptor uses real build metadata credits notices and outline" {
+    let descriptor = about_descriptor()
+    assert descriptor.application_name == "Prophesee Capture"
+    assert descriptor.version == ABOUT_VERSION
+    assert descriptor.version == "0.1.0"
+    assert descriptor.platform == ABOUT_PLATFORM
+    assert descriptor.platform == "macOS 27.3 arm64"
+    assert descriptor.minimum_macos == "27.3"
+    assert descriptor.architecture == "arm64"
+    assert descriptor.ui_stack.contains("Blood v0.0.19")
+    assert descriptor.ui_stack.contains("pkg/ui")
+    assert descriptor.notices_path == "THIRD_PARTY_NOTICES.md"
+    assert descriptor.copyright.contains("THIRD_PARTY_NOTICES.md")
+    assert descriptor.credits.len() == 6u64
+    let saw_blood = false
+    let saw_pkg_ui = false
+    for credit in descriptor.credits.clone() {
+        assert credit.version.len() > 0u64
+        assert credit.license.len() > 0u64
+        if credit.name == "Blood" {
+            assert credit.license == "MIT"
+            assert credit.version == "v0.0.19"
+            saw_blood = true
+        }
+        if credit.name == "Blood pkg/ui" {
+            assert credit.license == "MIT"
+            assert credit.version == "v0.0.19"
+            saw_pkg_ui = true
+        }
+        assert !credit.name.contains("Rune")
+    }
+    assert saw_blood && saw_pkg_ui
+    for notice in descriptor.notices.clone() {
+        assert notice.component.len() > 0u64
+        assert notice.license.len() > 0u64
+        assert notice.use_detail.len() > 0u64
+        if notice.component == "Blood" {
+            assert notice.repository == "https://github.com/anomalyco/blood"
+            assert notice.version.contains(ABOUT_BLOOD_COMMIT)
+            assert notice.version.contains("0.0.19")
+        }
+        if notice.component == "Rerun viewer" {
+            assert notice.repository == "https://github.com/rerun-io/rerun"
+            assert notice.use_detail.contains("Rerun.app")
+            assert notice.use_detail.contains("not linked")
+        }
+        if notice.component == "Minimal Swift helpers" {
+            assert notice.use_detail.contains("no third-party Swift packages")
+        }
+    }
+    assert descriptor.notes.len() >= 2u64
+    let notes_text = std.text.join(descriptor.notes.clone(), " ")
+    assert notes_text.contains("GPUI and Rune belong only to historical benchmark cohorts")
+
+    let default_state = InteractiveState {}
+    assert default_state.version.label() == "Unknown"
+    assert default_state.platform.label() == "Unknown"
+    let state_descriptor = about_descriptor_from_state(default_state.clone())
+    assert state_descriptor.version == "0.1.0"
+    assert state_descriptor.platform == "macOS 27.3 arm64"
+    let custom_state = InteractiveState {
+        version: InteractiveTruth.Known { text: "9.9.9".clone() }
+        platform: InteractiveTruth.Known { text: "macOS 28.0 arm64".clone() }
+    }
+    let custom_descriptor = about_descriptor_from_state(custom_state.clone())
+    assert custom_descriptor.version == "9.9.9"
+    assert custom_descriptor.platform == "macOS 28.0 arm64"
+    let unavailable_state = InteractiveState {
+        version: InteractiveTruth.Unavailable
+        platform: InteractiveTruth.Unavailable
+    }
+    let unavailable_descriptor = about_descriptor_from_state(unavailable_state)
+    assert unavailable_descriptor.version == "0.1.0"
+    assert unavailable_descriptor.platform == "macOS 27.3 arm64"
+
+    let populated = interactive_state_with_build_metadata(default_state)
+    assert populated.version.label() == "0.1.0"
+    assert populated.platform.label() == "macOS 27.3 arm64"
+    let preserved = interactive_state_with_build_metadata(custom_state)
+    assert preserved.version.label() == "9.9.9"
+    assert preserved.platform.label() == "macOS 28.0 arm64"
+
+    let outline = about_outline(descriptor.clone(), 14.0)
+    assert outline.surface is ContextUiSurface.About
+    assert outline.surface.key() == "about"
+    assert outline.surface.label() == "About"
+    assert outline.role is ContextUiDialogRole.Dialog
+    assert outline.title == "About Prophesee Capture"
+    assert outline.focus_key == "about.close"
+    assert outline.focused_control().is_some()
+    assert context_ui_test_check_controls(outline.clone()) == 1u64
+    let rendered = render_context_ui_outline(outline)
+    assert rendered.contains("surface=about;role=dialog;title=About Prophesee Capture")
+    assert rendered.contains("row=about.application.version;label=Version;value=0.1.0")
+    assert rendered.contains("row=about.application.platform;label=Platform;value=macOS 27.3 arm64")
+    assert rendered.contains("section=about-credits")
+    assert rendered.contains("section=about-notices")
+    assert rendered.contains("row=about.notice.path;label=Third-party notices;value=THIRD_PARTY_NOTICES.md")
+    assert rendered.contains("notice_control=") == false
+}

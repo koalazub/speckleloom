@@ -4,6 +4,7 @@ pub const APP_SERVICES_SETTINGS_PATH_DEFAULT: str = "~/.config/prophesee-capture
 pub const APP_SERVICES_RECORDING_CONTEXT_PATH_DEFAULT: str = "~/.config/prophesee-capture/recording_context.bin"
 pub const APP_SERVICES_RECORDINGS_DIRECTORY_DEFAULT: str = "~/Movies/Prophesee Capture"
 pub const APP_SERVICES_RECORDING_EXTENSION: str = "mcap"
+pub const APP_SERVICES_RAW_RECORDING_EXTENSION: str = "evt3"
 pub const APP_SERVICES_RECORDING_CONTEXT_METADATA_NAME: str = "recording_context"
 pub const APP_SERVICES_RECORDING_CONTEXT_METADATA_KEY: str = "context_hex"
 pub const APP_SERVICES_MAX_PATH_BYTES: u64 = MAX_RECORDING_PATH_BYTES
@@ -16,6 +17,67 @@ pub enum RecordingPathDefect {
     HomeUnavailable
     HomeNotAbsolute
     NotMcap
+    RawEvt3Unsupported
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordingPathKind {
+    Mcap
+    RawEvt3
+}
+
+pub fn RecordingPathKind.extension(kind: RecordingPathKind) -> str {
+    match kind {
+        RecordingPathKind.Mcap => APP_SERVICES_RECORDING_EXTENSION
+        RecordingPathKind.RawEvt3 => APP_SERVICES_RAW_RECORDING_EXTENSION
+    }
+}
+
+pub fn RecordingPathKind.label(kind: RecordingPathKind) -> str {
+    match kind {
+        RecordingPathKind.Mcap => "MCAP"
+        RecordingPathKind.RawEvt3 => "raw EVT3"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RawEvt3ReplayRefusalReason {
+    DerivationUnavailable
+}
+
+pub fn RawEvt3ReplayRefusalReason.message(reason: RawEvt3ReplayRefusalReason) -> str {
+    match reason {
+        RawEvt3ReplayRefusalReason.DerivationUnavailable => {
+            "Raw EVT3 files can't be replayed directly because no derived MCAP path is available."
+        }
+    }
+}
+
+pub struct RawEvt3ReplayRefusal {
+    pub path: str
+    pub reason: RawEvt3ReplayRefusalReason
+}
+
+pub fn RawEvt3ReplayRefusal.message(refusal: RawEvt3ReplayRefusal) -> str {
+    "${refusal.reason.message()} Open the derived .mcap recording instead: ${refusal.path}"
+}
+
+pub fn raw_evt3_replay_refusal(path: str) -> RawEvt3ReplayRefusal {
+    RawEvt3ReplayRefusal {
+        path: path.clone()
+        reason: RawEvt3ReplayRefusalReason.DerivationUnavailable
+    }
+}
+
+pub struct ResolvedRecordingSource {
+    pub path: str
+    pub kind: RecordingPathKind
+}
+
+pub enum RecordingSourcePathOutcome {
+    Selected { source: ResolvedRecordingSource }
+    Cancelled
+    Failed { error: AppServicesError }
 }
 
 @derive(Copy, Eq, Show)
@@ -365,26 +427,35 @@ priv fn app_services_directory_io_error(feature_path: str, error: std.sys.IoErro
     }
 }
 
-priv fn app_services_has_mcap_extension(path: str) -> bool {
+pub fn recording_path_extension_kind(path: str) -> Option<RecordingPathKind> {
     let extension: Option<str> = try {
         .Some(std.path.extension(path)?)
     } catch {
         std.NotFound { .. } => .None
     }
     match extension {
-        .Some(value) => std.text.lower(value) == APP_SERVICES_RECORDING_EXTENSION,
-        .None => false,
+        .Some(value) => {
+            let lower = std.text.lower(value)
+            if lower == APP_SERVICES_RECORDING_EXTENSION {
+                .Some(RecordingPathKind.Mcap)
+            } else if lower == APP_SERVICES_RAW_RECORDING_EXTENSION {
+                .Some(RecordingPathKind.RawEvt3)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
     }
 }
 
-pub fn resolve_recording_path(input: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppServicesError } {
-    let expanded = resolve_user_path(input)?
-    if !app_services_has_mcap_extension(expanded) {
-        fail AppServicesError.PathInvalid {
-            input: input.clone()
-            defect: RecordingPathDefect.NotMcap
-        }
+priv fn app_services_has_mcap_extension(path: str) -> bool {
+    match recording_path_extension_kind(path) {
+        .Some(RecordingPathKind.Mcap) => true,
+        .Some(RecordingPathKind.RawEvt3) | .None => false,
     }
+}
+
+priv fn app_services_resolve_regular_file(expanded: str) -> str needs { std.sys.Fs } fails { AppServicesError } {
     let resolved = try {
         std.sys.Fs.resolve(expanded.clone())?
     } catch {
@@ -401,6 +472,35 @@ pub fn resolve_recording_path(input: str) -> str needs { std.sys.Env, std.sys.Fs
     resolved
 }
 
+pub fn resolve_recording_source_path(input: str) -> ResolvedRecordingSource needs { std.sys.Env, std.sys.Fs } fails { AppServicesError } {
+    let expanded = resolve_user_path(input)?
+    let kind = match recording_path_extension_kind(expanded.clone()) {
+        .Some(value) => value,
+        .None => fail AppServicesError.PathInvalid {
+            input: input.clone()
+            defect: RecordingPathDefect.NotMcap
+        },
+    }
+    let path = app_services_resolve_regular_file(expanded)?
+    ResolvedRecordingSource { path, kind }
+}
+
+pub fn resolve_recording_path(input: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppServicesError } {
+    let expanded = resolve_user_path(input)?
+    match recording_path_extension_kind(expanded.clone()) {
+        .Some(RecordingPathKind.Mcap) => {}
+        .Some(RecordingPathKind.RawEvt3) => fail AppServicesError.PathInvalid {
+            input: input.clone()
+            defect: RecordingPathDefect.RawEvt3Unsupported
+        },
+        .None => fail AppServicesError.PathInvalid {
+            input: input.clone()
+            defect: RecordingPathDefect.NotMcap
+        },
+    }
+    app_services_resolve_regular_file(expanded)?
+}
+
 pub fn recording_path_outcome(input: Option<str>) -> RecordingPathOutcome needs { std.sys.Env, std.sys.Fs } {
     let raw = match input {
         .Some(value) => value,
@@ -412,6 +512,19 @@ pub fn recording_path_outcome(input: Option<str>) -> RecordingPathOutcome needs 
         error => return RecordingPathOutcome.Failed { error: error }
     }
     RecordingPathOutcome.Selected { path: resolved }
+}
+
+pub fn recording_source_path_outcome(input: Option<str>) -> RecordingSourcePathOutcome needs { std.sys.Env, std.sys.Fs } {
+    let raw = match input {
+        .Some(value) => value,
+        .None => return RecordingSourcePathOutcome.Cancelled,
+    }
+    let source = try {
+        resolve_recording_source_path(raw)?
+    } catch {
+        error => return RecordingSourcePathOutcome.Failed { error: error }
+    }
+    RecordingSourcePathOutcome.Selected { source }
 }
 
 pub fn list_recording_directory(directory: str) -> RecordingDirectoryListing needs { std.sys.Env, std.sys.Fs } fails { AppServicesError } {

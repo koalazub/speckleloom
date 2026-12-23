@@ -604,3 +604,113 @@ test "recording context defaults keep intent loading calibration and notes unkno
     let not_applicable: RecordingContextText = .NotApplicable
     assert not_applicable is .NotApplicable
 }
+
+test "recording filename validation rejects unsafe names and normalizes mcap suffix" {
+    let .Ok(normalized) = validate_recording_filename("  trial-01  ") else {
+        assert false
+        return
+    }
+    assert normalized == "trial-01.mcap"
+    let .Ok(already) = validate_recording_filename("trial-01.mcap") else {
+        assert false
+        return
+    }
+    assert already == "trial-01.mcap"
+    let .Ok(uppercase_suffix) = validate_recording_filename("Trial.MCAP") else {
+        assert false
+        return
+    }
+    assert uppercase_suffix == "Trial.mcap"
+    let .Ok(dotted) = validate_recording_filename("trial.v2") else {
+        assert false
+        return
+    }
+    assert dotted == "trial.v2.mcap"
+
+    match validate_recording_filename("   ") {
+        .Err(error) => assert error is RecordingFilenameError.Empty,
+        .Ok(_) => assert false
+    }
+    match validate_recording_filename("folder/name") {
+        .Err(error) => assert error is RecordingFilenameError.ContainsPathSeparator,
+        .Ok(_) => assert false
+    }
+    match validate_recording_filename("bad:name") {
+        .Err(error) => assert error is RecordingFilenameError.ContainsPathSeparator,
+        .Ok(_) => assert false
+    }
+    match validate_recording_filename("..") {
+        .Err(error) => assert error is RecordingFilenameError.ReservedName,
+        .Ok(_) => assert false
+    }
+    let control_name = "trial"
+    control_name.push_scalar(7u32)
+    match validate_recording_filename(control_name) {
+        .Err(error) => assert error is RecordingFilenameError.ContainsControl,
+        .Ok(_) => assert false
+    }
+    let too_long = ""
+    for _i in 0u64..130u64 {
+        too_long.push_scalar(97u32)
+    }
+    match validate_recording_filename(too_long) {
+        .Err(error) => match error {
+            RecordingFilenameError.TooLong { bytes, limit } => {
+                assert bytes == 135u64
+                assert limit == MAX_RECORDING_FILENAME_BYTES
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert RecordingFilenameError.Empty.label().contains("filename")
+    assert RecordingFilenameError.Empty.remedy().contains("recording file")
+    assert RecordingFilenameError.ContainsPathSeparator.remedy().contains("slashes")
+}
+
+test "recording filename inline edit commits only valid names and preserves saved state" {
+    let .Ok(state) = RecordingFilenameState.from_saved("trial.mcap") else {
+        assert false
+        return
+    }
+    assert state.is_set()
+    assert state.display_name() == "trial.mcap"
+    assert state.field_text() == "trial.mcap"
+    state.begin_edit()
+    assert state.editing
+    assert state.field_text() == "trial.mcap"
+    state.set_draft("bad/name")
+    match state.commit_edit() {
+        .Err(error) => assert error is RecordingFilenameError.ContainsPathSeparator,
+        .Ok(_) => assert false
+    }
+    assert state.editing
+    assert state.saved == "trial.mcap"
+    assert state.error == .Some(RecordingFilenameError.ContainsPathSeparator)
+    assert state.error_label().contains("path separators")
+    assert state.error_remedy().contains("slashes")
+    state.cancel_edit()
+    assert !state.editing
+    assert state.draft == "trial.mcap"
+    assert state.error is .None
+    state.begin_edit()
+    state.set_draft("  next trial  ")
+    let .Ok(committed) = state.commit_edit() else {
+        assert false
+        return
+    }
+    assert committed == "next trial.mcap"
+    assert state.saved == "next trial.mcap"
+    assert state.draft == "next trial.mcap"
+    assert !state.editing
+    assert state.error is .None
+    assert state.field_text() == "next trial.mcap"
+
+    let empty_state = RecordingFilenameState {}
+    assert !empty_state.is_set()
+    assert empty_state.display_name() == "Not set"
+    match RecordingFilenameState.from_saved("bad/name") {
+        .Err(error) => assert error is RecordingFilenameError.ContainsPathSeparator,
+        .Ok(_) => assert false
+    }
+}

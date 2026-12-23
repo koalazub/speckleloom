@@ -1,0 +1,1160 @@
+namespace prophesee_capture.notifications
+
+pub const MAX_ACTIVE_NOTIFICATIONS: u64 = 32u64
+pub const MAX_DISMISSED_KEYS: u64 = 64u64
+pub const MAX_NOTIFICATION_TITLE_BYTES: u64 = 256u64
+pub const MAX_NOTIFICATION_MESSAGE_BYTES: u64 = 1024u64
+pub const MAX_NOTIFICATION_DETAIL_BYTES: u64 = 4096u64
+pub const MAX_NOTIFICATION_KEY_BYTES: u64 = 128u64
+
+@derive(Copy, Eq, Show)
+pub enum NotificationSeverity {
+    Status
+    Advisory
+    ActionableError
+    FaultHazard
+}
+
+pub fn NotificationSeverity.label(severity: NotificationSeverity) -> str {
+    match severity {
+        NotificationSeverity.Status => "Status"
+        NotificationSeverity.Advisory => "Advisory"
+        NotificationSeverity.ActionableError => "Actionable error"
+        NotificationSeverity.FaultHazard => "Fault hazard"
+    }
+}
+
+pub fn NotificationSeverity.key_name(severity: NotificationSeverity) -> str {
+    match severity {
+        NotificationSeverity.Status => "status"
+        NotificationSeverity.Advisory => "advisory"
+        NotificationSeverity.ActionableError => "actionable_error"
+        NotificationSeverity.FaultHazard => "fault_hazard"
+    }
+}
+
+pub fn NotificationSeverity.rank(severity: NotificationSeverity) -> u8 {
+    match severity {
+        NotificationSeverity.Status => 0u8
+        NotificationSeverity.Advisory => 1u8
+        NotificationSeverity.ActionableError => 2u8
+        NotificationSeverity.FaultHazard => 3u8
+    }
+}
+
+pub fn NotificationSeverity.is_actionable(severity: NotificationSeverity) -> bool {
+    match severity {
+        NotificationSeverity.ActionableError | NotificationSeverity.FaultHazard => true
+        NotificationSeverity.Status | NotificationSeverity.Advisory => false
+    }
+}
+
+pub fn NotificationSeverity.is_hazard(severity: NotificationSeverity) -> bool {
+    severity is NotificationSeverity.FaultHazard
+}
+
+pub fn NotificationSeverity.is_dismissible(severity: NotificationSeverity) -> bool {
+    !severity.is_hazard()
+}
+
+pub fn NotificationSeverity.placement(severity: NotificationSeverity) -> NotificationPlacement {
+    match severity {
+        NotificationSeverity.Status => NotificationPlacement.Tray
+        NotificationSeverity.Advisory => NotificationPlacement.Overlay
+        NotificationSeverity.ActionableError => NotificationPlacement.Tray
+        NotificationSeverity.FaultHazard => NotificationPlacement.Overlay
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NotificationPlacement {
+    Overlay
+    Tray
+}
+
+pub fn NotificationPlacement.key_name(placement: NotificationPlacement) -> str {
+    match placement {
+        NotificationPlacement.Overlay => "overlay"
+        NotificationPlacement.Tray => "tray"
+    }
+}
+
+pub fn NotificationPlacement.layout_shift(_placement: NotificationPlacement) -> bool {
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub enum NotificationActionKind {
+    Retry
+    Reconnect
+    Recheck
+    Apply
+    Settings
+    Disarm
+    Dismiss
+    Details
+}
+
+pub const NOTIFICATION_ACTION_KINDS: [NotificationActionKind; 8] = [
+    NotificationActionKind.Retry,
+    NotificationActionKind.Reconnect,
+    NotificationActionKind.Recheck,
+    NotificationActionKind.Apply,
+    NotificationActionKind.Settings,
+    NotificationActionKind.Disarm,
+    NotificationActionKind.Dismiss,
+    NotificationActionKind.Details,
+]
+
+pub fn NotificationActionKind.key_name(kind: NotificationActionKind) -> str {
+    match kind {
+        NotificationActionKind.Retry => "retry"
+        NotificationActionKind.Reconnect => "reconnect"
+        NotificationActionKind.Recheck => "recheck"
+        NotificationActionKind.Apply => "apply"
+        NotificationActionKind.Settings => "settings"
+        NotificationActionKind.Disarm => "disarm"
+        NotificationActionKind.Dismiss => "dismiss"
+        NotificationActionKind.Details => "details"
+    }
+}
+
+pub fn NotificationActionKind.label(kind: NotificationActionKind) -> str {
+    match kind {
+        NotificationActionKind.Retry => "Retry"
+        NotificationActionKind.Reconnect => "Reconnect"
+        NotificationActionKind.Recheck => "Recheck"
+        NotificationActionKind.Apply => "Apply"
+        NotificationActionKind.Settings => "Settings"
+        NotificationActionKind.Disarm => "Disarm Shaker"
+        NotificationActionKind.Dismiss => "Dismiss"
+        NotificationActionKind.Details => "Details"
+    }
+}
+
+pub fn NotificationActionKind.detail(kind: NotificationActionKind) -> str {
+    match kind {
+        NotificationActionKind.Retry => "Try the failed operation again."
+        NotificationActionKind.Reconnect => "Reconnect the affected instrument."
+        NotificationActionKind.Recheck => "Recheck the current device or file state."
+        NotificationActionKind.Apply => "Apply the pending change."
+        NotificationActionKind.Settings => "Open the relevant settings."
+        NotificationActionKind.Disarm => "Turn the waveform generator output off and verify readback."
+        NotificationActionKind.Dismiss => "Dismiss until the same notice recurs."
+        NotificationActionKind.Details => "Show the full redacted details."
+    }
+}
+
+pub fn NotificationActionKind.is_destructive(kind: NotificationActionKind) -> bool {
+    kind is NotificationActionKind.Disarm
+}
+
+pub fn NotificationActionKind.is_dismissal(kind: NotificationActionKind) -> bool {
+    kind is NotificationActionKind.Dismiss
+}
+
+@derive(Eq, Show)
+pub struct NotificationActionDescriptor {
+    pub kind: NotificationActionKind
+    pub label: str
+    pub detail: str
+    pub destructive: bool
+    pub dismisses: bool
+}
+
+pub fn notification_action_descriptor(kind: NotificationActionKind) -> NotificationActionDescriptor {
+    NotificationActionDescriptor {
+        kind
+        label: kind.label()
+        detail: kind.detail()
+        destructive: kind.is_destructive()
+        dismisses: kind.is_dismissal()
+    }
+}
+
+pub fn notification_action_descriptors(
+    kinds: Vec<NotificationActionKind>,
+) -> Vec<NotificationActionDescriptor> {
+    let descriptors: Vec<NotificationActionDescriptor> = []
+    for kind in kinds {
+        descriptors.push(notification_action_descriptor(kind))
+    }
+    descriptors
+}
+
+@derive(Copy, Eq, Show)
+pub enum NotificationTopic {
+    Capture
+    Recording
+    Preview
+    Replay
+    Rerun
+    Instrument
+    Safety
+    Settings
+    Diagnostics
+}
+
+pub fn NotificationTopic.key_name(topic: NotificationTopic) -> str {
+    match topic {
+        NotificationTopic.Capture => "capture"
+        NotificationTopic.Recording => "recording"
+        NotificationTopic.Preview => "preview"
+        NotificationTopic.Replay => "replay"
+        NotificationTopic.Rerun => "rerun"
+        NotificationTopic.Instrument => "instrument"
+        NotificationTopic.Safety => "safety"
+        NotificationTopic.Settings => "settings"
+        NotificationTopic.Diagnostics => "diagnostics"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NotificationKeyField {
+    Code
+    Subject
+}
+
+@derive(Copy, Eq, Show)
+pub enum NotificationKeyDefect {
+    Empty
+    TooLong
+    ContainsControl
+}
+
+@derive(Eq, Show)
+pub struct NotificationDedupeKey {
+    pub topic: NotificationTopic
+    pub code: str
+    pub subject: str
+}
+
+pub fn NotificationDedupeKey.new(
+    topic: NotificationTopic,
+    code: str,
+    subject: str,
+) -> NotificationDedupeKey {
+    NotificationDedupeKey {
+        topic
+        code: code.trim().clone()
+        subject: subject.trim().clone()
+    }
+}
+
+pub fn NotificationDedupeKey.as_key_string(key: NotificationDedupeKey) -> str {
+    "${key.topic.key_name()}:${key.code.clone()}:${key.subject.clone()}"
+}
+
+priv fn notifications_text_has_control(text: str) -> bool {
+    for code in text.chars() {
+        if code < 32u32 || code == 127u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn notifications_segment_sensitive(part: str) -> bool {
+    let lower = std.text.ascii_lower_str(part)
+    lower.contains("password=")
+        || lower.contains("password:")
+        || lower.contains("passwd=")
+        || lower.contains("token=")
+        || lower.contains("token:")
+        || lower.contains("secret=")
+        || lower.contains("secret:")
+        || lower.contains("authorization:")
+        || lower.contains("bearer ")
+        || lower.contains("api_key=")
+        || lower.contains("apikey=")
+        || lower.contains("credential=")
+        || lower.contains("cookie=")
+        || lower.contains("serial=")
+        || lower.contains("session=")
+        || lower.contains("private_key=")
+        || lower.contains("access_key=")
+        || lower.contains("refresh_token=")
+}
+
+priv fn notifications_vec_contains_str(items: Vec<str>, candidate: str) -> bool {
+    for i in 0..items.len() {
+        match items.get_view(i) {
+            .Some(existing) => {
+                if existing == candidate {
+                    return true
+                }
+            }
+            .None => ()
+        }
+    }
+    false
+}
+
+pub fn notifications_redact_text(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        let segments: Vec<str> = []
+        for part in line.split(";") {
+            let trimmed = part.trim()
+            if trimmed.len() > 0u64 {
+                let redacted = if notifications_segment_sensitive(trimmed) {
+                    "[redacted]"
+                } else {
+                    trimmed.clone()
+                }
+                if !notifications_vec_contains_str(segments, redacted.clone()) {
+                    segments.push(redacted)
+                }
+            }
+        }
+        lines.push(std.text.join(segments, "; "))
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn notifications_bounded_text(value: str, maximum_bytes: u64) -> str {
+    if value.len() <= maximum_bytes {
+        return value.clone()
+    }
+    let end = value.floor_char_boundary(maximum_bytes)
+    let prefix: view str = value[0..end]
+    prefix.to_owned()
+}
+
+pub fn notifications_detail_bounded(text: str) -> str {
+    notifications_bounded_text(notifications_redact_text(text), MAX_NOTIFICATION_DETAIL_BYTES)
+}
+
+@derive(Copy, Eq, Show)
+pub enum NotificationError {
+    EmptyTitle
+    EmptyMessage
+    InvalidKey { field: NotificationKeyField, defect: NotificationKeyDefect }
+    Capacity { limit: u64 }
+    Missing { id: u64 }
+    ActionUnavailable { id: u64, action: NotificationActionKind }
+    DismissBlocked { id: u64, severity: NotificationSeverity }
+}
+
+pub fn NotificationError.label(error: NotificationError) -> str {
+    match error {
+        NotificationError.EmptyTitle => "Notification title is required"
+        NotificationError.EmptyMessage => "Notification message is required"
+        NotificationError.InvalidKey { field, defect } => {
+            let name = match field {
+                NotificationKeyField.Code => "code"
+                NotificationKeyField.Subject => "subject"
+            }
+            let reason = match defect {
+                NotificationKeyDefect.Empty => "is empty"
+                NotificationKeyDefect.TooLong => "is too long"
+                NotificationKeyDefect.ContainsControl => "contains a control character"
+            }
+            "Notification key ${name} ${reason}"
+        }
+        NotificationError.Capacity { limit } => "Too many active notifications (limit ${limit})"
+        NotificationError.Missing { id } => "Notification ${id} is not active"
+        NotificationError.ActionUnavailable { id, action } => {
+            "Notification ${id} does not offer ${action.label()}"
+        }
+        NotificationError.DismissBlocked { id, severity } => {
+            "Notification ${id} (${severity.label()}) cannot be dismissed"
+        }
+    }
+}
+
+priv fn notifications_key_defect(
+    code: str,
+    subject: str,
+) -> Option<NotificationError> {
+    if code.len() == 0u64 {
+        return .Some(NotificationError.InvalidKey {
+            field: NotificationKeyField.Code
+            defect: NotificationKeyDefect.Empty
+        })
+    }
+    if code.len() > MAX_NOTIFICATION_KEY_BYTES {
+        return .Some(NotificationError.InvalidKey {
+            field: NotificationKeyField.Code
+            defect: NotificationKeyDefect.TooLong
+        })
+    }
+    if notifications_text_has_control(code) {
+        return .Some(NotificationError.InvalidKey {
+            field: NotificationKeyField.Code
+            defect: NotificationKeyDefect.ContainsControl
+        })
+    }
+    if subject.len() > MAX_NOTIFICATION_KEY_BYTES {
+        return .Some(NotificationError.InvalidKey {
+            field: NotificationKeyField.Subject
+            defect: NotificationKeyDefect.TooLong
+        })
+    }
+    if notifications_text_has_control(subject) {
+        return .Some(NotificationError.InvalidKey {
+            field: NotificationKeyField.Subject
+            defect: NotificationKeyDefect.ContainsControl
+        })
+    }
+    .None
+}
+
+pub fn NotificationDedupeKey.validation_error(key: NotificationDedupeKey) -> Option<NotificationError> {
+    notifications_key_defect(key.code, key.subject)
+}
+
+@derive(Eq, Show)
+pub struct NotificationItem {
+    pub severity: NotificationSeverity
+    pub key: NotificationDedupeKey
+    pub title: str
+    pub message: str
+    pub detail: str
+    pub actions: Vec<NotificationActionKind>
+    pub placement: NotificationPlacement
+}
+
+pub fn NotificationItem.default_actions(severity: NotificationSeverity) -> Vec<NotificationActionKind> {
+    let actions: Vec<NotificationActionKind> = []
+    match severity {
+        NotificationSeverity.Status => {
+            actions.push(NotificationActionKind.Details)
+        }
+        NotificationSeverity.Advisory => {
+            actions.push(NotificationActionKind.Details)
+            actions.push(NotificationActionKind.Dismiss)
+        }
+        NotificationSeverity.ActionableError => {
+            actions.push(NotificationActionKind.Retry)
+            actions.push(NotificationActionKind.Settings)
+            actions.push(NotificationActionKind.Details)
+            actions.push(NotificationActionKind.Dismiss)
+        }
+        NotificationSeverity.FaultHazard => {
+            actions.push(NotificationActionKind.Disarm)
+            actions.push(NotificationActionKind.Details)
+        }
+    }
+    actions
+}
+
+pub fn NotificationItem.new(
+    severity: NotificationSeverity,
+    key: NotificationDedupeKey,
+    title: str,
+    message: str,
+) -> Result<NotificationItem, NotificationError> {
+    let normalized_key = NotificationDedupeKey.new(key.topic, key.code.clone(), key.subject.clone())
+    match normalized_key.validation_error() {
+        .Some(error) => return .Err(error),
+        .None => ()
+    }
+    let clean_title = notifications_bounded_text(
+        notifications_redact_text(title.trim()),
+        MAX_NOTIFICATION_TITLE_BYTES,
+    )
+    let clean_message = notifications_bounded_text(
+        notifications_redact_text(message.trim()),
+        MAX_NOTIFICATION_MESSAGE_BYTES,
+    )
+    if clean_title.len() == 0u64 {
+        return .Err(NotificationError.EmptyTitle)
+    }
+    if clean_message.len() == 0u64 {
+        return .Err(NotificationError.EmptyMessage)
+    }
+    let actions = NotificationItem.default_actions(severity)
+    .Ok(NotificationItem {
+        severity
+        key: normalized_key
+        title: clean_title
+        message: clean_message
+        detail: ""
+        actions
+        placement: severity.placement()
+    })
+}
+
+pub fn NotificationItem.set_detail(mut item: NotificationItem, text: str) {
+    item.detail = notifications_detail_bounded(text)
+}
+
+pub fn NotificationItem.set_actions(mut item: NotificationItem, actions: Vec<NotificationActionKind>) {
+    let cleaned: Vec<NotificationActionKind> = []
+    for kind in actions {
+        if kind is NotificationActionKind.Dismiss && !item.severity.is_dismissible() {
+            continue
+        }
+        if !cleaned.contains(kind) {
+            cleaned.push(kind)
+        }
+    }
+    item.actions = cleaned
+}
+
+pub fn NotificationItem.add_action(mut item: NotificationItem, kind: NotificationActionKind) {
+    if kind is NotificationActionKind.Dismiss && !item.severity.is_dismissible() {
+        return
+    }
+    if !item.actions.contains(kind) {
+        item.actions.push(kind)
+    }
+}
+
+pub fn NotificationItem.has_action(item: NotificationItem, kind: NotificationActionKind) -> bool {
+    item.actions.contains(kind)
+}
+
+pub fn NotificationItem.is_dismissible(item: NotificationItem) -> bool {
+    item.severity.is_dismissible()
+}
+
+pub fn NotificationItem.action_descriptors(item: NotificationItem) -> Vec<NotificationActionDescriptor> {
+    notification_action_descriptors(item.actions.clone())
+}
+
+pub fn NotificationItem.redacted_detail(item: NotificationItem) -> str {
+    notifications_detail_bounded(item.detail)
+}
+
+pub fn NotificationItem.full_detail(item: NotificationItem) -> str {
+    let out = "${item.title}\n${item.message}"
+    let detail = notifications_detail_bounded(item.detail)
+    if detail.len() > 0u64 {
+        out.push("\n${detail}")
+    }
+    notifications_bounded_text(out, MAX_NOTIFICATION_DETAIL_BYTES)
+}
+
+@derive(Eq, Show)
+pub struct NotificationRecord {
+    pub id: u64
+    pub item: NotificationItem
+    pub duplicate_count: u64
+}
+
+pub fn NotificationRecord.has_action(record: NotificationRecord, kind: NotificationActionKind) -> bool {
+    record.item.has_action(kind)
+}
+
+@derive(Eq, Show)
+pub enum NotificationAdmission {
+    Published { id: u64, placement: NotificationPlacement }
+    Deduplicated { id: u64, duplicate_count: u64, severity: NotificationSeverity }
+    Suppressed { key: NotificationDedupeKey, dismissed_severity: NotificationSeverity }
+}
+
+@derive(Eq, Show)
+pub struct NotificationDismissal {
+    pub key: NotificationDedupeKey
+    pub severity: NotificationSeverity
+    pub dismissed_id: u64
+    pub suppressed_count: u64
+}
+
+@derive(Eq, Show)
+pub enum NotificationActionOutcome {
+    Requested { id: u64, action: NotificationActionKind }
+    Dismissed { id: u64 }
+}
+
+@derive(Eq, Show)
+pub struct NotificationCenter {
+    pub active: Vec<NotificationRecord>
+    pub dismissed: Vec<NotificationDismissal>
+    pub limit: u64
+    pub next_id: u64
+    pub total_published: u64
+    pub total_deduplicated: u64
+    pub total_suppressed: u64
+    pub total_dismissed: u64
+    pub total_actions_requested: u64
+}
+
+pub fn NotificationCenter.new() -> NotificationCenter {
+    let active: Vec<NotificationRecord> = []
+    let dismissed: Vec<NotificationDismissal> = []
+    NotificationCenter {
+        active
+        dismissed
+        limit: MAX_ACTIVE_NOTIFICATIONS
+        next_id: 1u64
+        total_published: 0u64
+        total_deduplicated: 0u64
+        total_suppressed: 0u64
+        total_dismissed: 0u64
+        total_actions_requested: 0u64
+    }
+}
+
+pub fn NotificationCenter.with_limit(limit: u64) -> NotificationCenter {
+    let center = NotificationCenter.new()
+    center.limit = limit
+    center
+}
+
+pub fn NotificationCenter.total_published(center: NotificationCenter) -> u64 {
+    center.total_published
+}
+
+pub fn NotificationCenter.total_deduplicated(center: NotificationCenter) -> u64 {
+    center.total_deduplicated
+}
+
+pub fn NotificationCenter.total_suppressed(center: NotificationCenter) -> u64 {
+    center.total_suppressed
+}
+
+pub fn NotificationCenter.total_dismissed(center: NotificationCenter) -> u64 {
+    center.total_dismissed
+}
+
+pub fn NotificationCenter.total_actions_requested(center: NotificationCenter) -> u64 {
+    center.total_actions_requested
+}
+
+pub fn NotificationCenter.len(center: NotificationCenter) -> u64 {
+    center.active.len()
+}
+
+pub fn NotificationCenter.is_empty(center: NotificationCenter) -> bool {
+    center.active.len() == 0u64
+}
+
+pub fn NotificationCenter.active_records(center: NotificationCenter) -> Vec<NotificationRecord> {
+    center.active.clone()
+}
+
+pub fn NotificationCenter.active_for_placement(
+    center: NotificationCenter,
+    placement: NotificationPlacement,
+) -> Vec<NotificationRecord> {
+    let records: Vec<NotificationRecord> = []
+    for i in 0..center.active.len() {
+        match center.active.get_cloned(i) {
+            .Some(record) => {
+                if record.item.placement == placement {
+                    records.push(record)
+                }
+            }
+            .None => ()
+        }
+    }
+    records
+}
+
+pub fn NotificationCenter.overlay_records(center: NotificationCenter) -> Vec<NotificationRecord> {
+    center.active_for_placement(NotificationPlacement.Overlay)
+}
+
+pub fn NotificationCenter.tray_records(center: NotificationCenter) -> Vec<NotificationRecord> {
+    center.active_for_placement(NotificationPlacement.Tray)
+}
+
+pub fn NotificationCenter.has_overlay(center: NotificationCenter) -> bool {
+    center.overlay_records().len() > 0u64
+}
+
+pub fn NotificationCenter.has_tray(center: NotificationCenter) -> bool {
+    center.tray_records().len() > 0u64
+}
+
+priv fn notifications_find_active(active: Vec<NotificationRecord>, key: NotificationDedupeKey) -> Option<u64> {
+    for i in 0..active.len() {
+        match active.get_view(i) {
+            .Some(record) => {
+                if record.item.key == key {
+                    return .Some(i)
+                }
+            }
+            .None => ()
+        }
+    }
+    .None
+}
+
+priv fn notifications_find_dismissed(dismissed: Vec<NotificationDismissal>, key: NotificationDedupeKey) -> Option<u64> {
+    for i in 0..dismissed.len() {
+        match dismissed.get_view(i) {
+            .Some(entry) => {
+                if entry.key == key {
+                    return .Some(i)
+                }
+            }
+            .None => ()
+        }
+    }
+    .None
+}
+
+priv fn notifications_merge_actions(
+    severity: NotificationSeverity,
+    existing: Vec<NotificationActionKind>,
+    incoming: Vec<NotificationActionKind>,
+) -> Vec<NotificationActionKind> {
+    let merged: Vec<NotificationActionKind> = []
+    for kind in existing {
+        if kind is NotificationActionKind.Dismiss && !severity.is_dismissible() {
+            continue
+        }
+        if !merged.contains(kind) {
+            merged.push(kind)
+        }
+    }
+    for kind in incoming {
+        if kind is NotificationActionKind.Dismiss && !severity.is_dismissible() {
+            continue
+        }
+        if !merged.contains(kind) {
+            merged.push(kind)
+        }
+    }
+    merged
+}
+
+pub fn NotificationCenter.publish(
+    mut center: NotificationCenter,
+    item: NotificationItem,
+) -> Result<NotificationAdmission, NotificationError> {
+    match notifications_find_active(center.active, item.key.clone()) {
+        .Some(index) => {
+            let updated: Vec<NotificationRecord> = []
+            let found_id = 1u64
+            let found_count = 0u64
+            let found_severity = item.severity
+            let i = 0u64
+            while i < center.active.len() {
+                match center.active.get_cloned(i) {
+                    .Some(record) => {
+                        if i == index {
+                            let previous_severity = record.item.severity
+                            let severity = if item.severity.rank() > previous_severity.rank() {
+                                item.severity
+                            } else {
+                                previous_severity
+                            }
+                            let actions = notifications_merge_actions(severity, record.item.actions.clone(), item.actions.clone())
+                            let detail = if item.detail.len() > 0u64 {
+                                item.detail.clone()
+                            } else {
+                                record.item.detail.clone()
+                            }
+                            let duplicate_count = record.duplicate_count + 1u64
+                            let record_id = record.id
+                            updated.push(NotificationRecord {
+                                id: record_id
+                                item: NotificationItem {
+                                    severity
+                                    key: record.item.key.clone()
+                                    title: item.title.clone()
+                                    message: item.message.clone()
+                                    detail
+                                    actions
+                                    placement: severity.placement()
+                                }
+                                duplicate_count
+                            })
+                            found_id = record_id
+                            found_count = duplicate_count
+                            found_severity = severity
+                        } else {
+                            updated.push(record)
+                        }
+                    }
+                    .None => ()
+                }
+                i += 1u64
+            }
+            center.active = updated
+            center.total_deduplicated += 1u64
+            return .Ok(NotificationAdmission.Deduplicated {
+                id: found_id
+                duplicate_count: found_count
+                severity: found_severity
+            })
+        }
+        .None => ()
+    }
+    match notifications_find_dismissed(center.dismissed, item.key.clone()) {
+        .Some(index) => {
+            let dismissal = match center.dismissed.get_cloned(index) {
+                .Some(value) => value
+                .None => NotificationDismissal {
+                    key: item.key.clone()
+                    severity: item.severity
+                    dismissed_id: 0u64
+                    suppressed_count: 0u64
+                }
+            }
+            let escalate = item.severity.is_hazard() || item.severity.rank() > dismissal.severity.rank()
+            if !escalate {
+                let updated: Vec<NotificationDismissal> = []
+                let i = 0u64
+                while i < center.dismissed.len() {
+                    match center.dismissed.get_cloned(i) {
+                        .Some(entry) => {
+                            if i == index {
+                                updated.push(NotificationDismissal {
+                                    key: entry.key.clone()
+                                    severity: entry.severity
+                                    dismissed_id: entry.dismissed_id
+                                    suppressed_count: entry.suppressed_count + 1u64
+                                })
+                            } else {
+                                updated.push(entry)
+                            }
+                        }
+                        .None => ()
+                    }
+                    i += 1u64
+                }
+                center.dismissed = updated
+                center.total_suppressed += 1u64
+                return .Ok(NotificationAdmission.Suppressed {
+                    key: item.key.clone()
+                    dismissed_severity: dismissal.severity
+                })
+            }
+            let remaining: Vec<NotificationDismissal> = []
+            let current = center.dismissed.clone()
+            for entry in move current {
+                if !(entry.key == item.key) {
+                    remaining.push(entry)
+                }
+            }
+            center.dismissed = remaining
+        }
+        .None => ()
+    }
+    if center.active.len() >= center.limit {
+        return .Err(NotificationError.Capacity { limit: center.limit })
+    }
+    let id = center.next_id
+    center.next_id += 1u64
+    if center.next_id == 0u64 {
+        center.next_id = 1u64
+    }
+    let placement = item.placement
+    center.active.push(NotificationRecord {
+        id
+        item: item.clone()
+        duplicate_count: 0u64
+    })
+    center.total_published += 1u64
+    .Ok(NotificationAdmission.Published { id, placement })
+}
+
+pub fn NotificationCenter.dismiss(
+    mut center: NotificationCenter,
+    id: u64,
+) -> Result<NotificationDismissal, NotificationError> {
+    let found: Option<NotificationRecord> = .None
+    for i in 0..center.active.len() {
+        match center.active.get_cloned(i) {
+            .Some(record) => {
+                if record.id == id {
+                    found = .Some(record)
+                    break
+                }
+            }
+            .None => ()
+        }
+    }
+    let record = match found {
+        .Some(value) => value
+        .None => return .Err(NotificationError.Missing { id })
+    }
+    if !record.item.is_dismissible() {
+        return .Err(NotificationError.DismissBlocked {
+            id
+            severity: record.item.severity
+        })
+    }
+    let remaining: Vec<NotificationRecord> = []
+    for i in 0..center.active.len() {
+        match center.active.get_cloned(i) {
+            .Some(entry) => {
+                if entry.id != id {
+                    remaining.push(entry)
+                }
+            }
+            .None => ()
+        }
+    }
+    center.active = remaining
+    let key = record.item.key.clone()
+    let severity = record.item.severity
+    let dismissal: NotificationDismissal = match notifications_find_dismissed(center.dismissed, key.clone()) {
+        .Some(index) => match center.dismissed.get_cloned(index) {
+            .Some(existing) => {
+                let merged_severity = if severity.rank() > existing.severity.rank() {
+                    severity
+                } else {
+                    existing.severity
+                }
+                let updated: Vec<NotificationDismissal> = []
+                let i = 0u64
+                while i < center.dismissed.len() {
+                    match center.dismissed.get_cloned(i) {
+                        .Some(entry) => {
+                            if i == index {
+                                updated.push(NotificationDismissal {
+                                    key: existing.key.clone()
+                                    severity: merged_severity
+                                    dismissed_id: id
+                                    suppressed_count: existing.suppressed_count
+                                })
+                            } else {
+                                updated.push(entry)
+                            }
+                        }
+                        .None => ()
+                    }
+                    i += 1u64
+                }
+                center.dismissed = updated
+                NotificationDismissal {
+                    key: key.clone()
+                    severity: merged_severity
+                    dismissed_id: id
+                    suppressed_count: existing.suppressed_count
+                }
+            }
+            .None => NotificationDismissal {
+                key: key.clone()
+                severity
+                dismissed_id: id
+                suppressed_count: 0u64
+            }
+        }
+        .None => {
+            if center.dismissed.len() >= MAX_DISMISSED_KEYS {
+                let trimmed: Vec<NotificationDismissal> = []
+                let skip = if center.dismissed.len() > 0u64 { 1u64 } else { 0u64 }
+                let i = skip
+                while i < center.dismissed.len() {
+                    match center.dismissed.get_cloned(i) {
+                        .Some(entry) => trimmed.push(entry)
+                        .None => ()
+                    }
+                    i += 1u64
+                }
+                center.dismissed = trimmed
+            }
+            let created = NotificationDismissal {
+                key: key.clone()
+                severity
+                dismissed_id: id
+                suppressed_count: 0u64
+            }
+            center.dismissed.push(created.clone())
+            created
+        }
+    }
+    center.total_dismissed += 1u64
+    .Ok(dismissal)
+}
+
+pub fn NotificationCenter.clear_dismissals(mut center: NotificationCenter) {
+    center.dismissed.clear()
+}
+
+pub fn NotificationCenter.clear_dismissal(
+    mut center: NotificationCenter,
+    key: NotificationDedupeKey,
+) -> bool {
+    let found = notifications_find_dismissed(center.dismissed, key.clone()).is_some()
+    let remaining: Vec<NotificationDismissal> = []
+    let current = center.dismissed.clone()
+    for entry in move current {
+        if !(entry.key == key) {
+            remaining.push(entry)
+        }
+    }
+    center.dismissed = remaining
+    found
+}
+
+pub fn NotificationCenter.is_dismissed(center: NotificationCenter, key: NotificationDedupeKey) -> bool {
+    notifications_find_dismissed(center.dismissed, key).is_some()
+}
+
+pub fn NotificationCenter.dismissed_count(center: NotificationCenter) -> u64 {
+    center.dismissed.len()
+}
+
+pub fn NotificationCenter.dismissal_for(
+    center: NotificationCenter,
+    key: NotificationDedupeKey,
+) -> Option<NotificationDismissal> {
+    match notifications_find_dismissed(center.dismissed, key) {
+        .Some(index) => center.dismissed.get_cloned(index),
+        .None => .None
+    }
+}
+
+pub fn NotificationCenter.perform_action(
+    mut center: NotificationCenter,
+    id: u64,
+    action: NotificationActionKind,
+) -> Result<NotificationActionOutcome, NotificationError> {
+    let record: Option<NotificationRecord> = .None
+    for i in 0..center.active.len() {
+        match center.active.get_cloned(i) {
+            .Some(candidate) => {
+                if candidate.id == id {
+                    record = .Some(candidate)
+                    break
+                }
+            }
+            .None => ()
+        }
+    }
+    let found = match record {
+        .Some(value) => value
+        .None => return .Err(NotificationError.Missing { id })
+    }
+    if action is NotificationActionKind.Dismiss {
+        match center.dismiss(id) {
+            .Ok(_) => return .Ok(NotificationActionOutcome.Dismissed { id }),
+            .Err(error) => return .Err(error)
+        }
+    }
+    if !found.item.has_action(action) {
+        return .Err(NotificationError.ActionUnavailable { id, action })
+    }
+    center.total_actions_requested += 1u64
+    .Ok(NotificationActionOutcome.Requested { id, action })
+}
+
+pub fn NotificationCenter.unread_count(center: NotificationCenter) -> u64 {
+    center.active.len()
+}
+
+pub fn NotificationCenter.full_detail(
+    center: NotificationCenter,
+    id: u64,
+) -> Result<str, NotificationError> {
+    for i in 0..center.active.len() {
+        match center.active.get_cloned(i) {
+            .Some(record) => {
+                if record.id == id {
+                    return .Ok(record.item.full_detail())
+                }
+            }
+            .None => ()
+        }
+    }
+    .Err(NotificationError.Missing { id })
+}
+
+pub fn NotificationCenter.action_descriptors(
+    center: NotificationCenter,
+    id: u64,
+) -> Result<Vec<NotificationActionDescriptor>, NotificationError> {
+    for i in 0..center.active.len() {
+        match center.active.get_cloned(i) {
+            .Some(record) => {
+                if record.id == id {
+                    return .Ok(record.item.action_descriptors())
+                }
+            }
+            .None => ()
+        }
+    }
+    .Err(NotificationError.Missing { id })
+}
+
+@derive(Copy, Eq, Show)
+pub enum NotificationViewEvent {
+    ShowOverlay { id: u64 }
+    HideOverlay
+    OpenTray
+    CloseTray
+    ToggleTray
+    Escape
+    NotificationDismissed { id: u64 }
+    Clear
+}
+
+@derive(Copy, Eq, Show)
+pub struct NotificationViewState {
+    pub overlay_id: Option<u64> = .None
+    pub tray_open: bool = false
+}
+
+pub fn NotificationViewState.layout_shift(_state: NotificationViewState) -> bool {
+    false
+}
+
+pub fn NotificationViewState.is_overlay_open(state: NotificationViewState) -> bool {
+    state.overlay_id is .Some(_)
+}
+
+pub fn NotificationViewState.is_tray_open(state: NotificationViewState) -> bool {
+    state.tray_open
+}
+
+pub fn NotificationViewState.apply(
+    mut state: NotificationViewState,
+    event: NotificationViewEvent,
+) -> NotificationViewState {
+    match event {
+        NotificationViewEvent.ShowOverlay { id } => {
+            state.overlay_id = .Some(id)
+            state.tray_open = false
+        }
+        NotificationViewEvent.HideOverlay => {
+            state.overlay_id = .None
+        }
+        NotificationViewEvent.OpenTray => {
+            state.tray_open = true
+            state.overlay_id = .None
+        }
+        NotificationViewEvent.CloseTray => {
+            state.tray_open = false
+        }
+        NotificationViewEvent.ToggleTray => {
+            state.tray_open = !state.tray_open
+            if state.tray_open {
+                state.overlay_id = .None
+            }
+        }
+        NotificationViewEvent.Escape => {
+            match state.overlay_id {
+                .Some(_) => state.overlay_id = .None
+                .None => state.tray_open = false
+            }
+        }
+        NotificationViewEvent.NotificationDismissed { id } => {
+            match state.overlay_id {
+                .Some(active) => {
+                    if active == id {
+                        state.overlay_id = .None
+                    }
+                }
+                .None => ()
+            }
+        }
+        NotificationViewEvent.Clear => {
+            state.overlay_id = .None
+            state.tray_open = false
+        }
+    }
+    state
+}
+
+pub fn notification_view_state_for(center: NotificationCenter) -> NotificationViewState {
+    let overlays = center.overlay_records()
+    let overlay_id: Option<u64> = match overlays.get_cloned(0u64) {
+        .Some(record) => .Some(record.id)
+        .None => .None
+    }
+    let has_overlay = overlay_id is .Some(_)
+    let tray = center.has_tray()
+    NotificationViewState {
+        overlay_id
+        tray_open: !has_overlay && tray
+    }
+}

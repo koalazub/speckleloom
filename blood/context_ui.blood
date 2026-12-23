@@ -61,13 +61,14 @@ pub fn ContextUiMetrics.meets_min_target(metrics: ContextUiMetrics) -> bool {
 }
 
 @derive(Copy, Eq, Show)
-pub enum ContextUiSurface { Settings, RecordingContext, Provenance }
+pub enum ContextUiSurface { Settings, RecordingContext, Provenance, About }
 
 pub fn ContextUiSurface.key(surface: ContextUiSurface) -> str {
     match surface {
         ContextUiSurface.Settings => "settings"
         ContextUiSurface.RecordingContext => "recording_context"
         ContextUiSurface.Provenance => "provenance"
+        ContextUiSurface.About => "about"
     }
 }
 
@@ -76,6 +77,7 @@ pub fn ContextUiSurface.label(surface: ContextUiSurface) -> str {
         ContextUiSurface.Settings => "Settings"
         ContextUiSurface.RecordingContext => "Recording context"
         ContextUiSurface.Provenance => "Recording details"
+        ContextUiSurface.About => "About"
     }
 }
 
@@ -127,6 +129,21 @@ pub enum ContextUiDisabledReason {
     NoRecordingPath
     NothingToCopy
     NoSettingsPath
+    EditorClosed
+    NoDestinationPath
+    NoBackupAvailable
+    NoDetailsAvailable
+    NoTransaction
+    NoHotPixelBaseline
+    NoHotPixelCandidates
+    NoHotPixelSelection
+    TransactionPending
+    ControllerUnavailable
+    CameraUnavailable
+    WriteAccessUnknown
+    WriteLocked
+    NoDiagnosticsAvailable
+    NoPresetName
 }
 
 pub fn ContextUiDisabledReason.key(reason: ContextUiDisabledReason) -> str {
@@ -144,6 +161,21 @@ pub fn ContextUiDisabledReason.key(reason: ContextUiDisabledReason) -> str {
         ContextUiDisabledReason.NoRecordingPath => "no_recording_path"
         ContextUiDisabledReason.NothingToCopy => "nothing_to_copy"
         ContextUiDisabledReason.NoSettingsPath => "no_settings_path"
+        ContextUiDisabledReason.EditorClosed => "editor_closed"
+        ContextUiDisabledReason.NoDestinationPath => "no_destination_path"
+        ContextUiDisabledReason.NoBackupAvailable => "no_backup_available"
+        ContextUiDisabledReason.NoDetailsAvailable => "no_details_available"
+        ContextUiDisabledReason.NoTransaction => "no_transaction"
+        ContextUiDisabledReason.NoHotPixelBaseline => "no_hot_pixel_baseline"
+        ContextUiDisabledReason.NoHotPixelCandidates => "no_hot_pixel_candidates"
+        ContextUiDisabledReason.NoHotPixelSelection => "no_hot_pixel_selection"
+        ContextUiDisabledReason.TransactionPending => "transaction_pending"
+        ContextUiDisabledReason.ControllerUnavailable => "controller_unavailable"
+        ContextUiDisabledReason.CameraUnavailable => "camera_unavailable"
+        ContextUiDisabledReason.WriteAccessUnknown => "write_access_unknown"
+        ContextUiDisabledReason.WriteLocked => "write_locked"
+        ContextUiDisabledReason.NoDiagnosticsAvailable => "no_diagnostics_available"
+        ContextUiDisabledReason.NoPresetName => "no_preset_name"
     }
 }
 
@@ -162,6 +194,21 @@ pub fn ContextUiDisabledReason.label(reason: ContextUiDisabledReason) -> str {
         ContextUiDisabledReason.NoRecordingPath => "Choose a recording first"
         ContextUiDisabledReason.NothingToCopy => "Nothing to copy"
         ContextUiDisabledReason.NoSettingsPath => "Choose a settings file first"
+        ContextUiDisabledReason.EditorClosed => "Editor is closed"
+        ContextUiDisabledReason.NoDestinationPath => "Choose a destination folder first"
+        ContextUiDisabledReason.NoBackupAvailable => "No backup is available"
+        ContextUiDisabledReason.NoDetailsAvailable => "No details are available"
+        ContextUiDisabledReason.NoTransaction => "No transaction is in progress"
+        ContextUiDisabledReason.NoHotPixelBaseline => "Measure hot pixels first"
+        ContextUiDisabledReason.NoHotPixelCandidates => "No hot-pixel candidates"
+        ContextUiDisabledReason.NoHotPixelSelection => "Select hot-pixel candidates first"
+        ContextUiDisabledReason.TransactionPending => "Wait for the current transaction"
+        ContextUiDisabledReason.ControllerUnavailable => "Device not ready"
+        ContextUiDisabledReason.CameraUnavailable => "Camera not ready"
+        ContextUiDisabledReason.WriteAccessUnknown => "Write access unknown"
+        ContextUiDisabledReason.WriteLocked => "Sensor writes locked"
+        ContextUiDisabledReason.NoDiagnosticsAvailable => "Diagnostics unavailable"
+        ContextUiDisabledReason.NoPresetName => "Enter a preset name first"
     }
 }
 
@@ -404,7 +451,11 @@ pub enum ContextUiAction {
     ProvenanceCancel
     ProvenanceCopyPath
     ProvenanceCopySummary
+    ProvenanceCopyFrozen
+    ProvenanceCopyFull
+    ProvenanceToggleRedaction
     ProvenanceClose
+    AboutClose
 }
 
 pub fn ContextUiAction.key(action: ContextUiAction) -> str {
@@ -433,7 +484,11 @@ pub fn ContextUiAction.key(action: ContextUiAction) -> str {
         ContextUiAction.ProvenanceCancel => "provenance.cancel"
         ContextUiAction.ProvenanceCopyPath => "provenance.copy-path"
         ContextUiAction.ProvenanceCopySummary => "provenance.copy-summary"
+        ContextUiAction.ProvenanceCopyFrozen => "provenance.copy-frozen"
+        ContextUiAction.ProvenanceCopyFull => "provenance.copy-full"
+        ContextUiAction.ProvenanceToggleRedaction => "provenance.toggle-redaction"
         ContextUiAction.ProvenanceClose => "provenance.close"
+        ContextUiAction.AboutClose => "about.close"
     }
 }
 
@@ -3192,6 +3247,157 @@ pub fn render_frozen_context_summary(summary: FrozenContextSummary) -> str {
     out
 }
 
+pub struct ContextFrozenCopy {
+    pub summary: FrozenContextSummary
+    pub text: str
+}
+
+pub fn RecordingContextEditor.copy_frozen_summary(editor: RecordingContextEditor) -> Option<ContextFrozenCopy> {
+    match editor.frozen_summary() {
+        .Some(summary) => {
+            let text = render_frozen_context_summary(summary.clone())
+            .Some(ContextFrozenCopy { summary: summary, text: text })
+        }
+        .None => .None
+    }
+}
+
+@derive(Eq, Show)
+pub enum ContextUiConversionError {
+    IntentUnknown
+    InvalidContext { source: ProtocolError }
+}
+
+pub fn ContextUiConversionError.label(error: ContextUiConversionError) -> str {
+    match error {
+        ContextUiConversionError.IntentUnknown => "Choose a recording intent first."
+        ContextUiConversionError.InvalidContext { source } => "Recording context is invalid: ${context_ui_protocol_issue_detail(source)}"
+    }
+}
+
+priv fn context_ui_protocol_issue_detail(error: ProtocolError) -> str {
+    match error {
+        ProtocolError.MissingCalibrationReference => "Add a calibration reference.",
+        ProtocolError.InvalidContextText { field, defect } => {
+            let detail = match defect {
+                TextDefect.Empty => "Empty value."
+                TextDefect.ControlCharacter => "Control characters are not allowed."
+                TextDefect.InvalidSha256 => "Invalid SHA-256."
+            }
+            "${ContextField.Text(field).key()}: ${detail}"
+        }
+        ProtocolError.InvalidQuantity { field, defect } => {
+            let detail = match defect {
+                QuantityDefect.NonFiniteOrTooLarge => "Non-finite or oversized value."
+                QuantityDefect.IncompatibleUnit(_) => "Incompatible unit."
+                QuantityDefect.NegativeContactTiming => "Negative contact timing."
+            }
+            "${ContextField.Quantity(field).key()}: ${detail}"
+        }
+        _ => "Check the recorded context values.",
+    }
+}
+
+pub fn recording_context_from_wire_context(context: WireRecordingContext) -> RecordingContext {
+    let intent = match context.intent {
+        WireRecordingIntent.Bench => RecordingIntent.Bench
+        WireRecordingIntent.ResearchDeclared => RecordingIntent.ResearchDeclared
+    }
+    let loading = match context.loading_mode {
+        LoadingMode.Unknown => RecordingLoadingMode.Unknown
+        LoadingMode.NotApplicable => RecordingLoadingMode.NotApplicable
+        LoadingMode.NoContact => RecordingLoadingMode.NoContact
+        LoadingMode.Pressure => RecordingLoadingMode.Pressure
+        LoadingMode.Shear => RecordingLoadingMode.Shear
+        LoadingMode.Combined => RecordingLoadingMode.Combined
+    }
+    let calibration = match context.calibration_status {
+        CalibrationStatus.Unknown => RecordingCalibrationStatus.Unknown
+        CalibrationStatus.NotApplicable => RecordingCalibrationStatus.NotApplicable
+        CalibrationStatus.Uncalibrated => RecordingCalibrationStatus.Uncalibrated
+        CalibrationStatus.OperatorDeclaredCalibrated => RecordingCalibrationStatus.OperatorDeclaredCalibrated
+    }
+    let notes = match context.notes.clone() {
+        ContextText.Unknown => RecordingContextText.Unknown
+        ContextText.NotApplicable => RecordingContextText.NotApplicable
+        ContextText.Known(text) => RecordingContextText.Known(text.clone())
+    }
+    RecordingContext {
+        intent: intent
+        loading: loading
+        calibration: calibration
+        notes: notes
+    }
+}
+
+pub fn recording_context_to_wire_context(context: RecordingContext) -> Result<WireRecordingContext, ContextUiConversionError> {
+    let wire = WireRecordingContext.new()
+    wire.intent = match context.intent {
+        RecordingIntent.Unknown => return .Err(ContextUiConversionError.IntentUnknown)
+        RecordingIntent.Bench => WireRecordingIntent.Bench
+        RecordingIntent.ResearchDeclared => WireRecordingIntent.ResearchDeclared
+    }
+    wire.loading_mode = match context.loading {
+        RecordingLoadingMode.Unknown => LoadingMode.Unknown
+        RecordingLoadingMode.NotApplicable => LoadingMode.NotApplicable
+        RecordingLoadingMode.NoContact => LoadingMode.NoContact
+        RecordingLoadingMode.Pressure => LoadingMode.Pressure
+        RecordingLoadingMode.Shear => LoadingMode.Shear
+        RecordingLoadingMode.Combined => LoadingMode.Combined
+    }
+    wire.calibration_status = match context.calibration {
+        RecordingCalibrationStatus.Unknown => CalibrationStatus.Unknown
+        RecordingCalibrationStatus.NotApplicable => CalibrationStatus.NotApplicable
+        RecordingCalibrationStatus.Uncalibrated => CalibrationStatus.Uncalibrated
+        RecordingCalibrationStatus.OperatorDeclaredCalibrated => CalibrationStatus.OperatorDeclaredCalibrated
+    }
+    wire.notes = match context.notes {
+        RecordingContextText.Unknown => ContextText.Unknown
+        RecordingContextText.NotApplicable => ContextText.NotApplicable
+        RecordingContextText.Known(text) => ContextText.Known(text.clone())
+    }
+    try { wire.validate()? } catch {
+        source => return .Err(ContextUiConversionError.InvalidContext { source: source.clone() })
+    }
+    .Ok(wire)
+}
+
+@derive(Eq, Show)
+pub enum ContextCompletenessState {
+    ValidationPending
+    Incomplete { missing: Vec<str> }
+    Complete
+}
+
+pub fn recording_context_completeness(editor: RecordingContextEditor) -> ContextCompletenessState {
+    match editor.draft.validate() {
+        .Ok(context) => {
+            let missing = context.missing_research_fields()
+            if missing.is_empty() {
+                ContextCompletenessState.Complete
+            } else {
+                ContextCompletenessState.Incomplete { missing: missing }
+            }
+        }
+        .Err(_) => ContextCompletenessState.ValidationPending
+    }
+}
+
+pub fn ContextCompletenessState.label(state: ContextCompletenessState) -> str {
+    match state {
+        ContextCompletenessState.ValidationPending => "Fix validation issues first"
+        ContextCompletenessState.Incomplete { .. } => "Incomplete"
+        ContextCompletenessState.Complete => "Complete"
+    }
+}
+
+pub fn context_ui_missing_fields_label(missing: Vec<str>) -> str {
+    if missing.is_empty() {
+        return "None".clone()
+    }
+    std.text.join(missing, ", ")
+}
+
 priv fn context_ui_draft_field_display(field: ContextField, value: ContextDraftValue) -> str {
     match value.state {
         ContextValueState.Unknown => "Not set"
@@ -3367,6 +3573,17 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
         ))
     }
 
+    let completeness = recording_context_completeness(editor)
+    let completeness_detail = match completeness.clone() {
+        ContextCompletenessState.ValidationPending => "Resolve validation issues to check research completeness."
+        ContextCompletenessState.Incomplete { missing } => context_ui_missing_fields_label(missing)
+        ContextCompletenessState.Complete => "All research fields are declared or marked not applicable."
+    }
+    let completeness_tone = match completeness.clone() {
+        ContextCompletenessState.Complete => ContextUiTone.Success
+        ContextCompletenessState.Incomplete { .. } => ContextUiTone.Warning
+        ContextCompletenessState.ValidationPending => ContextUiTone.Status
+    }
     let status_rows: Vec<ContextUiRow> = [
         context_ui_row(
             "context.state",
@@ -3398,6 +3615,14 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
             "${editor.revision}",
             "",
             ContextUiTone.Status,
+            .None,
+        ),
+        context_ui_row(
+            "context.research-completeness",
+            "Research completeness",
+            completeness.label(),
+            completeness_detail,
+            completeness_tone,
             .None,
         ),
     ]
@@ -3516,7 +3741,7 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
         let keep = context_ui_control(
             metrics,
             "context-notice-keep-editing",
-            "Keep editing",
+            "Keep Editing",
             ContextUiControlRole.Button,
             ContextUiControlState.Enabled,
             "Continue editing.",
@@ -3525,7 +3750,7 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
         let discard = context_ui_control(
             metrics,
             "context-notice-discard-close",
-            "Discard and close",
+            "Discard",
             ContextUiControlRole.Button,
             ContextUiControlState.Enabled,
             "Close without saving.",
@@ -3580,7 +3805,7 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
 }
 
 @derive(Copy, Eq, Show)
-pub enum ProvenanceValueStatus { Known, Missing, Unknown, NotApplicable, LegacyUnknown }
+pub enum ProvenanceValueStatus { Known, Missing, Unknown, NotApplicable, LegacyUnknown, Unavailable }
 
 pub fn ProvenanceValueStatus.as_str(status: ProvenanceValueStatus) -> str {
     match status {
@@ -3589,6 +3814,7 @@ pub fn ProvenanceValueStatus.as_str(status: ProvenanceValueStatus) -> str {
         ProvenanceValueStatus.Unknown => "unknown"
         ProvenanceValueStatus.NotApplicable => "not_applicable"
         ProvenanceValueStatus.LegacyUnknown => "legacy_unknown"
+        ProvenanceValueStatus.Unavailable => "unavailable"
     }
 }
 
@@ -3599,6 +3825,7 @@ pub fn ProvenanceValueStatus.label(status: ProvenanceValueStatus) -> str {
         ProvenanceValueStatus.Unknown => "Unknown"
         ProvenanceValueStatus.NotApplicable => "Not applicable"
         ProvenanceValueStatus.LegacyUnknown => "Legacy"
+        ProvenanceValueStatus.Unavailable => "Unavailable"
     }
 }
 
@@ -3629,6 +3856,10 @@ pub fn ProvenanceTextValue.not_applicable() -> ProvenanceTextValue {
 
 pub fn ProvenanceTextValue.legacy_unknown() -> ProvenanceTextValue {
     ProvenanceTextValue { status: ProvenanceValueStatus.LegacyUnknown, value: "" }
+}
+
+pub fn ProvenanceTextValue.unavailable() -> ProvenanceTextValue {
+    ProvenanceTextValue { status: ProvenanceValueStatus.Unavailable, value: "" }
 }
 
 pub fn ProvenanceTextValue.label(value: ProvenanceTextValue) -> str {
@@ -3663,6 +3894,10 @@ pub fn ProvenanceCountValue.not_applicable() -> ProvenanceCountValue {
 
 pub fn ProvenanceCountValue.legacy_unknown() -> ProvenanceCountValue {
     ProvenanceCountValue { status: ProvenanceValueStatus.LegacyUnknown, value: 0u64 }
+}
+
+pub fn ProvenanceCountValue.unavailable() -> ProvenanceCountValue {
+    ProvenanceCountValue { status: ProvenanceValueStatus.Unavailable, value: 0u64 }
 }
 
 pub fn ProvenanceCountValue.label(value: ProvenanceCountValue) -> str {
@@ -3755,6 +3990,10 @@ pub fn ProvenanceStageEvidence.not_applicable(stage: ProvenanceConfigurationStag
 
 pub fn ProvenanceStageEvidence.legacy_unknown(stage: ProvenanceConfigurationStage) -> ProvenanceStageEvidence {
     ProvenanceStageEvidence { stage: stage, status: ProvenanceValueStatus.LegacyUnknown, detail: "" }
+}
+
+pub fn ProvenanceStageEvidence.unavailable(stage: ProvenanceConfigurationStage) -> ProvenanceStageEvidence {
+    ProvenanceStageEvidence { stage: stage, status: ProvenanceValueStatus.Unavailable, detail: "" }
 }
 
 pub fn ProvenanceStageEvidence.label(evidence: ProvenanceStageEvidence) -> str {
@@ -4263,7 +4502,7 @@ pub enum ProvenanceCancelOutcome {
 }
 
 @derive(Copy, Eq, Show)
-pub enum ProvenanceFocusTarget { None, Inspect, Cancel, CopyPath, CopySummary, Close }
+pub enum ProvenanceFocusTarget { None, Inspect, Cancel, CopyPath, CopySummary, CopyFrozen, CopyFull, ToggleRedaction, Close }
 
 pub fn ProvenanceFocusTarget.key(target: ProvenanceFocusTarget) -> str {
     match target {
@@ -4272,17 +4511,22 @@ pub fn ProvenanceFocusTarget.key(target: ProvenanceFocusTarget) -> str {
         ProvenanceFocusTarget.Cancel => "provenance.cancel"
         ProvenanceFocusTarget.CopyPath => "provenance.copy-path"
         ProvenanceFocusTarget.CopySummary => "provenance.copy-summary"
+        ProvenanceFocusTarget.CopyFrozen => "provenance.copy-frozen"
+        ProvenanceFocusTarget.CopyFull => "provenance.copy-full"
+        ProvenanceFocusTarget.ToggleRedaction => "provenance.toggle-redaction"
         ProvenanceFocusTarget.Close => "provenance.close"
     }
 }
 
 @derive(Copy, Eq, Show)
-pub enum ProvenanceCopyKind { Path, Provenance }
+pub enum ProvenanceCopyKind { Path, Provenance, FrozenSummary, FullProvenance }
 
 pub fn ProvenanceCopyKind.key(kind: ProvenanceCopyKind) -> str {
     match kind {
         ProvenanceCopyKind.Path => "path"
         ProvenanceCopyKind.Provenance => "provenance"
+        ProvenanceCopyKind.FrozenSummary => "frozen_summary"
+        ProvenanceCopyKind.FullProvenance => "full_provenance"
     }
 }
 

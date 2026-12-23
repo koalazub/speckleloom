@@ -1,0 +1,671 @@
+namespace prophesee_capture
+
+priv fn capture_metrics_test_close(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.0001f64
+}
+
+priv fn capture_metrics_test_sample(clock_us: u64, positive: u64, negative: u64) -> CaptureMetricsSample {
+    CaptureMetricsSample {
+        sensor_clock_us: clock_us
+        positive_events: positive
+        negative_events: negative
+    }
+}
+
+priv fn piezo_test_fixture_data() -> PiezoContactGraphData {
+    let samples: Vec<PiezoContactSample> = []
+    samples.push(PiezoContactSample { timestamp_us: 0u64, counts: 10.0f64 })
+    samples.push(PiezoContactSample { timestamp_us: 1_000u64, counts: 20.0f64 })
+    samples.push(PiezoContactSample { timestamp_us: 2_000u64, counts: 30.0f64 })
+    samples.push(PiezoContactSample { timestamp_us: 3_000u64, counts: 100.0f64 })
+    samples.push(PiezoContactSample { timestamp_us: 4_000u64, counts: 160.0f64 })
+    samples.push(PiezoContactSample { timestamp_us: 5_000u64, counts: 120.0f64 })
+    samples.push(PiezoContactSample { timestamp_us: 6_000u64, counts: 60.0f64 })
+    samples.push(PiezoContactSample { timestamp_us: 7_000u64, counts: 20.0f64 })
+    samples.push(PiezoContactSample { timestamp_us: 8_000u64, counts: 10.0f64 })
+    let data = try {
+        piezo_contact_graph_data(samples, PlotProvenance.Replay)?
+    } catch {
+        _ => {
+            assert false;
+            PiezoContactGraphData.unknown()
+        }
+    }
+    data
+}
+
+priv fn piezo_test_graph() -> PiezoContactGraph {
+    let graph = PiezoContactGraph.new()
+    let result = piezo_graph_update(mut graph, PiezoGraphMsg.Observe { data: piezo_test_fixture_data() })
+    assert result is .Ok(PiezoGraphEffect.DataUpdated)
+    graph
+}
+
+test "capture metrics model validates window and unknown unavailable empty states" {
+    let bad_min = CaptureMetricsModel.new(0u64, PlotProvenance.Live)
+    assert bad_min is .Err(CaptureMetricsError.WindowOutOfRange {
+        window_ms: 0u64
+        min_ms: CAPTURE_METRICS_MIN_WINDOW_MS
+        max_ms: CAPTURE_METRICS_MAX_WINDOW_MS
+    })
+    let bad_max = CaptureMetricsModel.new(60_001u64, PlotProvenance.Live)
+    assert bad_max is .Err(CaptureMetricsError.WindowOutOfRange {
+        window_ms: 60_001u64
+        min_ms: CAPTURE_METRICS_MIN_WINDOW_MS
+        max_ms: CAPTURE_METRICS_MAX_WINDOW_MS
+    })
+    let .Ok(model) = CaptureMetricsModel.new(1_000u64, PlotProvenance.Live) else { assert false; return }
+    let initial = model.report()
+    assert initial.state is CaptureMetricsState.Unknown
+    assert initial.state.rate_label() == "Unknown"
+    assert initial.state.total_label() == "Unknown"
+    assert initial.state.on_label() == "Unknown"
+    assert initial.state.off_label() == "Unknown"
+    assert initial.state.span_label() == "Unknown"
+    assert initial.state.window_label() == "Unknown"
+    assert initial.sparkline.len() == 0u64
+    assert initial.sparkline_label() == "Unknown"
+    assert initial.sparkline_plot().state is PlotState.Unknown
+    assert initial.accessibility_summary().contains("Unknown")
+    assert !initial.accessibility_summary().contains("0.0")
+    let unavailable = capture_metrics_observe(mut model, CaptureMetricsDiagnostics.Unavailable)
+    assert unavailable is .Ok(_)
+    match unavailable {
+        .Ok(report) => {
+            assert report.state is CaptureMetricsState.Unknown
+            assert report.sparkline.len() == 0u64
+        }
+        .Err(_) => assert false,
+    }
+    let empty = capture_metrics_observe(mut model, CaptureMetricsDiagnostics.Empty)
+    match empty {
+        .Ok(report) => {
+            assert report.state is CaptureMetricsState.Empty { window_ms: 1_000u64, actual_span_us: 0u64 }
+            assert report.state.rate_label() == "No events"
+            assert report.state.total_label() == "0"
+            assert report.state.on_label() == "0"
+            assert report.state.off_label() == "0"
+            assert report.state.span_label() == "Unknown"
+            assert report.state.rate_hz() is .None
+            assert report.state.total_events() == .Some(0u64)
+            assert report.sparkline.len() == 0u64
+            assert report.sparkline_plot().state is PlotState.Empty
+            assert report.sparkline_label() == "No events"
+        }
+        .Err(_) => assert false,
+    }
+    let first = capture_metrics_observe(mut model, CaptureMetricsDiagnostics.Measured {
+        sample: capture_metrics_test_sample(0u64, 0u64, 0u64)
+    })
+    match first {
+        .Ok(report) => {
+            assert report.sample_count == 1u64
+            assert report.state is CaptureMetricsState.Unknown
+            assert report.sparkline.len() == 0u64
+        }
+        .Err(_) => assert false,
+    }
+    assert CaptureMetricsError.NoElapsedSpan.message().len() > 0u64
+    assert CaptureMetricsError.ArithmeticOverflow.message().len() > 0u64
+}
+
+test "capture metrics rolling window computes rate counts actual span and sparkline" {
+    let .Ok(model) = CaptureMetricsModel.new(1_000u64, PlotProvenance.Live) else { assert false; return }
+    let baseline = capture_metrics_observe(mut model, CaptureMetricsDiagnostics.Measured {
+        sample: capture_metrics_test_sample(0u64, 0u64, 0u64)
+    })
+    assert baseline is .Ok(_)
+    let first = capture_metrics_observe(mut model, CaptureMetricsDiagnostics.Measured {
+        sample: capture_metrics_test_sample(1_000_000u64, 100u64, 50u64)
+    })
+    match first {
+        .Ok(report) => {
+            match report.state {
+                CaptureMetricsState.Measured { window_ms, actual_span_us, positive_events, negative_events, total_events, rate_hz } => {
+                    assert window_ms == 1_000u64
+                    assert actual_span_us == 1_000_000u64
+                    assert positive_events == 100u64
+                    assert negative_events == 50u64
+                    assert total_events == 150u64
+                    assert capture_metrics_test_close(rate_hz, 150.0f64)
+                }
+                _ => assert false,
+            }
+            assert report.state_label() == "Measured"
+            assert report.window_label() == "1000 ms"
+            assert report.span_label() == "1000.0 ms"
+            assert report.on_label() == "100"
+            assert report.off_label() == "50"
+            assert report.total_label() == "150"
+            assert report.state.rate_label() == "150.0 Hz"
+            assert report.state.on_label() == "100"
+            assert report.state.off_label() == "50"
+            assert report.state.total_label() == "150"
+            assert report.state.span_label() == "1000.0 ms"
+            assert report.sparkline.len() == CAPTURE_SPARKLINE_BINS
+            assert report.sparkline_total() == 150u64
+            assert report.sparkline_label() == "16 bins · 150 events"
+            let plot = report.sparkline_plot()
+            assert plot.kind is PlotKind.Sparkline
+            assert plot.state is PlotState.Ready
+            assert plot.provenance is PlotProvenance.Live
+            assert plot.series.len() == 1u64
+            assert plot.legends.len() == 1u64
+            match plot.series.get_view(0u64) {
+                .Some(series) => {
+                    assert series.samples.len() == CAPTURE_SPARKLINE_BINS
+                    assert series.label == "Activity per bin"
+                }
+                .None => assert false,
+            }
+        }
+        .Err(_) => assert false,
+    }
+    let second = capture_metrics_observe(mut model, CaptureMetricsDiagnostics.Measured {
+        sample: capture_metrics_test_sample(2_000_000u64, 160u64, 70u64)
+    })
+    match second {
+        .Ok(report) => {
+            assert report.state.rate_label() == "80.0 Hz"
+            assert report.state.total_label() == "80"
+            assert report.state.on_label() == "60"
+            assert report.state.off_label() == "20"
+            assert report.state.span_label() == "1000.0 ms"
+            assert report.sparkline_total() == 80u64
+        }
+        .Err(_) => assert false,
+    }
+    let sparse = capture_metrics_observe(mut model, CaptureMetricsDiagnostics.Measured {
+        sample: capture_metrics_test_sample(3_500_000u64, 200u64, 90u64)
+    })
+    match sparse {
+        .Ok(report) => {
+            match report.state.rate_hz() {
+                .Some(rate) => assert capture_metrics_test_close(rate, 40.0f64)
+                .None => assert false,
+            }
+            assert report.state.rate_label() == "40.0 Hz"
+            assert report.state.total_label() == "60"
+            assert report.state.span_label() == "1500.0 ms"
+            assert report.sparkline_total() == 60u64
+        }
+        .Err(_) => assert false,
+    }
+    let zero_delta = capture_metrics_observe(mut model, CaptureMetricsDiagnostics.Measured {
+        sample: capture_metrics_test_sample(4_500_000u64, 200u64, 90u64)
+    })
+    match zero_delta {
+        .Ok(report) => {
+            assert report.state is CaptureMetricsState.Empty { window_ms: 1_000u64, actual_span_us: 1_000_000u64 }
+            assert report.state.rate_label() == "No events"
+            assert report.state.total_label() == "0"
+            assert report.sparkline.len() == 0u64
+            assert report.sparkline_plot().state is PlotState.Empty
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "capture metrics rejects regressed diagnostics and resets after unavailable" {
+    let .Ok(model) = CaptureMetricsModel.new(500u64, PlotProvenance.Synthetic) else { assert false; return }
+    let _ = capture_metrics_observe(mut model, CaptureMetricsDiagnostics.Measured {
+        sample: capture_metrics_test_sample(1_000u64, 5u64, 2u64)
+    })
+    let _ = capture_metrics_observe(mut model, CaptureMetricsDiagnostics.Measured {
+        sample: capture_metrics_test_sample(600_000u64, 20u64, 8u64)
+    })
+    let clock_error = capture_metrics_observe(mut model, CaptureMetricsDiagnostics.Measured {
+        sample: capture_metrics_test_sample(500_000u64, 21u64, 8u64)
+    })
+    assert clock_error is .Err(CaptureMetricsError.ClockRegressed {
+        previous_us: 600_000u64
+        current_us: 500_000u64
+    })
+    let counter_error = capture_metrics_observe(mut model, CaptureMetricsDiagnostics.Measured {
+        sample: capture_metrics_test_sample(700_000u64, 19u64, 8u64)
+    })
+    assert counter_error is .Err(CaptureMetricsError.CounterRegressed {
+        previous: 20u64
+        current: 19u64
+    })
+    let negative_error = capture_metrics_observe(mut model, CaptureMetricsDiagnostics.Measured {
+        sample: capture_metrics_test_sample(700_000u64, 20u64, 7u64)
+    })
+    assert negative_error is .Err(CaptureMetricsError.CounterRegressed {
+        previous: 8u64
+        current: 7u64
+    })
+    let state_before = model.state
+    assert state_before is CaptureMetricsState.Measured { .. }
+    let reset = capture_metrics_observe(mut model, CaptureMetricsDiagnostics.Unknown)
+    match reset {
+        .Ok(report) => {
+            assert report.state is CaptureMetricsState.Unknown
+            assert report.sample_count == 0u64
+            assert report.sparkline.len() == 0u64
+        }
+        .Err(_) => assert false,
+    }
+    let after_reset = capture_metrics_observe(mut model, CaptureMetricsDiagnostics.Measured {
+        sample: capture_metrics_test_sample(900_000u64, 50u64, 30u64)
+    })
+    match after_reset {
+        .Ok(report) => {
+            assert report.sample_count == 1u64
+            assert report.state is CaptureMetricsState.Unknown
+            assert report.sparkline.len() == 0u64
+        }
+        .Err(_) => assert false,
+    }
+    let .Ok(provenance_model) = CaptureMetricsModel.new(CAPTURE_METRICS_DEFAULT_WINDOW_MS, PlotProvenance.Replay) else { assert false; return }
+    let empty_report = provenance_model.report()
+    assert empty_report.provenance is PlotProvenance.Replay
+    assert empty_report.accessibility_summary().contains("Replay")
+}
+
+test "piezo contact graph fixture computes quantile bands median onset ticks and plot" {
+    let data = piezo_test_fixture_data()
+    assert data.availability is PiezoGraphAvailability.Ready
+    assert data.provenance is PlotProvenance.Replay
+    assert data.samples.len() == 9u64
+    assert data.onsets.len() == 1u64
+    let .Some(bands) = data.bands else { assert false; return }
+    assert capture_metrics_test_close(bands.min_counts, 10.0f64)
+    assert capture_metrics_test_close(bands.p10_counts, 10.0f64)
+    assert capture_metrics_test_close(bands.p25_counts, 20.0f64)
+    assert capture_metrics_test_close(bands.median_counts, 30.0f64)
+    assert capture_metrics_test_close(bands.p75_counts, 100.0f64)
+    assert capture_metrics_test_close(bands.p90_counts, 160.0f64)
+    assert capture_metrics_test_close(bands.max_counts, 160.0f64)
+    match data.onsets.get_cloned(0u64) {
+        .Some(onset) => {
+            assert onset.timestamp_us == 3_000u64
+            assert capture_metrics_test_close(onset.counts, 100.0f64)
+        }
+        .None => assert false,
+    }
+    assert data.bounds() == .Some(PiezoTimeRange { start_us: 0u64, end_us: 8_000u64 })
+    assert data.availability_label() == "Ready"
+    assert data.provenance_label() == "Replay"
+    assert data.quantile_summary().contains("Median 30.0 count")
+    assert data.quantile_summary().contains("P90 160.0 count")
+    assert data.onset_summary() == "1 onset"
+    let plot = piezo_contact_graph_data_plot(data)
+    assert plot.kind is PlotKind.PiezoContact
+    assert plot.state is PlotState.Ready
+    assert plot.provenance is PlotProvenance.Replay
+    assert plot.series.len() == 1u64
+    assert plot.bands.len() == 3u64
+    assert plot.markers.len() == 4u64
+    assert plot.legends.len() == 8u64
+    match plot.bands.get_view(0u64) {
+        .Some(band) => {
+            assert band.label == "Min-Max"
+            assert band.kind is PlotBandKind.Quantile
+            assert capture_metrics_test_close(band.range.min, 10.0f64)
+            assert capture_metrics_test_close(band.range.max, 160.0f64)
+        }
+        .None => assert false,
+    }
+    match plot.markers.get_view(0u64) {
+        .Some(marker) => {
+            assert marker.label == "Median"
+            assert marker.kind is PlotMarkerKind.Median
+            assert marker.axis is PlotAxisId.Y
+            assert capture_metrics_test_close(marker.value, 30.0f64)
+        }
+        .None => assert false,
+    }
+    match plot.markers.get_view(3u64) {
+        .Some(marker) => {
+            assert marker.label == "Onset"
+            assert marker.kind is PlotMarkerKind.Onset
+            assert marker.axis is PlotAxisId.X
+            assert capture_metrics_test_close(marker.value, 3.0f64)
+        }
+        .None => assert false,
+    }
+    match plot.series.get_view(0u64) {
+        .Some(series) => {
+            assert series.label == "Contact signal"
+            assert series.samples.len() == 9u64
+        }
+        .None => assert false,
+    }
+    let valid = try {
+        plot.validate()?
+        true
+    } catch {
+        _ => false
+    }
+    assert valid
+}
+
+test "piezo contact graph data rejects invalid samples and preserves availability states" {
+    let unknown = PiezoContactGraphData.unknown()
+    assert unknown.availability is PiezoGraphAvailability.Unknown
+    assert unknown.availability_label() == "Unknown"
+    assert unknown.quantile_summary() == "Unknown"
+    assert unknown.onset_summary() == "Unknown"
+    assert unknown.bounds() is .None
+    assert piezo_contact_graph_data_plot(unknown).state is PlotState.Unknown
+    let unavailable = PiezoContactGraphData.unavailable(PlotProvenance.Live)
+    assert unavailable.availability_label() == "Unavailable"
+    assert unavailable.quantile_summary() == "Unavailable"
+    assert unavailable.onset_summary() == "Unavailable"
+    assert piezo_contact_graph_data_plot(unavailable).state is PlotState.Unavailable
+    let empty = PiezoContactGraphData.empty(PlotProvenance.Synthetic)
+    assert empty.availability_label() == "Empty"
+    assert empty.quantile_summary() == "No piezo samples"
+    assert empty.onset_summary() == "No onsets"
+    assert piezo_contact_graph_data_plot(empty).state is PlotState.Empty
+    let empty_constructed = piezo_contact_graph_data(Vec.new<PiezoContactSample>(), PlotProvenance.Live)
+    match empty_constructed {
+        .Ok(data) => {
+            assert data.availability is PiezoGraphAvailability.Empty
+            assert data.provenance is PlotProvenance.Live
+            assert data.samples.len() == 0u64
+            assert data.onsets.len() == 0u64
+            assert data.bands is .None
+        }
+        .Err(_) => assert false,
+    }
+    let nan_samples: Vec<PiezoContactSample> = [
+        PiezoContactSample { timestamp_us: 0u64, counts: 1.0f64 },
+        PiezoContactSample { timestamp_us: 1_000u64, counts: std.f64.NAN },
+    ]
+    let nan_error = piezo_contact_graph_data(nan_samples, PlotProvenance.Live)
+    assert nan_error is .Err(PiezoGraphError.NonFiniteCounts { index: 1u64 })
+    let regressed: Vec<PiezoContactSample> = [
+        PiezoContactSample { timestamp_us: 2_000u64, counts: 1.0f64 },
+        PiezoContactSample { timestamp_us: 1_000u64, counts: 2.0f64 },
+    ]
+    let regress_error = piezo_contact_graph_data(regressed, PlotProvenance.Live)
+    assert regress_error is .Err(PiezoGraphError.TimestampRegressed {
+        index: 1u64
+        previous_us: 2_000u64
+        current_us: 1_000u64
+    })
+    let too_many: Vec<PiezoContactSample> = []
+    let index: u64 = 0u64
+    while index <= PIEZO_GRAPH_MAX_SAMPLES {
+        too_many.push(PiezoContactSample { timestamp_us: index * 1_000u64, counts: index.to_f64() })
+        index += 1u64
+    }
+    let limit_error = piezo_contact_graph_data(too_many, PlotProvenance.Live)
+    match limit_error {
+        .Err(PiezoGraphError.SampleLimitExceeded { count, limit }) => {
+            assert count == PIEZO_GRAPH_MAX_SAMPLES + 1u64
+            assert limit == PIEZO_GRAPH_MAX_SAMPLES
+        }
+        _ => assert false,
+    }
+    let flat_samples: Vec<PiezoContactSample> = [
+        PiezoContactSample { timestamp_us: 0u64, counts: 42.0f64 },
+        PiezoContactSample { timestamp_us: 1_000u64, counts: 42.0f64 },
+        PiezoContactSample { timestamp_us: 2_000u64, counts: 42.0f64 },
+        PiezoContactSample { timestamp_us: 3_000u64, counts: 42.0f64 },
+    ]
+    let flat = try {
+        piezo_contact_graph_data(flat_samples, PlotProvenance.Synthetic)?
+    } catch {
+        _ => { assert false; PiezoContactGraphData.unknown() }
+    }
+    let .Some(flat_bands) = flat.bands else { assert false; return }
+    assert capture_metrics_test_close(flat_bands.median_counts, 42.0f64)
+    assert flat.onsets.len() == 0u64
+    assert flat.onset_summary() == "No onsets"
+    assert flat.quantile_summary().contains("Min 42.0")
+    assert piezo_contact_graph_data_plot(flat).bands.len() == 0u64
+}
+
+test "piezo contact graph hover selection zoom pan and reset behave truthfully" {
+    let graph = piezo_test_graph()
+    assert graph.availability_label() == "Ready"
+    assert graph.provenance_label() == "Replay"
+    assert graph.freeze_label() == "Live"
+    assert graph.window_label().contains("Full range")
+    assert graph.quantile_summary().contains("Median 30.0")
+    assert graph.onset_summary() == "1 onset"
+    assert graph.hover_label() == "Hover a sample"
+    assert graph.accessible_label().contains("Piezo contact graph")
+    assert graph.accessible_label().contains("Replay")
+    let hover = piezo_graph_update(mut graph, PiezoGraphMsg.HoverAt { fraction: 0.5f32 })
+    assert hover is .Ok(PiezoGraphEffect.HoverChanged)
+    match graph.hover {
+        PiezoGraphHover.Readout { timestamp_us, counts, in_selection } => {
+            assert timestamp_us == 4_000u64
+            assert capture_metrics_test_close(counts, 160.0f64)
+            assert !in_selection
+        }
+        _ => assert false,
+    }
+    assert graph.hover_label() == "4.000 ms · 160.0 count"
+    let selected = piezo_graph_update(mut graph, PiezoGraphMsg.SelectRange {
+        start_fraction: 0.25f32
+        end_fraction: 0.75f32
+    })
+    match selected {
+        .Ok(PiezoGraphEffect.SelectionChanged { range }) => {
+            assert range.start_us == 2_000u64
+            assert range.end_us == 6_000u64
+        }
+        _ => assert false,
+    }
+    assert graph.selection_label() == "Selection 2.000 ms to 6.000 ms"
+    let hover_inside = piezo_graph_update(mut graph, PiezoGraphMsg.HoverAt { fraction: 0.5f32 })
+    assert hover_inside is .Ok(PiezoGraphEffect.HoverChanged)
+    match graph.hover {
+        PiezoGraphHover.Readout { in_selection, .. } => assert in_selection,
+        _ => assert false,
+    }
+    assert graph.hover_label().contains("selected")
+    let bad_fraction = piezo_graph_update(mut graph, PiezoGraphMsg.HoverAt { fraction: std.f32.NAN })
+    assert bad_fraction is .Err(PiezoGraphError.InvalidFraction { .. })
+    let invalid_selection = piezo_graph_update(mut graph, PiezoGraphMsg.SelectRange {
+        start_fraction: 0.5f32
+        end_fraction: 0.5f32
+    })
+    assert invalid_selection is .Err(PiezoGraphError.InvalidSelection { .. })
+    let tiny_selection = piezo_graph_update(mut graph, PiezoGraphMsg.SelectRange {
+        start_fraction: 0.5f32
+        end_fraction: 0.5001f32
+    })
+    assert tiny_selection is .Err(PiezoGraphError.SelectionTooSmall { .. })
+    let zoom_in = piezo_graph_update(mut graph, PiezoGraphMsg.ZoomIn)
+    assert zoom_in is .Ok(PiezoGraphEffect.WindowChanged)
+    match graph.window {
+        PiezoGraphWindow.Ready { data_start_us, data_end_us, view_start_us, view_end_us } => {
+            assert data_start_us == 0u64 && data_end_us == 8_000u64
+            assert view_start_us < view_end_us
+            assert view_end_us - view_start_us < 8_000u64
+            assert view_start_us >= 0u64 && view_end_us <= 8_000u64
+        }
+        PiezoGraphWindow.NoData => assert false,
+    }
+    assert graph.hover is PiezoGraphHover.None
+    let zoom_out = piezo_graph_update(mut graph, PiezoGraphMsg.ZoomOut)
+    assert zoom_out is .Ok(PiezoGraphEffect.WindowChanged)
+    match graph.window {
+        PiezoGraphWindow.Ready { data_start_us, data_end_us, view_start_us, view_end_us } => {
+            assert data_start_us == 0u64
+            assert data_end_us == 8_000u64
+            assert view_start_us == 0u64
+            assert view_end_us == 8_000u64
+        }
+        PiezoGraphWindow.NoData => assert false,
+    }
+    let pan_full = piezo_graph_update(mut graph, PiezoGraphMsg.Pan { delta_fraction: 0.5f32 })
+    assert pan_full is .Ok(PiezoGraphEffect.None)
+    let _ = piezo_graph_update(mut graph, PiezoGraphMsg.ZoomIn)
+    let _ = piezo_graph_update(mut graph, PiezoGraphMsg.ZoomIn)
+    let before_pan = graph.window
+    let pan_right = piezo_graph_update(mut graph, PiezoGraphMsg.Pan { delta_fraction: 0.5f32 })
+    assert pan_right is .Ok(PiezoGraphEffect.WindowChanged)
+    match (before_pan, graph.window) {
+        (
+            PiezoGraphWindow.Ready { view_start_us: old_start, view_end_us: old_end, .. },
+            PiezoGraphWindow.Ready { view_start_us: new_start, view_end_us: new_end, .. },
+        ) => {
+            assert new_start > old_start
+            assert new_end > old_end
+            assert new_end <= 8_000u64
+            assert new_end - new_start == old_end - old_start
+        }
+        _ => assert false,
+    }
+    let pan_left = piezo_graph_update(mut graph, PiezoGraphMsg.Pan { delta_fraction: -0.5f32 })
+    assert pan_left is .Ok(PiezoGraphEffect.WindowChanged)
+    let bad_pan = piezo_graph_update(mut graph, PiezoGraphMsg.Pan { delta_fraction: std.f32.INFINITY })
+    assert bad_pan is .Err(PiezoGraphError.InvalidFraction { .. })
+    let reset = piezo_graph_update(mut graph, PiezoGraphMsg.DoubleClickReset)
+    assert reset is .Ok(PiezoGraphEffect.WindowChanged)
+    match graph.window {
+        PiezoGraphWindow.Ready { data_start_us, data_end_us, view_start_us, view_end_us } => {
+            assert data_start_us == 0u64
+            assert data_end_us == 8_000u64
+            assert view_start_us == 0u64
+            assert view_end_us == 8_000u64
+        }
+        PiezoGraphWindow.NoData => assert false,
+    }
+    assert graph.selection is PiezoGraphSelection.None
+    assert graph.hover is PiezoGraphHover.None
+}
+
+test "piezo contact graph freeze holds display and keyboard controls cover every key" {
+    let graph = piezo_test_graph()
+    let frozen = piezo_graph_update(mut graph, PiezoGraphMsg.ToggleFreeze)
+    assert frozen is .Ok(PiezoGraphEffect.FreezeChanged { frozen: true })
+    assert graph.freeze_label() == "Frozen"
+    assert graph.is_frozen()
+    let changed_samples: Vec<PiezoContactSample> = [
+        PiezoContactSample { timestamp_us: 0u64, counts: 500.0f64 },
+        PiezoContactSample { timestamp_us: 4_000u64, counts: 900.0f64 },
+    ]
+    let changed = try {
+        piezo_contact_graph_data(changed_samples, PlotProvenance.Live)?
+    } catch {
+        _ => { assert false; PiezoContactGraphData.unknown() }
+    }
+    let held = piezo_graph_update(mut graph, PiezoGraphMsg.Observe { data: changed.clone() })
+    assert held is .Ok(PiezoGraphEffect.FrozenHeld)
+    assert graph.data.samples.len() == 9u64
+    assert graph.provenance_label() == "Replay"
+    let held_unavailable = piezo_graph_update(mut graph, PiezoGraphMsg.SetUnavailable)
+    assert held_unavailable is .Ok(PiezoGraphEffect.FrozenHeld)
+    assert graph.availability_label() == "Ready"
+    let hover_frozen = piezo_graph_update(mut graph, PiezoGraphMsg.HoverAt { fraction: 0.5f32 })
+    assert hover_frozen is .Ok(PiezoGraphEffect.HoverChanged)
+    let unfrozen = piezo_graph_update(mut graph, PiezoGraphMsg.Key(PiezoGraphKey.ToggleFreeze))
+    assert unfrozen is .Ok(PiezoGraphEffect.FreezeChanged { frozen: false })
+    assert graph.freeze_label() == "Live"
+    let live_observe = piezo_graph_update(mut graph, PiezoGraphMsg.Observe { data: changed })
+    assert live_observe is .Ok(PiezoGraphEffect.DataUpdated)
+    assert graph.data.samples.len() == 2u64
+    assert graph.provenance_label() == "Live"
+    match graph.window {
+        PiezoGraphWindow.Ready { data_start_us, data_end_us, view_start_us, view_end_us } => {
+            assert data_start_us == 0u64
+            assert data_end_us == 4_000u64
+            assert view_start_us == 0u64
+            assert view_end_us == 4_000u64
+        }
+        PiezoGraphWindow.NoData => assert false,
+    }
+    let _ = piezo_graph_update(mut graph, PiezoGraphMsg.ZoomIn)
+    let _ = piezo_graph_update(mut graph, PiezoGraphMsg.SelectRange { start_fraction: 0.25f32, end_fraction: 0.75f32 })
+    let _ = piezo_graph_update(mut graph, PiezoGraphMsg.HoverAt { fraction: 0.5f32 })
+    let cleared = piezo_graph_update(mut graph, PiezoGraphMsg.Key(PiezoGraphKey.ClearSelection))
+    assert cleared is .Ok(PiezoGraphEffect.SelectionCleared)
+    assert graph.selection is PiezoGraphSelection.None
+    let _ = piezo_graph_update(mut graph, PiezoGraphMsg.SelectRange { start_fraction: 0.25f32, end_fraction: 0.75f32 })
+    let _ = piezo_graph_update(mut graph, PiezoGraphMsg.HoverAt { fraction: 0.5f32 })
+    let _ = piezo_graph_update(mut graph, PiezoGraphMsg.Key(PiezoGraphKey.ToggleFreeze))
+    let cancelled = piezo_graph_update(mut graph, PiezoGraphMsg.Key(PiezoGraphKey.Cancel))
+    assert cancelled is .Ok(PiezoGraphEffect.InteractionCleared)
+    assert graph.selection is PiezoGraphSelection.None
+    assert graph.hover is PiezoGraphHover.None
+    assert graph.freeze is PiezoGraphFreeze.Live
+    let reset_key = piezo_graph_update(mut graph, PiezoGraphMsg.Key(PiezoGraphKey.Reset))
+    assert reset_key is .Ok(PiezoGraphEffect.WindowChanged)
+    let zoom_key = piezo_graph_update(mut graph, PiezoGraphMsg.Key(PiezoGraphKey.ZoomIn))
+    assert zoom_key is .Ok(PiezoGraphEffect.WindowChanged)
+    let zoom_out_key = piezo_graph_update(mut graph, PiezoGraphMsg.Key(PiezoGraphKey.ZoomOut))
+    assert zoom_out_key is .Ok(PiezoGraphEffect.WindowChanged)
+    let _ = piezo_graph_update(mut graph, PiezoGraphMsg.ZoomIn)
+    let pan_left_key = piezo_graph_update(mut graph, PiezoGraphMsg.Key(PiezoGraphKey.PanLeft))
+    assert pan_left_key is .Ok(PiezoGraphEffect.WindowChanged)
+    let pan_right_key = piezo_graph_update(mut graph, PiezoGraphMsg.Key(PiezoGraphKey.PanRight))
+    assert pan_right_key is .Ok(PiezoGraphEffect.WindowChanged)
+    for key in [
+        PiezoGraphKey.ZoomIn,
+        PiezoGraphKey.ZoomOut,
+        PiezoGraphKey.PanLeft,
+        PiezoGraphKey.PanRight,
+        PiezoGraphKey.Reset,
+        PiezoGraphKey.ClearSelection,
+        PiezoGraphKey.ToggleFreeze,
+        PiezoGraphKey.Cancel,
+    ] {
+        assert key.label().len() > 0u64
+    }
+}
+
+test "piezo contact graph unavailable and empty states never fabricate numeric readouts" {
+    let graph = PiezoContactGraph.new()
+    assert graph.availability_label() == "Unknown"
+    assert graph.window_label() == "No data"
+    assert graph.quantile_summary() == "Unknown"
+    assert graph.onset_summary() == "Unknown"
+    assert graph.selection_label() == "No selection"
+    assert graph.hover_label() == "Hover a sample"
+    assert graph.accessible_label().contains("data Unknown")
+    assert graph.descriptor().plot.state is PlotState.Unknown
+    let hover_unknown = piezo_graph_update(mut graph, PiezoGraphMsg.HoverAt { fraction: 0.5f32 })
+    assert hover_unknown is .Ok(PiezoGraphEffect.HoverChanged)
+    assert graph.hover is PiezoGraphHover.Unknown
+    assert graph.hover_label() == "Hover readout Unknown"
+    let no_signal = piezo_graph_update(mut graph, PiezoGraphMsg.SelectRange { start_fraction: 0.1f32, end_fraction: 0.9f32 })
+    assert no_signal is .Err(PiezoGraphError.UnknownData)
+    let empty_data = PiezoContactGraphData.empty(PlotProvenance.Replay)
+    let observed_empty = piezo_graph_update(mut graph, PiezoGraphMsg.Observe { data: empty_data })
+    assert observed_empty is .Ok(PiezoGraphEffect.DataUpdated)
+    assert graph.availability_label() == "Empty"
+    assert graph.window_label() == "No data"
+    assert graph.quantile_summary() == "No piezo samples"
+    assert graph.onset_summary() == "No onsets"
+    assert graph.accessible_label().contains("no piezo samples")
+    assert graph.descriptor().plot.state is PlotState.Empty
+    let hover_empty = piezo_graph_update(mut graph, PiezoGraphMsg.HoverAt { fraction: 0.5f32 })
+    assert hover_empty is .Ok(PiezoGraphEffect.HoverChanged)
+    assert graph.hover is PiezoGraphHover.Empty
+    assert graph.hover_label() == "No piezo sample"
+    let empty_selection = piezo_graph_update(mut graph, PiezoGraphMsg.SelectRange { start_fraction: 0.1f32, end_fraction: 0.9f32 })
+    assert empty_selection is .Err(PiezoGraphError.EmptyData)
+    let unavailable = PiezoContactGraphData.unavailable(PlotProvenance.Live)
+    let observed_unavailable = piezo_graph_update(mut graph, PiezoGraphMsg.Observe { data: unavailable })
+    assert observed_unavailable is .Ok(PiezoGraphEffect.DataUpdated)
+    assert graph.availability_label() == "Unavailable"
+    assert graph.accessible_label().contains("unavailable")
+    assert graph.descriptor().plot.state is PlotState.Unavailable
+    let hover_unavailable = piezo_graph_update(mut graph, PiezoGraphMsg.HoverAt { fraction: 0.5f32 })
+    assert hover_unavailable is .Ok(PiezoGraphEffect.HoverChanged)
+    assert graph.hover is PiezoGraphHover.Unavailable
+    let cleared = piezo_graph_update(mut graph, PiezoGraphMsg.SetUnavailable)
+    assert cleared is .Ok(PiezoGraphEffect.DataCleared)
+    assert graph.availability_label() == "Unavailable"
+    assert graph.descriptor().plot.state is PlotState.Unavailable
+    let hover_leave = piezo_graph_update(mut graph, PiezoGraphMsg.HoverLeave)
+    assert hover_leave is .Ok(PiezoGraphEffect.None)
+    assert graph.hover is PiezoGraphHover.None
+    for error in [
+        PiezoGraphError.NoGraphData,
+        PiezoGraphError.UnknownData,
+        PiezoGraphError.UnavailableData,
+        PiezoGraphError.EmptyData,
+        PiezoGraphError.InvalidWindow,
+    ] {
+        assert error.message().len() > 0u64
+    }
+}
