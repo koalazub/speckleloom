@@ -1,0 +1,938 @@
+namespace prophesee_capture
+
+@derive(Copy, Eq)
+enum A11ySceneMsg {
+    Activate
+}
+
+@derive(Copy)
+struct A11ySceneApp {
+    dialog_open: bool = false
+}
+
+priv fn a11y_scene_draw(s: A11ySceneApp, mut v: ui.View<A11ySceneMsg>) {
+    let rem: f32 = 14.0
+    let theme = ui.Theme.dark()
+    let panel_style = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(rem * PANE_PAD_REM) })
+    let text_style = v.style(ui.Style {
+        color: .Some(theme.text)
+        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_MEDIUM)
+        pad: ui.Insets.all(rem * CONTROL_PAD_Y_REM)
+    })
+    let button_style = v.style(ui.Style {
+        bg: .Some(theme.surface)
+        color: .Some(theme.text)
+        border_w: rem * BORDER_WIDTH_REM
+        border: .Some(theme.border)
+        pad: ui.Insets.xy(rem * CONTROL_PAD_X_REM, rem * CONTROL_PAD_Y_REM)
+        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_MEDIUM)
+    })
+    v.col("a11y-root", ui.Box { w: .Fixed { pt: rem * 40.0 }, h: .Fixed { pt: rem * 30.0 }, style: panel_style, gap: rem * PANE_GAP_REM }, |mut v| {
+        v.text_box("a11y-title", "Prophesee Capture", .Fill, .Hug, text_style)
+        apply_annotation(mut v, accessible_annotation(A11yRole.Heading, "Prophesee Capture").with_heading(.Level1))
+        v.button_box("a11y-disarm", "Disarm Shaker", .Fill, .Fixed { pt: hit_target_min_height(rem) }, button_style, A11ySceneMsg.Activate)
+        apply_annotation(mut v, accessible_annotation(A11yRole.Button, "Disarm Shaker").with_description("Turn the shaker output off"))
+        v.button_box("a11y-theme", "Light theme", .Fill, .Fixed { pt: hit_target_min_height(rem) }, button_style, A11ySceneMsg.Activate)
+        apply_annotation(mut v, accessible_annotation(A11yRole.Switch, "Light theme").with_checked(CheckedState.Checked))
+        register_view_shortcut(
+            mut v,
+            ShortcutBinding {
+                action: ShortcutAction.DismissOverlay
+                key: A11yKey.Escape
+                modifiers: ShortcutModifiers {}
+                context: ShortcutContext.Global
+            },
+            A11ySceneMsg.Activate,
+        )
+        if s.dialog_open {
+            v.col("a11y-dialog", ui.Box { w: .Fixed { pt: rem * 20.0 }, h: .Hug, style: panel_style, gap: rem * PANE_GAP_REM }, |mut v| {
+                apply_annotation(mut v, accessible_annotation(A11yRole.Dialog, "Notice").with_description("Actionable notice"))
+                v.text_box("a11y-dialog-text", "Notice", .Fill, .Hug, text_style)
+            })
+        }
+    })
+}
+
+priv fn a11y_scene_on(
+    mut s: A11ySceneApp,
+    move msg: A11ySceneMsg,
+    move cmds: ui.Cmds<A11ySceneMsg>,
+) -> ui.Cmds<A11ySceneMsg> {
+    match msg {
+        A11ySceneMsg.Activate => s.dialog_open = !s.dialog_open
+    }
+    cmds
+}
+
+priv fn a11y_test_enqueue(
+    mut queue: LiveAnnouncementQueue,
+    text: str,
+    priority: AnnouncementPriority,
+    dismiss_on_escape: bool,
+    return_focus: ui.Id,
+) -> Result<AnnouncementAdmission, AnnouncementError> {
+    queue.enqueue(text, priority, dismiss_on_escape, return_focus)
+}
+
+priv fn a11y_test_first_focusable() -> ui.Id {
+    ui.key("tab-events")
+}
+
+priv fn a11y_test_roving_items() -> Vec<RovingItem> {
+    let items: Vec<RovingItem> = [
+        RovingItem.focusable(ui.key("tab-events"), "Events"),
+        RovingItem.disabled(ui.key("tab-split"), "Split", DisabledReason.NoPreviewFrame),
+        RovingItem.hidden(ui.key("tab-hidden"), "Hidden"),
+        RovingItem.focusable(ui.key("tab-contact"), "Contact"),
+        RovingItem.focusable(ui.key("tab-needle"), "Needle"),
+    ]
+    items
+}
+
+test "a11y roles cover pkg ui semantic roles and name requirements" {
+    let roles: [A11yRole; 12] = [
+        A11yRole.Group,
+        A11yRole.Grid,
+        A11yRole.ScrollView,
+        A11yRole.List,
+        A11yRole.ListItem,
+        A11yRole.Heading,
+        A11yRole.Label,
+        A11yRole.Button,
+        A11yRole.TextField,
+        A11yRole.Switch,
+        A11yRole.Dialog,
+        A11yRole.Embed,
+    ]
+    let labels: Vec<str> = []
+    for role in roles {
+        assert role.ui_role().raw() < 12u8
+        assert role.label().len() > 0u64
+        assert !labels.contains(role.label().clone())
+        labels.push(role.label().clone())
+    }
+    assert labels.len() == 12u64
+    assert A11yRole.Group.ui_role() == ui.engine.Role.Group
+    assert A11yRole.Grid.ui_role() == ui.engine.Role.Grid
+    assert A11yRole.ScrollView.ui_role() == ui.engine.Role.ScrollView
+    assert A11yRole.List.ui_role() == ui.engine.Role.List
+    assert A11yRole.ListItem.ui_role() == ui.engine.Role.ListItem
+    assert A11yRole.Heading.ui_role() == ui.engine.Role.Heading
+    assert A11yRole.Label.ui_role() == ui.engine.Role.Label
+    assert A11yRole.Button.ui_role() == ui.engine.Role.Button
+    assert A11yRole.TextField.ui_role() == ui.engine.Role.TextField
+    assert A11yRole.Switch.ui_role() == ui.engine.Role.Switch
+    assert A11yRole.Dialog.ui_role() == ui.engine.Role.Dialog
+    assert A11yRole.Embed.ui_role() == ui.engine.Role.Embed
+    assert A11yRole.Button.requires_name()
+    assert A11yRole.TextField.requires_name()
+    assert A11yRole.Switch.requires_name()
+    assert A11yRole.Dialog.requires_name()
+    assert A11yRole.Heading.requires_name()
+    assert A11yRole.Embed.requires_name()
+    assert !A11yRole.Group.requires_name()
+    assert !A11yRole.Label.requires_name()
+    assert A11yRole.Heading.requires_parent_integration()
+    assert A11yRole.TextField.requires_parent_integration()
+    assert A11yRole.List.requires_parent_integration()
+    assert !A11yRole.Button.requires_parent_integration()
+    assert !A11yRole.Switch.requires_parent_integration()
+    assert !A11yRole.Dialog.requires_parent_integration()
+    assert !A11yRole.Label.requires_parent_integration()
+}
+
+test "accessible names descriptions and disabled reasons stay typed and truthful" {
+    let explicit = match accessible_name("  Disarm Shaker ", "Shake", "Turn off output") {
+        .Some(name) => name,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert explicit.text == "Disarm Shaker"
+    assert explicit.source is .ExplicitLabel
+    let visible = match accessible_name("   ", " Start Recording ", "fallback") {
+        .Some(name) => name,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert visible.text == "Start Recording"
+    assert visible.source is .VisibleLabel
+    let fallback = match accessible_name("", "", "Additional detail") {
+        .Some(name) => name,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert fallback.text == "Additional detail"
+    assert fallback.source is .DescriptionFallback
+    assert accessible_name(" ", " ", " ") is .None
+    assert DisabledReason.RequiresNativeSupervisor.label() == "Unavailable: live supervisor integration is not connected"
+    assert DisabledReason.CameraUnavailable.label() == "Unavailable: camera is not connected"
+    assert DisabledReason.PiezoUnavailable.label() == "Unavailable: piezo sensor is not connected"
+    assert DisabledReason.WavegenUnavailable.label() == "Unavailable: waveform generator is not connected"
+    assert DisabledReason.ScopeUnavailable.label() == "Unavailable: oscilloscope is not connected"
+    assert DisabledReason.RecordingActive.label() == "Unavailable while recording is active"
+    assert DisabledReason.NoPreviewFrame.label() == "Unavailable: no preview frame is available"
+    assert DisabledReason.ReplayUnavailable.label() == "Unavailable: no replay recording is loaded"
+    assert DisabledReason.Busy.label() == "Unavailable while another operation completes"
+    assert DisabledReason.PermissionDenied.label() == "Unavailable: macOS permission is required"
+    assert FieldRequirement.Required.label() == "required"
+    assert FieldRequirement.Optional.label() == "optional"
+    assert FieldRequirement.NotApplicable.label() == "not_applicable"
+    assert FieldRequirement.Required.is_required()
+    assert !FieldRequirement.Optional.is_required()
+    assert Availability.Enabled.is_enabled()
+    assert Availability.Enabled.ui_flags() == 0u8
+    let disabled = Availability.Disabled { reason: DisabledReason.RecordingActive }
+    assert !disabled.is_enabled()
+    assert disabled.reason() == .Some(DisabledReason.RecordingActive)
+    assert disabled.ui_flags() == ui.DISABLED
+}
+
+test "annotation states map to ui flags values and validation issues" {
+    let heading = accessible_annotation(A11yRole.Heading, "Recording").with_heading(.Level1)
+    std.test.expect(
+        annotation_snapshot(heading),
+        "role=heading;name=Recording;source=explicit;desc=;value=;heading=h1;req=not_applicable;flags=0;states=;issues=",
+    )
+    let button = accessible_annotation(A11yRole.Button, "Start Recording")
+        .with_description("Start raw acquisition")
+        .disabled(.RequiresNativeSupervisor)
+    std.test.expect(
+        annotation_snapshot(button),
+        "role=button;name=Start Recording;source=explicit;desc=Start raw acquisition;value=;heading=none;req=not_applicable;flags=8;states=Unavailable: live supervisor integration is not connected;issues=",
+    )
+    assert button.describe_value() == "Start raw acquisition; Unavailable: live supervisor integration is not connected"
+    assert button.state.ui_flags() == ui.DISABLED
+    assert button.state.disabled_reason() == .Some(DisabledReason.RequiresNativeSupervisor)
+    let combined = accessible_annotation(A11yRole.Button, "Preview and recording").with_state(A11yState {
+        selection: SelectionState.Selected,
+        expansion: ExpansionState.Expanded,
+        pressed: PressState.Pressed,
+        checked: CheckedState.Checked,
+        read_only: true,
+    })
+    assert combined.state.ui_flags() == 55u8
+    assert (combined.state.ui_flags() & ui.SELECTABLE) != 0u8
+    assert (combined.state.ui_flags() & ui.SELECTED) != 0u8
+    assert (combined.state.ui_flags() & ui.EXPANDED) != 0u8
+    assert (combined.state.ui_flags() & ui.CHECKED) != 0u8
+    assert (combined.state.ui_flags() & ui.READ_ONLY) != 0u8
+    assert (combined.state.ui_flags() & ui.DISABLED) == 0u8
+    std.test.expect(
+        annotation_snapshot(combined),
+        "role=button;name=Preview and recording;source=explicit;desc=;value=;heading=none;req=not_applicable;flags=55;states=selected,expanded,pressed,checked,read only;issues=",
+    )
+    assert combined.describe_value() == "pressed; read only"
+    assert SelectionState.NotSelectable.ui_flags() == 0u8
+    assert SelectionState.Unselected.ui_flags() == ui.SELECTABLE
+    assert SelectionState.Selected.ui_flags() == (ui.SELECTABLE | ui.SELECTED)
+    assert ExpansionState.Collapsed.ui_flags() == 0u8
+    assert CheckedState.Unchecked.ui_flags() == 0u8
+    assert CheckedState.Mixed.ui_flags() == 0u8
+    assert CheckedState.Mixed.label() == "mixed"
+    assert PressState.Released.label() == "not pressed"
+    let required = accessible_annotation(A11yRole.TextField, "Recording name")
+        .with_requirement(FieldRequirement.Required)
+        .with_value("trial-01")
+    std.test.expect(
+        annotation_snapshot(required),
+        "role=text field;name=Recording name;source=explicit;desc=;value=trial-01;heading=none;req=required;flags=0;states=;issues=",
+    )
+    assert required.describe_value() == "trial-01; required"
+    let optional = accessible_annotation(A11yRole.TextField, "Operator note").optional()
+    assert optional.requirement is .Optional
+    assert optional.describe_value() == "optional"
+    assert annotation_is_valid(optional)
+    let invalid_heading = A11yAnnotation.new(A11yRole.Heading, AccessibleName.explicit(""))
+    let heading_issues = validate_annotation(invalid_heading)
+    assert heading_issues.len() == 2u64
+    assert heading_issues.contains(A11yIssue.MissingName { role: A11yRole.Heading })
+    assert heading_issues.contains(A11yIssue.MissingHeadingLevel)
+    let bad_button = accessible_annotation(A11yRole.Button, "").required()
+    let button_issues = validate_annotation(bad_button)
+    assert button_issues.contains(A11yIssue.MissingName { role: A11yRole.Button })
+    assert button_issues.contains(A11yIssue.RequirementOnNonField { role: A11yRole.Button })
+    let mixed_switch = accessible_annotation(A11yRole.Switch, "Light theme").with_checked(CheckedState.Mixed)
+    assert validate_annotation(mixed_switch).contains(A11yIssue.MixedSwitchState)
+    let wrong_heading = A11yAnnotation.new(A11yRole.Button, AccessibleName.explicit("Plain"))
+    wrong_heading.heading_level = .Some(HeadingLevel.Level2)
+    assert validate_annotation(wrong_heading).contains(A11yIssue.UnexpectedHeadingLevel)
+    assert A11yIssue.MissingHeadingLevel.label() == "heading requires a level"
+    assert heading_level(1u8) is .Some(HeadingLevel.Level1)
+    assert heading_level(6u8) is .Some(HeadingLevel.Level6)
+    assert heading_level(0u8) is .None
+    assert heading_level(7u8) is .None
+    assert HeadingLevel.Level3.number() == 3u8
+    assert HeadingLevel.Level3.tag() == "h3"
+}
+
+test "heading hierarchy reports missing top level duplicates skips and empties" {
+    let valid: Vec<HeadingNode> = [
+        heading_node(HeadingLevel.Level1, "Prophesee Capture"),
+        heading_node(HeadingLevel.Level2, "Preview"),
+        heading_node(HeadingLevel.Level2, "Recording"),
+        heading_node(HeadingLevel.Level3, "Transport"),
+    ]
+    assert validate_heading_hierarchy(valid).is_empty()
+    let invalid: Vec<HeadingNode> = [
+        heading_node(HeadingLevel.Level2, "Broken"),
+        heading_node(HeadingLevel.Level1, "First"),
+        heading_node(HeadingLevel.Level1, "Again"),
+        heading_node(HeadingLevel.Level4, "Deep"),
+        heading_node(HeadingLevel.Level3, ""),
+    ]
+    let issues = validate_heading_hierarchy(invalid)
+    assert issues.len() == 4u64
+    let labels: Vec<str> = []
+    for issue in issues {
+        labels.push(issue.label())
+    }
+    std.test.expect(
+        std.text.join(labels, "\n"),
+        "heading 0: first heading must be h1\nheading 2: duplicate h1\nheading 3: skipped from h1 to h4\nheading 4: empty text",
+    )
+    let empty: Vec<HeadingNode> = []
+    assert validate_heading_hierarchy(empty).is_empty()
+}
+
+test "semantic tree snapshot pins roles names states and integration descriptors" {
+    let nodes: Vec<A11yAnnotation> = [
+        accessible_annotation(A11yRole.Heading, "Prophesee Capture").with_heading(.Level1),
+        accessible_annotation(A11yRole.Button, "Start Recording").disabled(.RecordingActive),
+        accessible_annotation(A11yRole.Switch, "Light theme").with_checked(CheckedState.Checked),
+        accessible_annotation(A11yRole.TextField, "Recording name").optional().with_value("trial-01"),
+        accessible_annotation(A11yRole.Dialog, "Details").with_description("Recording provenance"),
+    ]
+    std.test.expect(
+        semantic_tree_snapshot(nodes),
+        "role=heading;name=Prophesee Capture;source=explicit;desc=;value=;heading=h1;req=not_applicable;flags=0;states=;issues=\nrole=button;name=Start Recording;source=explicit;desc=;value=;heading=none;req=not_applicable;flags=8;states=Unavailable while recording is active;issues=\nrole=switch;name=Light theme;source=explicit;desc=;value=;heading=none;req=not_applicable;flags=1;states=checked;issues=\nrole=text field;name=Recording name;source=explicit;desc=;value=trial-01;heading=none;req=optional;flags=0;states=;issues=\nrole=dialog;name=Details;source=explicit;desc=Recording provenance;value=;heading=none;req=not_applicable;flags=0;states=;issues=",
+    )
+    let button = accessible_annotation(A11yRole.Button, "Fit preview").disabled(.NoPreviewFrame)
+    std.test.expect(
+        annotation_application_snapshot(button),
+        "role=button;flags=8;switch=no;checked=no;dialog=no;parent=no",
+    )
+    let switch = accessible_annotation(A11yRole.Switch, "Light theme").with_checked(CheckedState.Checked)
+    std.test.expect(
+        annotation_application_snapshot(switch),
+        "role=switch;flags=1;switch=yes;checked=yes;dialog=no;parent=no",
+    )
+    let dialog = accessible_annotation(A11yRole.Dialog, "Notice")
+    std.test.expect(
+        annotation_application_snapshot(dialog),
+        "role=dialog;flags=0;switch=no;checked=no;dialog=yes;parent=no",
+    )
+    let heading = accessible_annotation(A11yRole.Heading, "Recording").with_heading(.Level2)
+    std.test.expect(
+        annotation_application_snapshot(heading),
+        "role=heading;flags=0;switch=no;checked=no;dialog=no;parent=yes",
+    )
+    assert annotation_application(dialog).host_role == ui.engine.Role.Dialog
+    assert annotation_application(button).host_role == ui.engine.Role.Button
+    assert !annotation_application(button).parent_role_integration
+    assert annotation_application(heading).parent_role_integration
+}
+
+test "live announcements dedupe escalate prioritize and stay bounded" {
+    let queue = LiveAnnouncementQueue.new()
+    assert queue.is_empty()
+    match a11y_test_enqueue(mut queue, "  Recording started  ", AnnouncementPriority.Polite, true, ui.NO_KEY) {
+        .Ok(admission) => assert admission == AnnouncementAdmission.Queued { id: 1u64 },
+        .Err(_) => assert false,
+    }
+    assert !queue.is_empty()
+    assert queue.max_pending_seen == 1u64
+    match a11y_test_enqueue(mut queue, "Recording started", AnnouncementPriority.Polite, true, ui.NO_KEY) {
+        .Ok(admission) => assert admission == AnnouncementAdmission.Deduplicated { id: 1u64 },
+        .Err(_) => assert false,
+    }
+    assert queue.total_deduplicated == 1u64
+    match a11y_test_enqueue(mut queue, "Recording started", AnnouncementPriority.Assertive, true, ui.NO_KEY) {
+        .Ok(admission) => assert admission == AnnouncementAdmission.Escalated { id: 1u64 },
+        .Err(_) => assert false,
+    }
+    assert queue.total_escalated == 1u64
+    match a11y_test_enqueue(mut queue, "Storage low", AnnouncementPriority.Assertive, true, ui.key("status")) {
+        .Ok(admission) => assert admission == AnnouncementAdmission.Queued { id: 2u64 },
+        .Err(_) => assert false,
+    }
+    assert queue.pending_count() == 2u64
+    assert queue.max_pending_seen == 2u64
+    assert queue.current() is .None
+    let first = match queue.activate_next() {
+        .Some(entry) => entry,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert first.id == 2u64
+    assert first.priority is .Assertive
+    assert first.return_focus == ui.key("status")
+    assert queue.current() is .Some(_)
+    assert queue.activate_next() is .None
+    let delivery = Announcement.delivery(first)
+    assert !delivery.polite
+    assert delivery.priority is .Assertive
+    std.test.expect(
+        announcement_delivery_snapshot(delivery),
+        "id=2;priority=assertive;polite=no;dismiss=yes;focus=set;text=Storage low",
+    )
+    assert queue.finish_active() == .Some(2u64)
+    assert queue.current() is .None
+    let second = match queue.activate_next() {
+        .Some(entry) => entry,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert second.id == 1u64
+    assert second.priority is .Assertive
+    assert !Announcement.delivery(second).polite
+    assert queue.finish_active() == .Some(1u64)
+    assert queue.is_empty()
+    match a11y_test_enqueue(mut queue, "   ", AnnouncementPriority.Polite, true, ui.NO_KEY) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error is .EmptyText,
+    }
+    let bounded = LiveAnnouncementQueue.with_limit(1u64)
+    match a11y_test_enqueue(mut bounded, "One", AnnouncementPriority.Polite, true, ui.NO_KEY) {
+        .Ok(admission) => assert admission == AnnouncementAdmission.Queued { id: 1u64 },
+        .Err(_) => assert false,
+    }
+    match a11y_test_enqueue(mut bounded, "Two", AnnouncementPriority.Polite, true, ui.NO_KEY) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == AnnouncementError.Capacity { limit: 1u64 },
+    }
+    assert bounded.pending_count() == 1u64
+}
+
+test "live announcements dismiss on Escape return focus and respect dismissal policy" {
+    let queue = LiveAnnouncementQueue.new()
+    let focus_target = ui.key("source-camera")
+    match a11y_test_enqueue(mut queue, "Actionable notice", AnnouncementPriority.Assertive, true, focus_target) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    let entry = match queue.activate_next() {
+        .Some(current) => current,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert entry.return_focus == focus_target
+    assert queue.on_key(A11yKey.Enter, ShortcutModifiers {}).label() == "nothing"
+    let dismissed = queue.on_key(A11yKey.Escape, ShortcutModifiers {})
+    assert dismissed == DismissOutcome.Dismissed { id: 1u64, focus_return: focus_target }
+    assert dismissed.label() == "dismissed:1:focus=set"
+    assert dismissed.focus_target() == .Some(focus_target)
+    assert queue.current() is .None
+    assert queue.total_dismissed == 1u64
+    assert queue.on_key(A11yKey.Escape, ShortcutModifiers {}).label() == "nothing"
+    match a11y_test_enqueue(mut queue, "Pinned notice", AnnouncementPriority.Assertive, false, focus_target) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    let pinned = match queue.activate_next() {
+        .Some(current) => current,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert pinned.id == 2u64
+    let blocked = queue.on_key(A11yKey.Escape, ShortcutModifiers {})
+    assert blocked == DismissOutcome.NotDismissible { id: 2u64 }
+    assert blocked.label() == "not_dismissible:2"
+    assert blocked.focus_target() is .None
+    assert queue.current() is .Some(_)
+    let explicit = queue.dismiss(2u64)
+    assert explicit == DismissOutcome.Dismissed { id: 2u64, focus_return: focus_target }
+    assert explicit.focus_target() == .Some(focus_target)
+    assert queue.current() is .None
+    let missing = queue.dismiss(99u64)
+    assert missing == DismissOutcome.Missing { id: 99u64 }
+    assert missing.label() == "missing:99"
+    let pending_queue = LiveAnnouncementQueue.new()
+    match a11y_test_enqueue(mut pending_queue, "Queued notice", AnnouncementPriority.Polite, true, focus_target) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    let pending_dismissed = pending_queue.dismiss(1u64)
+    assert pending_dismissed == DismissOutcome.Dismissed { id: 1u64, focus_return: ui.NO_KEY }
+    assert pending_dismissed.label() == "dismissed:1:focus=none"
+    assert pending_dismissed.focus_target() is .None
+    assert pending_queue.is_empty()
+    match a11y_test_enqueue(mut pending_queue, "Enter does not dismiss", AnnouncementPriority.Polite, true, focus_target) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    let _ = pending_queue.activate_next()
+    let ignored = pending_queue.on_key(A11yKey.Enter, ShortcutModifiers {})
+    assert ignored.label() == "nothing"
+    assert pending_queue.current() is .Some(_)
+}
+
+test "roving focus groups skip unavailable items support arrows Home End type ahead and Escape" {
+    let items = a11y_test_roving_items()
+    let events_id = ui.key("tab-events")
+    let split_id = ui.key("tab-split")
+    let hidden_id = ui.key("tab-hidden")
+    let contact_id = ui.key("tab-contact")
+    let needle_id = ui.key("tab-needle")
+    assert a11y_test_first_focusable() == events_id
+    let group = RovingFocusGroup.new(RovingOrientation.Horizontal, true, items)
+    assert group.focusable_count() == 3u64
+    assert group.tab_stop() == .Some(events_id)
+    assert group.is_tab_stop(events_id)
+    assert !group.is_tab_stop(contact_id)
+    assert !group.focus(split_id)
+    assert !group.focus(hidden_id)
+    assert group.focused == .Some(events_id)
+    assert group.focus(contact_id)
+    assert group.tab_stop() == .Some(contact_id)
+    assert group.is_tab_stop(contact_id)
+    assert !group.is_tab_stop(events_id)
+    assert !group.focus(contact_id)
+    group.focus(events_id)
+    let right = group.on_key(A11yKey.Right, "")
+    assert right.consumed && right.moved && !right.exits_group
+    assert right.reason is .Arrow
+    assert right.previous == .Some(events_id)
+    assert right.current == .Some(contact_id)
+    assert right.skipped == 2u64
+    assert group.focused == .Some(contact_id)
+    let right_again = group.on_key(A11yKey.Right, "")
+    assert right_again.current == .Some(needle_id)
+    assert right_again.skipped == 0u64
+    let wrapped = group.on_key(A11yKey.Right, "")
+    assert wrapped.current == .Some(events_id)
+    assert wrapped.moved
+    let wrap_left = group.on_key(A11yKey.Left, "")
+    assert wrap_left.current == .Some(needle_id)
+    let left = group.on_key(A11yKey.Left, "")
+    assert left.current == .Some(contact_id)
+    let left_skip = group.on_key(A11yKey.Left, "")
+    assert left_skip.current == .Some(events_id)
+    assert left_skip.skipped == 2u64
+    let home = group.on_key(A11yKey.Home, "")
+    assert home.reason is .Home
+    assert home.current == .Some(events_id)
+    assert !home.moved
+    let end = group.on_key(A11yKey.End, "")
+    assert end.reason is .End
+    assert end.current == .Some(needle_id)
+    assert end.moved
+    group.focus(events_id)
+    let typed = group.on_key(A11yKey.Char { ch: 110u32 }, "N")
+    assert typed.reason is .TypeAhead
+    assert typed.consumed && typed.moved
+    assert typed.current == .Some(needle_id)
+    assert typed.skipped == 2u64
+    group.focus(events_id)
+    let typed_prefix = group.on_key(A11yKey.Char { ch: 99u32 }, "co")
+    assert typed_prefix.current == .Some(contact_id)
+    assert typed_prefix.skipped == 2u64
+    group.focus(events_id)
+    let typed_miss = group.on_key(A11yKey.Char { ch: 122u32 }, "zz")
+    assert typed_miss.reason is .TypeAhead
+    assert typed_miss.consumed && !typed_miss.moved
+    assert typed_miss.current == .Some(events_id)
+    group.focus(needle_id)
+    let typed_wrap = group.on_key(A11yKey.Char { ch: 101u32 }, "e")
+    assert typed_wrap.current == .Some(events_id)
+    assert typed_wrap.skipped == 0u64
+    let escape = group.on_key(A11yKey.Escape, "")
+    assert escape.consumed && escape.exits_group && !escape.moved
+    assert escape.reason is .Escape
+    assert escape.current == .Some(events_id)
+    let unhandled = group.on_key(A11yKey.Enter, "")
+    assert !unhandled.consumed && !unhandled.moved
+    assert unhandled.reason is .Stayed
+    let vertical = RovingFocusGroup.new(RovingOrientation.Vertical, true, items)
+    let wrong_axis = vertical.on_key(A11yKey.Right, "")
+    assert !wrong_axis.consumed && !wrong_axis.moved
+    let down = vertical.on_key(A11yKey.Down, "")
+    assert down.consumed && down.current == .Some(contact_id)
+    assert down.skipped == 2u64
+    let clamped = RovingFocusGroup.new(RovingOrientation.Horizontal, false, items)
+    clamped.focus(needle_id)
+    let clamped_right = clamped.on_key(A11yKey.Right, "")
+    assert clamped_right.consumed && !clamped_right.moved
+    assert clamped_right.current == .Some(needle_id)
+    assert clamped_right.reason is .Arrow
+    clamped.focus(events_id)
+    let clamped_left = clamped.on_key(A11yKey.Left, "")
+    assert clamped_left.consumed && !clamped_left.moved
+    assert clamped_left.current == .Some(events_id)
+    let fresh = RovingFocusGroup.new(RovingOrientation.Horizontal, true, items)
+    assert fresh.tab_stop() == .Some(events_id)
+    assert skip_focus_traversal(items, events_id, true) == .Some(contact_id)
+    assert skip_focus_traversal(items, events_id, true, false) == .Some(contact_id)
+    assert skip_focus_traversal(items, events_id, false) == .Some(needle_id)
+    assert skip_focus_traversal(items, needle_id, true, false) is .None
+    assert skip_focus_traversal(items, split_id, true) == .Some(contact_id)
+    let leading_unavailable: Vec<RovingItem> = [
+        RovingItem.disabled(ui.key("tab-disabled"), "Disabled", DisabledReason.Busy),
+        RovingItem.hidden(ui.key("tab-hidden-first"), "Hidden"),
+        RovingItem.focusable(ui.key("tab-last"), "Last"),
+    ]
+    let starting_late = RovingFocusGroup.new(RovingOrientation.Horizontal, false, leading_unavailable)
+    assert starting_late.focused == .Some(ui.key("tab-last"))
+    assert starting_late.tab_stop() == .Some(ui.key("tab-last"))
+}
+
+test "shortcut registry registers updates detects conflicts and resolves contexts" {
+    let registry = ShortcutRegistry.new()
+    let palette_binding = shortcut_binding(
+        ShortcutAction.ToggleCommandPalette,
+        character_key(107u32),
+        ShortcutModifiers { cmd: true },
+        ShortcutContext.Global,
+    )
+    match registry.register(palette_binding) {
+        .Registered { index } => assert index == 0u64,
+        _ => assert false,
+    }
+    match registry.register(shortcut_binding(
+        ShortcutAction.DismissOverlay,
+        A11yKey.Escape,
+        ShortcutModifiers {},
+        ShortcutContext.Global,
+    )) {
+        .Registered { index } => assert index == 1u64,
+        _ => assert false,
+    }
+    match registry.register(palette_binding) {
+        .Unchanged { index } => assert index == 0u64,
+        _ => assert false,
+    }
+    let conflict = shortcut_binding(
+        ShortcutAction.ToggleTheme,
+        character_key(107u32),
+        ShortcutModifiers { cmd: true },
+        ShortcutContext.Global,
+    )
+    match registry.register(conflict) {
+        .Conflict { index, existing } => {
+            assert index == 0u64
+            assert existing.action is .ToggleCommandPalette
+        }
+        _ => assert false,
+    }
+    assert registry.bindings.len() == 2u64
+    let replay_space = shortcut_binding(
+        ShortcutAction.FocusNextGroup,
+        A11yKey.Space,
+        ShortcutModifiers {},
+        ShortcutContext.Replay,
+    )
+    match registry.register(replay_space) {
+        .Registered { index } => assert index == 2u64,
+        _ => assert false,
+    }
+    let capture_space = shortcut_binding(
+        ShortcutAction.StartRecording,
+        A11yKey.Space,
+        ShortcutModifiers {},
+        ShortcutContext.Capture,
+    )
+    match registry.register(capture_space) {
+        .Registered { index } => assert index == 3u64,
+        _ => assert false,
+    }
+    let global_space = shortcut_binding(
+        ShortcutAction.StopRecording,
+        A11yKey.Space,
+        ShortcutModifiers {},
+        ShortcutContext.Global,
+    )
+    match registry.register(global_space) {
+        .Conflict { index, existing } => {
+            assert index == 2u64
+            assert existing.action is .FocusNextGroup
+        }
+        _ => assert false,
+    }
+    assert registry.bindings.len() == 4u64
+    assert registry.conflicts().is_empty()
+    let updated = shortcut_binding(
+        ShortcutAction.FocusNextGroup,
+        A11yKey.Enter,
+        ShortcutModifiers {},
+        ShortcutContext.Replay,
+    )
+    match registry.register(updated) {
+        .Updated { index } => assert index == 2u64,
+        _ => assert false,
+    }
+    assert registry.conflicts().is_empty()
+    assert registry.lookup(A11yKey.Escape, ShortcutModifiers {}, ShortcutContext.Dialog) == .Some(ShortcutAction.DismissOverlay)
+    assert registry.lookup(character_key(107u32), ShortcutModifiers { cmd: true }, ShortcutContext.Replay) == .Some(ShortcutAction.ToggleCommandPalette)
+    assert registry.lookup(A11yKey.Space, ShortcutModifiers {}, ShortcutContext.Replay) is .None
+    assert registry.lookup(A11yKey.Enter, ShortcutModifiers {}, ShortcutContext.Replay) == .Some(ShortcutAction.FocusNextGroup)
+    assert registry.lookup(A11yKey.Space, ShortcutModifiers {}, ShortcutContext.Capture) == .Some(ShortcutAction.StartRecording)
+    assert ShortcutContext.Global.overlaps(ShortcutContext.Dialog)
+    assert ShortcutContext.Replay.overlaps(ShortcutContext.Replay)
+    assert !ShortcutContext.Replay.overlaps(ShortcutContext.Capture)
+    assert ShortcutContext.Replay.label() == "replay"
+    let extra = ShortcutRegistry.new()
+    extra.bindings.push(shortcut_binding(
+        ShortcutAction.ToggleTheme,
+        A11yKey.Escape,
+        ShortcutModifiers {},
+        ShortcutContext.Global,
+    ))
+    extra.bindings.push(shortcut_binding(
+        ShortcutAction.DismissOverlay,
+        A11yKey.Escape,
+        ShortcutModifiers {},
+        ShortcutContext.Dialog,
+    ))
+    let conflicts = extra.conflicts()
+    assert conflicts.len() == 1u64
+    match conflicts.get_view(0u64) {
+        .Some(conflict) => {
+            assert conflict.first_index == 0u64 && conflict.second_index == 1u64
+            assert conflict.first.action is .ToggleTheme
+            assert conflict.second.action is .DismissOverlay
+        }
+        .None => assert false,
+    }
+    assert extra.lookup(A11yKey.Escape, ShortcutModifiers {}, ShortcutContext.Dialog) == .Some(ShortcutAction.DismissOverlay)
+    assert extra.lookup(A11yKey.Escape, ShortcutModifiers {}, ShortcutContext.Capture) == .Some(ShortcutAction.ToggleTheme)
+}
+
+test "default shortcuts keep Escape and shaker disarm global without conflicts" {
+    let registry = ShortcutRegistry.new()
+    for binding in default_shortcuts() {
+        match registry.register(binding) {
+            .Registered { index: _ } => {}
+            _ => assert false,
+        }
+    }
+    assert registry.bindings.len() == 5u64
+    assert registry.conflicts().is_empty()
+    std.test.expect(
+        shortcut_registry_snapshot(registry),
+        "dismiss overlay|escape|global\ntoggle command palette|cmd+k|global\ntoggle theme|cmd+t|global\ntoggle focus view|cmd+shift+f|global\ndisarm shaker|cmd+shift+d|global",
+    )
+    assert registry.lookup(A11yKey.Escape, ShortcutModifiers {}, ShortcutContext.Dialog) == .Some(ShortcutAction.DismissOverlay)
+    assert registry.lookup(character_key(107u32), ShortcutModifiers { cmd: true }, ShortcutContext.Replay) == .Some(ShortcutAction.ToggleCommandPalette)
+    assert registry.lookup(character_key(100u32), ShortcutModifiers { cmd: true, shift: true }, ShortcutContext.Capture) == .Some(ShortcutAction.DisarmShaker)
+    assert registry.lookup(character_key(68u32), ShortcutModifiers { cmd: true, shift: true }, ShortcutContext.Capture) == .Some(ShortcutAction.DisarmShaker)
+    assert character_key(68u32) == character_key(100u32)
+    assert character_key(107u32).label() == "k"
+    assert A11yKey.Escape.label() == "escape"
+    assert A11yKey.Right.label() == "right"
+    let f5_key = A11yKey.F { n: 5u8 }
+    assert f5_key.label() == "f5"
+    assert A11yKey.Space.to_ui() == ui.KeyIn.Space
+    assert A11yKey.from_ui(ui.KeyIn.Char { ch: 97u32 }) == .Some(A11yKey.Char { ch: 97u32 })
+    assert A11yKey.from_ui(ui.KeyIn.Hotkey { id: 9u32 }) is .None
+    let no_mods = ShortcutModifiers {}
+    assert no_mods.label() == ""
+    assert no_mods.is_none()
+    let command_shift = ShortcutModifiers { cmd: true, shift: true }
+    assert command_shift.label() == "cmd+shift+"
+    let opt_mods = ShortcutModifiers { opt: true }
+    assert !opt_mods.is_none()
+    let ui_mods = command_shift.to_ui()
+    assert ui_mods == ui.Mods { cmd: true, shift: true }
+    let ctrl_mods = ShortcutModifiers { ctrl: true }
+    assert ctrl_mods.to_ui() == ui.Mods { ctrl: true }
+    assert shortcut_binding(
+        ShortcutAction.DisarmShaker,
+        character_key(100u32),
+        ShortcutModifiers { cmd: true, shift: true },
+        ShortcutContext.Global,
+    ).chord() == "cmd+shift+d"
+    assert ShortcutAction.DisarmShaker.label() == "disarm shaker"
+    assert ShortcutAction.ToggleTheme.label() == "toggle theme"
+}
+
+test "hit target metrics use rem tokens and enforce 24pt minimum and 32 to 40pt preferred band" {
+    assert A11Y_MIN_HIT_TARGET_PTS == 24.0
+    assert A11Y_PREFERRED_HIT_TARGET_MIN_PTS == 32.0
+    assert A11Y_PREFERRED_HIT_TARGET_MAX_PTS == 40.0
+    assert hit_target_tokens().height_rem == A11Y_CONTROL_HIT_HEIGHT_REM
+    assert hit_target_tokens().pad_y_rem == A11Y_CONTROL_HIT_PAD_Y_REM
+    for rem in [14.0f32, 14.5f32, 15.0f32, 15.5f32, 16.0f32] {
+        let metrics = hit_target_metrics(rem)
+        assert metrics.rem_size == rem
+        assert metrics.height_pts >= A11Y_MIN_HIT_TARGET_PTS
+        assert metrics.height_pts >= A11Y_PREFERRED_HIT_TARGET_MIN_PTS
+        assert metrics.height_pts <= A11Y_PREFERRED_HIT_TARGET_MAX_PTS
+        assert metrics.pad_y_pts > 0.0
+        assert metrics.status is .Preferred
+        assert hit_target_min_height(rem) == metrics.height_pts
+        assert metrics.pad_y_pts == A11Y_CONTROL_HIT_PAD_Y_REM * rem
+        assert metrics.height_pts == A11Y_CONTROL_HIT_HEIGHT_REM * rem
+    }
+    let zero_rem = hit_target_metrics(0.0)
+    assert zero_rem.rem_size == MIN_REM && zero_rem.status is .Preferred
+    let negative_rem = hit_target_metrics(-4.0)
+    assert negative_rem.rem_size == MIN_REM
+    let nan_rem = hit_target_metrics(std.f32.NAN)
+    assert nan_rem.rem_size == MIN_REM
+    let tiny = hit_target_metrics(8.0)
+    assert tiny.height_pts == 20.0 && tiny.status is .BelowMinimum
+    assert hit_target_status(24.0, 24.0) is .Minimum
+    assert hit_target_status(31.9, 40.0) is .Minimum
+    assert hit_target_status(23.9, 40.0) is .BelowMinimum
+    assert hit_target_status(32.0, 32.0) is .Preferred
+    assert hit_target_status(40.0, 40.0) is .Preferred
+    assert hit_target_status(41.0, 40.0) is .AbovePreferred
+    assert hit_target_status(0.0, 40.0) is .BelowMinimum
+    assert hit_target_status(std.f32.NAN, 40.0) is .BelowMinimum
+    assert HitTargetStatus.BelowMinimum.label() == "below_minimum"
+    assert HitTargetStatus.Minimum.label() == "minimum"
+    assert HitTargetStatus.Preferred.label() == "preferred"
+    assert HitTargetStatus.AbovePreferred.label() == "above_preferred"
+    let target_box = hit_target_box(14.0, .Fill)
+    let _ = target_box}
+
+test "focus ring selection requires focus_for and 3 to 1 contrast across theme surfaces" {
+    let owner = focus_for_owner(ui.key("capture-root"), "disarm-button")
+    assert !owner.is_none()
+    assert focus_for_owner(ui.key("capture-root"), "other") != owner
+    let backgrounds: [PaletteToken; 5] = [
+        PaletteToken.Bg,
+        PaletteToken.Surface,
+        PaletteToken.ControlBg,
+        PaletteToken.ControlPressedBg,
+        PaletteToken.SelectionBg,
+    ]
+    for theme in [PaletteTheme.Dark, PaletteTheme.Light] {
+        let palette = Palette.for_theme(theme)
+        for background in backgrounds {
+            let selection = focus_ring_selection(theme, background, owner)
+            assert selection.token == PaletteToken.FocusRing
+            assert selection.focus_for == owner
+            assert selection.focus_for_bound
+            assert selection.meets_contrast
+            assert selection.contrast >= A11Y_FOCUS_RING_MIN_CONTRAST
+            assert selection.minimum_contrast == A11Y_FOCUS_RING_MIN_CONTRAST
+            assert selection.status is .Ready
+            assert selection.width_rem == A11Y_FOCUS_RING_WIDTH_REM
+            assert selection.color == palette.color(PaletteToken.FocusRing)
+        }
+    }
+    let missing = focus_ring_selection(PaletteTheme.Dark, PaletteToken.Surface, ui.NO_KEY)
+    assert missing.status is .MissingFocusFor
+    assert !missing.focus_for_bound
+    assert missing.meets_contrast
+    let increased = focus_ring_selection(PaletteTheme.Light, PaletteToken.Surface, owner, true)
+    assert increased.status is .Ready
+    assert increased.width_rem == A11Y_FOCUS_RING_INCREASED_WIDTH_REM
+    assert increased.width_rem > A11Y_FOCUS_RING_WIDTH_REM
+    assert focus_ring_width_rem(false) == A11Y_FOCUS_RING_WIDTH_REM
+    assert focus_ring_width_rem(true) == A11Y_FOCUS_RING_INCREASED_WIDTH_REM
+    let dark = Palette.dark()
+    let bad_palette = dark.with_color(PaletteToken.FocusRing, dark.surface)
+    let low = evaluate_focus_ring(bad_palette, PaletteToken.Surface, owner, false)
+    assert low.status is .InsufficientContrast
+    assert !low.meets_contrast
+    assert low.contrast < A11Y_FOCUS_RING_MIN_CONTRAST
+    assert low.width_rem == A11Y_FOCUS_RING_WIDTH_REM
+    std.test.expect(
+        focus_ring_snapshot(focus_ring_selection(PaletteTheme.Dark, PaletteToken.Surface, owner)),
+        "token=focus_ring;background=surface;bound=yes;meets=yes;width=0.1250;status=ready",
+    )
+    std.test.expect(
+        focus_ring_snapshot(focus_ring_selection(PaletteTheme.Dark, PaletteToken.Bg, ui.NO_KEY)),
+        "token=focus_ring;background=bg;bound=no;meets=yes;width=0.1250;status=missing_focus_for",
+    )
+    assert FocusRingStatus.Ready.label() == "ready"
+    assert FocusRingStatus.MissingFocusFor.label() == "missing_focus_for"
+    assert FocusRingStatus.InsufficientContrast.label() == "insufficient_contrast"
+}
+
+test "accessibility profile maps reduced motion increased contrast and reduced transparency" {
+    let defaults = prophesee_capture.platform.SystemPreferences.defaults()
+    let default_profile = accessibility_profile(defaults)
+    std.test.expect(
+        accessibility_profile_snapshot(default_profile),
+        "motion=full/animate;springs=yes;pulses=yes;stagger=yes;contrast=standard/standard;focus_ring_rem=0.1250;differentiate=no;transparency=full/translucent;blur=yes;opaque=no",
+    )
+    assert default_profile.motion.behavior is .Animate
+    assert default_profile.motion.allow_springs && default_profile.motion.allow_pulses && default_profile.motion.allow_stagger
+    assert default_profile.contrast.border_emphasis is .Standard
+    assert default_profile.contrast.focus_ring_width_rem == A11Y_FOCUS_RING_WIDTH_REM
+    assert !default_profile.contrast.differentiate_without_color
+    assert default_profile.transparency.backdrop_material is .Translucent
+    assert default_profile.transparency.allow_blur && !default_profile.transparency.surface_opaque
+    let all_reduced = prophesee_capture.platform.SystemPreferences {
+        appearance: prophesee_capture.platform.SystemAppearance.Dark,
+        increase_contrast: true,
+        reduce_motion: true,
+        reduce_transparency: true,
+    }
+    let reduced = accessibility_profile(all_reduced, true)
+    std.test.expect(
+        accessibility_profile_snapshot(reduced),
+        "motion=reduced/instant;springs=no;pulses=no;stagger=no;contrast=increased/strong;focus_ring_rem=0.1875;differentiate=yes;transparency=reduced/opaque;blur=no;opaque=yes",
+    )
+    assert reduced.motion.preference_label() == "reduced"
+    assert reduced.motion.behavior is .Instant
+    assert !reduced.motion.allow_springs && !reduced.motion.allow_pulses && !reduced.motion.allow_stagger
+    assert reduced.contrast.increased
+    assert reduced.contrast.preference_label() == "increased"
+    assert reduced.contrast.border_emphasis is .Strong
+    assert reduced.contrast.focus_ring_width_rem == A11Y_FOCUS_RING_INCREASED_WIDTH_REM
+    assert reduced.contrast.differentiate_without_color
+    assert reduced.transparency.reduced
+    assert reduced.transparency.preference_label() == "reduced"
+    assert reduced.transparency.backdrop_material is .Opaque
+    assert !reduced.transparency.allow_blur && reduced.transparency.surface_opaque
+    let motion_only = accessibility_profile(prophesee_capture.platform.SystemPreferences { reduce_motion: true })
+    assert motion_only.motion.behavior is .Instant
+    assert motion_only.contrast.border_emphasis is .Standard
+    assert motion_only.transparency.backdrop_material is .Translucent
+    let contrast_only = accessibility_profile(prophesee_capture.platform.SystemPreferences { increase_contrast: true })
+    assert contrast_only.contrast.border_emphasis is .Strong
+    assert contrast_only.contrast.focus_ring_width_rem == A11Y_FOCUS_RING_INCREASED_WIDTH_REM
+    assert contrast_only.motion.allow_springs
+    assert !contrast_only.transparency.reduced
+    let transparency_only = accessibility_profile(prophesee_capture.platform.SystemPreferences { reduce_transparency: true })
+    assert transparency_only.transparency.backdrop_material is .Opaque
+    assert transparency_only.transparency.surface_opaque
+    assert !transparency_only.contrast.increased
+    assert transparency_only.motion.allow_pulses
+    assert MotionBehavior.Instant.label() == "instant"
+    assert BorderEmphasis.Strong.label() == "strong"
+    assert BackdropMaterial.Opaque.label() == "opaque"
+}
+
+test "scene helpers apply annotations shortcuts and hit targets through pkg ui" {
+    let app = A11ySceneApp {}
+    let w = ui.Scene.open<A11ySceneMsg>(64u64, 640.0, 480.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(app, mut shell, text, a11y_scene_draw)
+    assert w.a11y_count() == 4u64
+    let disarm = ui.key("a11y-root").child("a11y-disarm")
+    let .Some(rect) = w.rect_of(disarm) else {
+        assert false
+        return
+    }
+    assert rect.h >= A11Y_MIN_HIT_TARGET_PTS
+    assert rect.h >= A11Y_PREFERRED_HIT_TARGET_MIN_PTS
+    assert rect.h <= A11Y_PREFERRED_HIT_TARGET_MAX_PTS
+    assert rect.w > 0.0
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, a11y_scene_draw, a11y_scene_on)
+    assert app.dialog_open
+    let _ = w.step_with(app, mut shell, text, a11y_scene_draw)
+    assert w.a11y_count() == 6u64
+    let dialog = ui.key("a11y-root").child("a11y-dialog")
+    assert w.rect_of(dialog) is .Some(_)
+    let theme_toggle = ui.key("a11y-root").child("a11y-theme")
+    assert w.rect_of(theme_toggle) is .Some(_)
+}

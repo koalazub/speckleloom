@@ -1,0 +1,2270 @@
+namespace prophesee_capture
+
+pub const A11Y_MIN_HIT_TARGET_PTS: f32 = 24.0
+pub const A11Y_PREFERRED_HIT_TARGET_MIN_PTS: f32 = 32.0
+pub const A11Y_PREFERRED_HIT_TARGET_MAX_PTS: f32 = 40.0
+pub const A11Y_CONTROL_HIT_HEIGHT_REM: f32 = 2.5
+pub const A11Y_CONTROL_HIT_PAD_Y_REM: f32 = 0.75
+pub const A11Y_FOCUS_RING_MIN_CONTRAST: f32 = 3.0
+pub const A11Y_FOCUS_RING_WIDTH_REM: f32 = 0.125
+pub const A11Y_FOCUS_RING_INCREASED_WIDTH_REM: f32 = 0.1875
+pub const A11Y_MAX_LIVE_ANNOUNCEMENTS: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub enum A11yRole {
+    Group
+    Grid
+    ScrollView
+    List
+    ListItem
+    Heading
+    Label
+    Button
+    TextField
+    Switch
+    Dialog
+    Embed
+}
+
+pub fn A11yRole.label(role: A11yRole) -> str {
+    match role {
+        A11yRole.Group => "group"
+        A11yRole.Grid => "grid"
+        A11yRole.ScrollView => "scroll area"
+        A11yRole.List => "list"
+        A11yRole.ListItem => "list item"
+        A11yRole.Heading => "heading"
+        A11yRole.Label => "text"
+        A11yRole.Button => "button"
+        A11yRole.TextField => "text field"
+        A11yRole.Switch => "switch"
+        A11yRole.Dialog => "dialog"
+        A11yRole.Embed => "embed"
+    }
+}
+
+pub fn A11yRole.ui_role(role: A11yRole) -> ui.engine.Role {
+    match role {
+        A11yRole.Group => ui.engine.Role.Group
+        A11yRole.Grid => ui.engine.Role.Grid
+        A11yRole.ScrollView => ui.engine.Role.ScrollView
+        A11yRole.List => ui.engine.Role.List
+        A11yRole.ListItem => ui.engine.Role.ListItem
+        A11yRole.Heading => ui.engine.Role.Heading
+        A11yRole.Label => ui.engine.Role.Label
+        A11yRole.Button => ui.engine.Role.Button
+        A11yRole.TextField => ui.engine.Role.TextField
+        A11yRole.Switch => ui.engine.Role.Switch
+        A11yRole.Dialog => ui.engine.Role.Dialog
+        A11yRole.Embed => ui.engine.Role.Embed
+    }
+}
+
+pub fn A11yRole.requires_name(role: A11yRole) -> bool {
+    match role {
+        A11yRole.Button
+        | A11yRole.TextField
+        | A11yRole.Switch
+        | A11yRole.Dialog
+        | A11yRole.Heading
+        | A11yRole.Embed => true
+        _ => false
+    }
+}
+
+pub fn A11yRole.requires_parent_integration(role: A11yRole) -> bool {
+    match role {
+        A11yRole.Label
+        | A11yRole.Button
+        | A11yRole.Switch
+        | A11yRole.Dialog => false
+        A11yRole.Group
+        | A11yRole.Grid
+        | A11yRole.ScrollView
+        | A11yRole.List
+        | A11yRole.ListItem
+        | A11yRole.Heading
+        | A11yRole.TextField
+        | A11yRole.Embed => true
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum HeadingLevel {
+    Level1
+    Level2
+    Level3
+    Level4
+    Level5
+    Level6
+}
+
+pub fn HeadingLevel.number(level: HeadingLevel) -> u8 {
+    match level {
+        HeadingLevel.Level1 => 1u8
+        HeadingLevel.Level2 => 2u8
+        HeadingLevel.Level3 => 3u8
+        HeadingLevel.Level4 => 4u8
+        HeadingLevel.Level5 => 5u8
+        HeadingLevel.Level6 => 6u8
+    }
+}
+
+pub fn HeadingLevel.tag(level: HeadingLevel) -> str {
+    match level {
+        HeadingLevel.Level1 => "h1"
+        HeadingLevel.Level2 => "h2"
+        HeadingLevel.Level3 => "h3"
+        HeadingLevel.Level4 => "h4"
+        HeadingLevel.Level5 => "h5"
+        HeadingLevel.Level6 => "h6"
+    }
+}
+
+pub fn heading_level(number: u8) -> Option<HeadingLevel> {
+    match number {
+        1u8 => .Some(HeadingLevel.Level1)
+        2u8 => .Some(HeadingLevel.Level2)
+        3u8 => .Some(HeadingLevel.Level3)
+        4u8 => .Some(HeadingLevel.Level4)
+        5u8 => .Some(HeadingLevel.Level5)
+        6u8 => .Some(HeadingLevel.Level6)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct HeadingNode {
+    pub level: HeadingLevel
+    pub text: str
+}
+
+pub fn heading_node(level: HeadingLevel, text: str) -> HeadingNode {
+    HeadingNode { level, text: text.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum HeadingIssue {
+    EmptyText { index: u64 }
+    MissingTopLevel { index: u64 }
+    SkippedLevel { index: u64, previous: HeadingLevel, current: HeadingLevel }
+    DuplicateTopLevel { index: u64 }
+}
+
+pub fn HeadingIssue.label(issue: HeadingIssue) -> str {
+    match issue {
+        HeadingIssue.EmptyText { index } => "heading ${index}: empty text"
+        HeadingIssue.MissingTopLevel { index } => "heading ${index}: first heading must be h1"
+        HeadingIssue.SkippedLevel { index, previous, current } => {
+            let previous_number: u8 = previous.number()
+            let current_number: u8 = current.number()
+            "heading ${index}: skipped from h${previous_number} to h${current_number}"
+        }
+        HeadingIssue.DuplicateTopLevel { index } => "heading ${index}: duplicate h1"
+    }
+}
+
+pub fn validate_heading_hierarchy(headings: Vec<HeadingNode>) -> Vec<HeadingIssue> {
+    let issues: Vec<HeadingIssue> = []
+    let previous = Option<HeadingLevel>.None
+    let seen_top = false
+    for index in 0..headings.len() {
+        match headings.get_view(index) {
+            .Some(heading) => {
+                let level: HeadingLevel = heading.level
+                let text = heading.text.trim()
+                if text.len() == 0u64 {
+                    issues.push(HeadingIssue.EmptyText { index })
+                }
+                if index == 0u64 && !(level is .Level1) {
+                    issues.push(HeadingIssue.MissingTopLevel { index })
+                }
+                if level is .Level1 {
+                    if seen_top {
+                        issues.push(HeadingIssue.DuplicateTopLevel { index })
+                    }
+                    seen_top = true
+                }
+                match previous {
+                    .Some(prev) => {
+                        if level.number() > prev.number() + 1u8 {
+                            issues.push(HeadingIssue.SkippedLevel { index, previous: prev, current: level })
+                        }
+                    }
+                    .None => {}
+                }
+                previous = .Some(level)
+            }
+            .None => {}
+        }
+    }
+    issues
+}
+
+@derive(Copy, Eq, Show)
+pub enum AccessibleNameSource {
+    ExplicitLabel
+    VisibleLabel
+    DescriptionFallback
+}
+
+pub fn AccessibleNameSource.label(source: AccessibleNameSource) -> str {
+    match source {
+        AccessibleNameSource.ExplicitLabel => "explicit"
+        AccessibleNameSource.VisibleLabel => "visible"
+        AccessibleNameSource.DescriptionFallback => "description_fallback"
+    }
+}
+
+@derive(Eq, Show)
+pub struct AccessibleName {
+    pub text: str
+    pub source: AccessibleNameSource
+}
+
+pub fn AccessibleName.explicit(text: str) -> AccessibleName {
+    AccessibleName { text: text.trim().clone(), source: AccessibleNameSource.ExplicitLabel }
+}
+
+pub fn accessible_name(explicit_label: str, visible_label: str, fallback: str) -> Option<AccessibleName> {
+    let explicit_trimmed = explicit_label.trim()
+    if explicit_trimmed.len() > 0u64 {
+        return .Some(AccessibleName.explicit(explicit_trimmed))
+    }
+    let visible_trimmed = visible_label.trim()
+    if visible_trimmed.len() > 0u64 {
+        return .Some(AccessibleName { text: visible_trimmed.clone(), source: AccessibleNameSource.VisibleLabel })
+    }
+    let fallback_trimmed = fallback.trim()
+    if fallback_trimmed.len() > 0u64 {
+        return .Some(AccessibleName { text: fallback_trimmed.clone(), source: AccessibleNameSource.DescriptionFallback })
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum DisabledReason {
+    RequiresNativeSupervisor
+    CameraUnavailable
+    PiezoUnavailable
+    WavegenUnavailable
+    ScopeUnavailable
+    RecordingActive
+    NoPreviewFrame
+    ReplayUnavailable
+    Busy
+    PermissionDenied
+}
+
+pub fn DisabledReason.label(reason: DisabledReason) -> str {
+    match reason {
+        DisabledReason.RequiresNativeSupervisor => "Unavailable: live supervisor integration is not connected"
+        DisabledReason.CameraUnavailable => "Unavailable: camera is not connected"
+        DisabledReason.PiezoUnavailable => "Unavailable: piezo sensor is not connected"
+        DisabledReason.WavegenUnavailable => "Unavailable: waveform generator is not connected"
+        DisabledReason.ScopeUnavailable => "Unavailable: oscilloscope is not connected"
+        DisabledReason.RecordingActive => "Unavailable while recording is active"
+        DisabledReason.NoPreviewFrame => "Unavailable: no preview frame is available"
+        DisabledReason.ReplayUnavailable => "Unavailable: no replay recording is loaded"
+        DisabledReason.Busy => "Unavailable while another operation completes"
+        DisabledReason.PermissionDenied => "Unavailable: macOS permission is required"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Availability {
+    Enabled
+    Disabled { reason: DisabledReason }
+}
+
+pub fn Availability.is_enabled(availability: Availability) -> bool {
+    availability is .Enabled
+}
+
+pub fn Availability.reason(availability: Availability) -> Option<DisabledReason> {
+    match availability {
+        Availability.Enabled => .None
+        Availability.Disabled { reason } => .Some(reason)
+    }
+}
+
+pub fn Availability.ui_flags(availability: Availability) -> u8 {
+    if availability is .Enabled { 0u8 } else { ui.DISABLED }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FieldRequirement {
+    NotApplicable
+    Required
+    Optional
+}
+
+pub fn FieldRequirement.label(requirement: FieldRequirement) -> str {
+    match requirement {
+        FieldRequirement.NotApplicable => "not_applicable"
+        FieldRequirement.Required => "required"
+        FieldRequirement.Optional => "optional"
+    }
+}
+
+pub fn FieldRequirement.is_required(requirement: FieldRequirement) -> bool {
+    requirement is .Required
+}
+
+@derive(Copy, Eq, Show)
+pub enum SelectionState {
+    NotSelectable
+    Unselected
+    Selected
+}
+
+pub fn SelectionState.ui_flags(state: SelectionState) -> u8 {
+    match state {
+        SelectionState.NotSelectable => 0u8
+        SelectionState.Unselected => ui.SELECTABLE
+        SelectionState.Selected => ui.SELECTABLE | ui.SELECTED
+    }
+}
+
+pub fn SelectionState.label(state: SelectionState) -> str {
+    match state {
+        SelectionState.NotSelectable => "not selectable"
+        SelectionState.Unselected => "not selected"
+        SelectionState.Selected => "selected"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExpansionState {
+    NotExpandable
+    Collapsed
+    Expanded
+}
+
+pub fn ExpansionState.ui_flags(state: ExpansionState) -> u8 {
+    if state is .Expanded { ui.EXPANDED } else { 0u8 }
+}
+
+pub fn ExpansionState.label(state: ExpansionState) -> str {
+    match state {
+        ExpansionState.NotExpandable => "not expandable"
+        ExpansionState.Collapsed => "collapsed"
+        ExpansionState.Expanded => "expanded"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PressState {
+    NotPressable
+    Released
+    Pressed
+}
+
+pub fn PressState.ui_flags(state: PressState) -> u8 {
+    match state {
+        PressState.NotPressable | PressState.Released | PressState.Pressed => 0u8
+    }
+}
+
+pub fn PressState.label(state: PressState) -> str {
+    match state {
+        PressState.NotPressable => "not pressable"
+        PressState.Released => "not pressed"
+        PressState.Pressed => "pressed"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CheckedState {
+    NotCheckable
+    Unchecked
+    Checked
+    Mixed
+}
+
+pub fn CheckedState.ui_flags(state: CheckedState) -> u8 {
+    if state is .Checked { ui.CHECKED } else { 0u8 }
+}
+
+pub fn CheckedState.label(state: CheckedState) -> str {
+    match state {
+        CheckedState.NotCheckable => "not checkable"
+        CheckedState.Unchecked => "not checked"
+        CheckedState.Checked => "checked"
+        CheckedState.Mixed => "mixed"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct A11yState {
+    pub availability: Availability = Availability.Enabled
+    pub selection: SelectionState = SelectionState.NotSelectable
+    pub expansion: ExpansionState = ExpansionState.NotExpandable
+    pub pressed: PressState = PressState.NotPressable
+    pub checked: CheckedState = CheckedState.NotCheckable
+    pub read_only: bool = false
+}
+
+pub fn A11yState.ui_flags(state: A11yState) -> u8 {
+    let flags: u8 = state.availability.ui_flags() | state.selection.ui_flags() | state.expansion.ui_flags() | state.pressed.ui_flags() | state.checked.ui_flags()
+    if state.read_only { flags | ui.READ_ONLY } else { flags }
+}
+
+pub fn A11yState.is_enabled(state: A11yState) -> bool {
+    state.availability.is_enabled()
+}
+
+pub fn A11yState.disabled_reason(state: A11yState) -> Option<DisabledReason> {
+    state.availability.reason()
+}
+
+pub fn A11yState.state_labels(state: A11yState) -> Vec<str> {
+    let labels: Vec<str> = []
+    match state.availability {
+        Availability.Disabled { reason } => labels.push(reason.label()),
+        Availability.Enabled => {}
+    }
+    if state.selection is .Selected {
+        labels.push("selected")
+    } else if state.selection is .Unselected {
+        labels.push("not selected")
+    }
+    if state.expansion is .Expanded {
+        labels.push("expanded")
+    } else if state.expansion is .Collapsed {
+        labels.push("collapsed")
+    }
+    if state.pressed is .Pressed {
+        labels.push("pressed")
+    } else if state.pressed is .Released {
+        labels.push("not pressed")
+    }
+    match state.checked {
+        CheckedState.Checked => labels.push("checked")
+        CheckedState.Unchecked => labels.push("not checked")
+        CheckedState.Mixed => labels.push("mixed")
+        CheckedState.NotCheckable => {}
+    }
+    if state.read_only {
+        labels.push("read only")
+    }
+    labels
+}
+
+@derive(Eq, Show)
+pub struct A11yAnnotation {
+    pub role: A11yRole
+    pub name: AccessibleName
+    pub description: str
+    pub value: str
+    pub state: A11yState
+    pub heading_level: Option<HeadingLevel>
+    pub requirement: FieldRequirement
+}
+
+pub fn A11yAnnotation.new(role: A11yRole, name: AccessibleName) -> A11yAnnotation {
+    A11yAnnotation {
+        role
+        name: name.clone()
+        description: ""
+        value: ""
+        state: A11yState {}
+        heading_level: Option<HeadingLevel>.None
+        requirement: FieldRequirement.NotApplicable
+    }
+}
+
+pub fn accessible_annotation(role: A11yRole, name: str) -> A11yAnnotation {
+    A11yAnnotation.new(role, AccessibleName.explicit(name))
+}
+
+pub fn A11yAnnotation.with_description(annotation: A11yAnnotation, description: str) -> A11yAnnotation {
+    let updated = annotation.clone()
+    updated.description = description.trim().clone()
+    updated
+}
+
+pub fn A11yAnnotation.with_value(annotation: A11yAnnotation, value: str) -> A11yAnnotation {
+    let updated = annotation.clone()
+    updated.value = value.trim().clone()
+    updated
+}
+
+pub fn A11yAnnotation.with_state(annotation: A11yAnnotation, state: A11yState) -> A11yAnnotation {
+    let updated = annotation.clone()
+    updated.state = state
+    updated
+}
+
+pub fn A11yAnnotation.with_heading(annotation: A11yAnnotation, level: HeadingLevel) -> A11yAnnotation {
+    let updated = annotation.clone()
+    updated.role = A11yRole.Heading
+    updated.heading_level = .Some(level)
+    updated
+}
+
+pub fn A11yAnnotation.with_requirement(annotation: A11yAnnotation, requirement: FieldRequirement) -> A11yAnnotation {
+    let updated = annotation.clone()
+    updated.requirement = requirement
+    updated
+}
+
+pub fn A11yAnnotation.required(annotation: A11yAnnotation) -> A11yAnnotation {
+    let updated = annotation.clone()
+    updated.requirement = FieldRequirement.Required
+    updated
+}
+
+pub fn A11yAnnotation.optional(annotation: A11yAnnotation) -> A11yAnnotation {
+    let updated = annotation.clone()
+    updated.requirement = FieldRequirement.Optional
+    updated
+}
+
+pub fn A11yAnnotation.disabled(annotation: A11yAnnotation, reason: DisabledReason) -> A11yAnnotation {
+    let updated = annotation.clone()
+    let state = updated.state
+    state.availability = Availability.Disabled { reason }
+    updated.state = state
+    updated
+}
+
+pub fn A11yAnnotation.with_selection(annotation: A11yAnnotation, selection: SelectionState) -> A11yAnnotation {
+    let updated = annotation.clone()
+    let state = updated.state
+    state.selection = selection
+    updated.state = state
+    updated
+}
+
+pub fn A11yAnnotation.with_expansion(annotation: A11yAnnotation, expansion: ExpansionState) -> A11yAnnotation {
+    let updated = annotation.clone()
+    let state = updated.state
+    state.expansion = expansion
+    updated.state = state
+    updated
+}
+
+pub fn A11yAnnotation.with_pressed(annotation: A11yAnnotation, pressed: PressState) -> A11yAnnotation {
+    let updated = annotation.clone()
+    let state = updated.state
+    state.pressed = pressed
+    updated.state = state
+    updated
+}
+
+pub fn A11yAnnotation.with_checked(annotation: A11yAnnotation, checked: CheckedState) -> A11yAnnotation {
+    let updated = annotation.clone()
+    let state = updated.state
+    state.checked = checked
+    updated.state = state
+    updated
+}
+
+pub fn A11yAnnotation.read_only(annotation: A11yAnnotation) -> A11yAnnotation {
+    let updated = annotation.clone()
+    let state = updated.state
+    state.read_only = true
+    updated.state = state
+    updated
+}
+
+@derive(Copy, Eq, Show)
+pub enum A11yIssue {
+    MissingName { role: A11yRole }
+    MissingHeadingLevel
+    UnexpectedHeadingLevel
+    RequirementOnNonField { role: A11yRole }
+    MixedSwitchState
+}
+
+pub fn A11yIssue.label(issue: A11yIssue) -> str {
+    match issue {
+        A11yIssue.MissingName { role } => "missing name for ${role.label()}"
+        A11yIssue.MissingHeadingLevel => "heading requires a level"
+        A11yIssue.UnexpectedHeadingLevel => "non-heading carries a heading level"
+        A11yIssue.RequirementOnNonField { role } => "required or optional applies only to text fields, not ${role.label()}"
+        A11yIssue.MixedSwitchState => "switch cannot be mixed"
+    }
+}
+
+pub fn validate_annotation(annotation: A11yAnnotation) -> Vec<A11yIssue> {
+    let issues: Vec<A11yIssue> = []
+    if annotation.name.text.trim().len() == 0u64 && annotation.role.requires_name() {
+        issues.push(A11yIssue.MissingName { role: annotation.role })
+    }
+    if annotation.role is .Heading {
+        if annotation.heading_level is .None {
+            issues.push(A11yIssue.MissingHeadingLevel)
+        }
+    } else if annotation.heading_level is .Some(_) {
+        issues.push(A11yIssue.UnexpectedHeadingLevel)
+    }
+    if annotation.requirement != FieldRequirement.NotApplicable && annotation.role != A11yRole.TextField {
+        issues.push(A11yIssue.RequirementOnNonField { role: annotation.role })
+    }
+    if annotation.role is .Switch && annotation.state.checked is .Mixed {
+        issues.push(A11yIssue.MixedSwitchState)
+    }
+    issues
+}
+
+pub fn annotation_is_valid(annotation: A11yAnnotation) -> bool {
+    validate_annotation(annotation).is_empty()
+}
+
+pub fn A11yAnnotation.describe_value(annotation: A11yAnnotation) -> str {
+    let parts: Vec<str> = []
+    let trimmed_value = annotation.value.trim()
+    if trimmed_value.len() > 0u64 {
+        parts.push(trimmed_value.clone())
+    }
+    let trimmed_description = annotation.description.trim()
+    if trimmed_description.len() > 0u64 {
+        parts.push(trimmed_description.clone())
+    }
+    match annotation.state.availability {
+        Availability.Disabled { reason } => parts.push(reason.label()),
+        Availability.Enabled => {}
+    }
+    match annotation.requirement {
+        FieldRequirement.Required => parts.push("required"),
+        FieldRequirement.Optional => parts.push("optional"),
+        FieldRequirement.NotApplicable => {}
+    }
+    match annotation.state.pressed {
+        PressState.Pressed => parts.push("pressed"),
+        PressState.Released => parts.push("not pressed"),
+        PressState.NotPressable => {}
+    }
+    match annotation.state.checked {
+        CheckedState.Mixed => parts.push("mixed"),
+        CheckedState.Checked | CheckedState.Unchecked | CheckedState.NotCheckable => {}
+    }
+    if annotation.state.read_only {
+        parts.push("read only")
+    }
+    std.text.join(parts, "; ")
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnnotationApplication {
+    pub flags: u8
+    pub use_describe: bool
+    pub use_describe_switch: bool
+    pub switch_checked: bool
+    pub use_describe_dialog: bool
+    pub parent_role_integration: bool
+    pub host_role: ui.engine.Role
+}
+
+pub fn annotation_application(annotation: A11yAnnotation) -> AnnotationApplication {
+    let role: A11yRole = annotation.role
+    AnnotationApplication {
+        flags: annotation.state.ui_flags()
+        use_describe: true
+        use_describe_switch: role is .Switch
+        switch_checked: annotation.state.checked is .Checked
+        use_describe_dialog: role is .Dialog
+        parent_role_integration: role.requires_parent_integration()
+        host_role: role.ui_role()
+    }
+}
+
+pub fn apply_annotation<Msg>(mut v: ui.View<Msg>, annotation: A11yAnnotation) -> AnnotationApplication {
+    let application = annotation_application(annotation)
+    if application.use_describe_switch {
+        v.describe_switch(application.switch_checked)
+    }
+    if application.use_describe_dialog {
+        v.describe_dialog()
+    }
+    let value: str = annotation.describe_value()
+    v.describe(application.flags, value)
+    application
+}
+
+pub fn annotation_snapshot(annotation: A11yAnnotation) -> str {
+    let state_labels = annotation.state.state_labels()
+    let labels_text = std.text.join(state_labels, ",")
+    let issues = validate_annotation(annotation)
+    let issue_labels: Vec<str> = []
+    for issue in issues {
+        issue_labels.push(issue.label())
+    }
+    let issues_text = std.text.join(issue_labels, ",")
+    let heading_text = match annotation.heading_level {
+        .Some(level) => level.tag()
+        .None => "none"
+    }
+    let source_text = annotation.name.source.label()
+    let requirement_text = annotation.requirement.label()
+    let flags: u8 = annotation.state.ui_flags()
+    let role_text = annotation.role.label()
+    let name_text = annotation.name.text
+    let description_text = annotation.description
+    let value_text = annotation.value
+    "role=${role_text};name=${name_text};source=${source_text};desc=${description_text};value=${value_text};heading=${heading_text};req=${requirement_text};flags=${flags};states=${labels_text};issues=${issues_text}"
+}
+
+pub fn annotation_application_snapshot(annotation: A11yAnnotation) -> str {
+    let application = annotation_application(annotation)
+    let switch_text = if application.use_describe_switch { "yes" } else { "no" }
+    let dialog_text = if application.use_describe_dialog { "yes" } else { "no" }
+    let parent_text = if application.parent_role_integration { "yes" } else { "no" }
+    let role_text = annotation.role.label()
+    "role=${role_text};flags=${application.flags};switch=${switch_text};checked=${application.switch_checked};dialog=${dialog_text};parent=${parent_text}"
+}
+
+pub fn semantic_tree_snapshot(nodes: Vec<A11yAnnotation>) -> str {
+    let lines: Vec<str> = []
+    for i in 0..nodes.len() {
+        match nodes.get_cloned(i) {
+            .Some(node) => lines.push(annotation_snapshot(node)),
+            .None => {}
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+@derive(Copy, Eq, Show)
+pub enum HitTargetStatus {
+    BelowMinimum
+    Minimum
+    Preferred
+    AbovePreferred
+}
+
+pub fn HitTargetStatus.label(status: HitTargetStatus) -> str {
+    match status {
+        HitTargetStatus.BelowMinimum => "below_minimum"
+        HitTargetStatus.Minimum => "minimum"
+        HitTargetStatus.Preferred => "preferred"
+        HitTargetStatus.AbovePreferred => "above_preferred"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct HitTargetMetrics {
+    pub rem_size: f32
+    pub height_pts: f32
+    pub pad_y_pts: f32
+    pub minimum_pts: f32
+    pub preferred_min_pts: f32
+    pub preferred_max_pts: f32
+    pub status: HitTargetStatus
+}
+
+@derive(Copy, Eq, Show)
+pub struct HitTargetTokens {
+    pub height_rem: f32
+    pub pad_y_rem: f32
+}
+
+pub fn hit_target_tokens() -> HitTargetTokens {
+    HitTargetTokens { height_rem: A11Y_CONTROL_HIT_HEIGHT_REM, pad_y_rem: A11Y_CONTROL_HIT_PAD_Y_REM }
+}
+
+pub fn hit_target_status(width_pts: f32, height_pts: f32) -> HitTargetStatus {
+    if !std.f32.is_finite(width_pts)
+        || !std.f32.is_finite(height_pts)
+        || width_pts <= 0.0
+        || height_pts <= 0.0
+    {
+        return HitTargetStatus.BelowMinimum
+    }
+    let smallest = if width_pts < height_pts { width_pts } else { height_pts }
+    if smallest < A11Y_MIN_HIT_TARGET_PTS {
+        HitTargetStatus.BelowMinimum
+    } else if smallest < A11Y_PREFERRED_HIT_TARGET_MIN_PTS {
+        HitTargetStatus.Minimum
+    } else if smallest <= A11Y_PREFERRED_HIT_TARGET_MAX_PTS {
+        HitTargetStatus.Preferred
+    } else {
+        HitTargetStatus.AbovePreferred
+    }
+}
+
+pub fn hit_target_metrics(rem: f32) -> HitTargetMetrics {
+    let safe_rem: f32 = if std.f32.is_finite(rem) && rem > 0.0 { rem } else { MIN_REM }
+    let height_pts: f32 = A11Y_CONTROL_HIT_HEIGHT_REM * safe_rem
+    HitTargetMetrics {
+        rem_size: safe_rem
+        height_pts
+        pad_y_pts: A11Y_CONTROL_HIT_PAD_Y_REM * safe_rem
+        minimum_pts: A11Y_MIN_HIT_TARGET_PTS
+        preferred_min_pts: A11Y_PREFERRED_HIT_TARGET_MIN_PTS
+        preferred_max_pts: A11Y_PREFERRED_HIT_TARGET_MAX_PTS
+        status: hit_target_status(height_pts, height_pts)
+    }
+}
+
+pub fn hit_target_min_height(rem: f32) -> f32 {
+    hit_target_metrics(rem).height_pts
+}
+
+pub fn hit_target_box(rem: f32, width: ui.Sizing) -> ui.Box {
+    ui.Box { w: width, h: .Fixed { pt: hit_target_min_height(rem) } }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FocusRingStatus {
+    Ready
+    MissingFocusFor
+    InsufficientContrast
+}
+
+pub fn FocusRingStatus.label(status: FocusRingStatus) -> str {
+    match status {
+        FocusRingStatus.Ready => "ready"
+        FocusRingStatus.MissingFocusFor => "missing_focus_for"
+        FocusRingStatus.InsufficientContrast => "insufficient_contrast"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FocusRingSelection {
+    pub background: PaletteToken
+    pub token: PaletteToken
+    pub color: Color
+    pub contrast: f32
+    pub minimum_contrast: f32
+    pub meets_contrast: bool
+    pub focus_for: ui.Id
+    pub focus_for_bound: bool
+    pub width_rem: f32
+    pub status: FocusRingStatus
+}
+
+pub fn focus_for_owner(scope: ui.Id, key: str) -> ui.Id {
+    scope.child(key)
+}
+
+pub fn focus_ring_width_rem(increased_contrast: bool) -> f32 {
+    if increased_contrast { A11Y_FOCUS_RING_INCREASED_WIDTH_REM } else { A11Y_FOCUS_RING_WIDTH_REM }
+}
+
+pub fn evaluate_focus_ring(
+    palette: Palette,
+    background: PaletteToken,
+    focus_for: ui.Id,
+    increased_contrast: bool,
+) -> FocusRingSelection {
+    let token = PaletteToken.FocusRing
+    let color = palette.color(token)
+    let background_color = palette.color(background)
+    let ratio = contrast_ratio(color, background_color)
+    let meets = contrast_meets(color, background_color, A11Y_FOCUS_RING_MIN_CONTRAST)
+    let bound = !focus_for.is_none()
+    let status = if !bound {
+        FocusRingStatus.MissingFocusFor
+    } else if !meets {
+        FocusRingStatus.InsufficientContrast
+    } else {
+        FocusRingStatus.Ready
+    }
+    FocusRingSelection {
+        background
+        token
+        color
+        contrast: ratio
+        minimum_contrast: A11Y_FOCUS_RING_MIN_CONTRAST
+        meets_contrast: meets
+        focus_for
+        focus_for_bound: bound
+        width_rem: focus_ring_width_rem(increased_contrast)
+        status
+    }
+}
+
+pub fn focus_ring_selection(
+    theme: PaletteTheme,
+    background: PaletteToken,
+    focus_for: ui.Id,
+    increased_contrast: bool = false,
+) -> FocusRingSelection {
+    evaluate_focus_ring(Palette.for_theme(theme), background, focus_for, increased_contrast)
+}
+
+pub fn focus_ring_snapshot(selection: FocusRingSelection) -> str {
+    let token_text = selection.token.name()
+    let background_text = selection.background.name()
+    let bound_text = if selection.focus_for_bound { "yes" } else { "no" }
+    let meets_text = if selection.meets_contrast { "yes" } else { "no" }
+    let width_text = std.text.fmt_f32_fixed(selection.width_rem, 4u64)
+    let status_text = selection.status.label()
+    "token=${token_text};background=${background_text};bound=${bound_text};meets=${meets_text};width=${width_text};status=${status_text}"
+}
+
+@derive(Copy, Eq, Show)
+pub enum MotionBehavior {
+    Animate
+    Instant
+}
+
+pub fn MotionBehavior.label(behavior: MotionBehavior) -> str {
+    match behavior {
+        MotionBehavior.Animate => "animate"
+        MotionBehavior.Instant => "instant"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BorderEmphasis {
+    Standard
+    Strong
+}
+
+pub fn BorderEmphasis.label(emphasis: BorderEmphasis) -> str {
+    match emphasis {
+        BorderEmphasis.Standard => "standard"
+        BorderEmphasis.Strong => "strong"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackdropMaterial {
+    Translucent
+    Opaque
+}
+
+pub fn BackdropMaterial.label(material: BackdropMaterial) -> str {
+    match material {
+        BackdropMaterial.Translucent => "translucent"
+        BackdropMaterial.Opaque => "opaque"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct A11yMotionProfile {
+    pub preference: prophesee_capture.platform.MotionPreference
+    pub behavior: MotionBehavior
+    pub allow_springs: bool
+    pub allow_pulses: bool
+    pub allow_stagger: bool
+}
+
+pub fn A11yMotionProfile.preference_label(profile: A11yMotionProfile) -> str {
+    match profile.preference {
+        prophesee_capture.platform.MotionPreference.Full => "full"
+        prophesee_capture.platform.MotionPreference.Reduced => "reduced"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct A11yContrastProfile {
+    pub preference: prophesee_capture.platform.ContrastPreference
+    pub increased: bool
+    pub border_emphasis: BorderEmphasis
+    pub focus_ring_width_rem: f32
+    pub differentiate_without_color: bool
+}
+
+pub fn A11yContrastProfile.preference_label(profile: A11yContrastProfile) -> str {
+    match profile.preference {
+        prophesee_capture.platform.ContrastPreference.Standard => "standard"
+        prophesee_capture.platform.ContrastPreference.Increased => "increased"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct A11yTransparencyProfile {
+    pub preference: prophesee_capture.platform.TransparencyPreference
+    pub reduced: bool
+    pub backdrop_material: BackdropMaterial
+    pub allow_blur: bool
+    pub surface_opaque: bool
+}
+
+pub fn A11yTransparencyProfile.preference_label(profile: A11yTransparencyProfile) -> str {
+    match profile.preference {
+        prophesee_capture.platform.TransparencyPreference.Full => "full"
+        prophesee_capture.platform.TransparencyPreference.Reduced => "reduced"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AccessibilityProfile {
+    pub motion: A11yMotionProfile
+    pub contrast: A11yContrastProfile
+    pub transparency: A11yTransparencyProfile
+}
+
+pub fn accessibility_profile(
+    prefs: prophesee_capture.platform.SystemPreferences,
+    differentiate_without_color: bool = false,
+) -> AccessibilityProfile {
+    let motion_preference = prophesee_capture.platform.resolve_motion(prefs)
+    let contrast_preference = prophesee_capture.platform.resolve_contrast(prefs)
+    let transparency_preference = prophesee_capture.platform.resolve_transparency(prefs)
+    let motion_reduced = motion_preference is .Reduced
+    let contrast_increased = contrast_preference is .Increased
+    let transparency_reduced = transparency_preference is .Reduced
+    AccessibilityProfile {
+        motion: A11yMotionProfile {
+            preference: motion_preference
+            behavior: if motion_reduced { MotionBehavior.Instant } else { MotionBehavior.Animate }
+            allow_springs: !motion_reduced
+            allow_pulses: !motion_reduced
+            allow_stagger: !motion_reduced
+        }
+        contrast: A11yContrastProfile {
+            preference: contrast_preference
+            increased: contrast_increased
+            border_emphasis: if contrast_increased { BorderEmphasis.Strong } else { BorderEmphasis.Standard }
+            focus_ring_width_rem: focus_ring_width_rem(contrast_increased)
+            differentiate_without_color
+        }
+        transparency: A11yTransparencyProfile {
+            preference: transparency_preference
+            reduced: transparency_reduced
+            backdrop_material: if transparency_reduced { BackdropMaterial.Opaque } else { BackdropMaterial.Translucent }
+            allow_blur: !transparency_reduced
+            surface_opaque: transparency_reduced
+        }
+    }
+}
+
+pub fn accessibility_profile_snapshot(profile: AccessibilityProfile) -> str {
+    let motion_preference = profile.motion.preference_label()
+    let motion_behavior = profile.motion.behavior.label()
+    let springs = if profile.motion.allow_springs { "yes" } else { "no" }
+    let pulses = if profile.motion.allow_pulses { "yes" } else { "no" }
+    let stagger = if profile.motion.allow_stagger { "yes" } else { "no" }
+    let contrast_preference = profile.contrast.preference_label()
+    let border = profile.contrast.border_emphasis.label()
+    let focus_width = std.text.fmt_f32_fixed(profile.contrast.focus_ring_width_rem, 4u64)
+    let differentiate = if profile.contrast.differentiate_without_color { "yes" } else { "no" }
+    let transparency_preference = profile.transparency.preference_label()
+    let material = profile.transparency.backdrop_material.label()
+    let blur = if profile.transparency.allow_blur { "yes" } else { "no" }
+    let opaque = if profile.transparency.surface_opaque { "yes" } else { "no" }
+    "motion=${motion_preference}/${motion_behavior};springs=${springs};pulses=${pulses};stagger=${stagger};contrast=${contrast_preference}/${border};focus_ring_rem=${focus_width};differentiate=${differentiate};transparency=${transparency_preference}/${material};blur=${blur};opaque=${opaque}"
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShortcutModifiers {
+    pub cmd: bool = false
+    pub shift: bool = false
+    pub opt: bool = false
+    pub ctrl: bool = false
+}
+
+pub fn ShortcutModifiers.is_none(modifiers: ShortcutModifiers) -> bool {
+    !modifiers.cmd && !modifiers.shift && !modifiers.opt && !modifiers.ctrl
+}
+
+pub fn ShortcutModifiers.label(modifiers: ShortcutModifiers) -> str {
+    let out: str = ""
+    if modifiers.cmd {
+        out.push("cmd+")
+    }
+    if modifiers.shift {
+        out.push("shift+")
+    }
+    if modifiers.opt {
+        out.push("opt+")
+    }
+    if modifiers.ctrl {
+        out.push("ctrl+")
+    }
+    out
+}
+
+pub fn ShortcutModifiers.to_ui(modifiers: ShortcutModifiers) -> ui.Mods {
+    ui.Mods { cmd: modifiers.cmd, shift: modifiers.shift, opt: modifiers.opt, ctrl: modifiers.ctrl }
+}
+
+@derive(Copy, Eq, Show)
+pub enum A11yKey {
+    Tab
+    Enter
+    Escape
+    Backspace
+    Space
+    Delete
+    Home
+    End
+    PageUp
+    PageDown
+    Left
+    Right
+    Up
+    Down
+    F { n: u8 }
+    Char { ch: u32 }
+}
+
+pub fn A11yKey.label(key: A11yKey) -> str {
+    match key {
+        A11yKey.Tab => "tab"
+        A11yKey.Enter => "enter"
+        A11yKey.Escape => "escape"
+        A11yKey.Backspace => "backspace"
+        A11yKey.Space => "space"
+        A11yKey.Delete => "delete"
+        A11yKey.Home => "home"
+        A11yKey.End => "end"
+        A11yKey.PageUp => "pageup"
+        A11yKey.PageDown => "pagedown"
+        A11yKey.Left => "left"
+        A11yKey.Right => "right"
+        A11yKey.Up => "up"
+        A11yKey.Down => "down"
+        A11yKey.F { n } => {
+            let out: str = "f"
+            out.push_u64(n.to_u64())
+            out
+        }
+        A11yKey.Char { ch } => {
+            let out: str = ""
+            out.push_char(std.text.Char(ch))
+            out
+        }
+    }
+}
+
+pub fn A11yKey.to_ui(key: A11yKey) -> ui.KeyIn {
+    match key {
+        A11yKey.Tab => ui.KeyIn.Tab
+        A11yKey.Enter => ui.KeyIn.Enter
+        A11yKey.Escape => ui.KeyIn.Escape
+        A11yKey.Backspace => ui.KeyIn.Backspace
+        A11yKey.Space => ui.KeyIn.Space
+        A11yKey.Delete => ui.KeyIn.Delete
+        A11yKey.Home => ui.KeyIn.Home
+        A11yKey.End => ui.KeyIn.End
+        A11yKey.PageUp => ui.KeyIn.PageUp
+        A11yKey.PageDown => ui.KeyIn.PageDown
+        A11yKey.Left => ui.KeyIn.Left
+        A11yKey.Right => ui.KeyIn.Right
+        A11yKey.Up => ui.KeyIn.Up
+        A11yKey.Down => ui.KeyIn.Down
+        A11yKey.F { n } => ui.KeyIn.F { n }
+        A11yKey.Char { ch } => ui.KeyIn.Char { ch }
+    }
+}
+
+pub fn A11yKey.from_ui(key: ui.KeyIn) -> Option<A11yKey> {
+    match key {
+        ui.KeyIn.Tab => .Some(A11yKey.Tab)
+        ui.KeyIn.Enter => .Some(A11yKey.Enter)
+        ui.KeyIn.Escape => .Some(A11yKey.Escape)
+        ui.KeyIn.Backspace => .Some(A11yKey.Backspace)
+        ui.KeyIn.Space => .Some(A11yKey.Space)
+        ui.KeyIn.Delete => .Some(A11yKey.Delete)
+        ui.KeyIn.Home => .Some(A11yKey.Home)
+        ui.KeyIn.End => .Some(A11yKey.End)
+        ui.KeyIn.PageUp => .Some(A11yKey.PageUp)
+        ui.KeyIn.PageDown => .Some(A11yKey.PageDown)
+        ui.KeyIn.Left => .Some(A11yKey.Left)
+        ui.KeyIn.Right => .Some(A11yKey.Right)
+        ui.KeyIn.Up => .Some(A11yKey.Up)
+        ui.KeyIn.Down => .Some(A11yKey.Down)
+        ui.KeyIn.F { n } => .Some(A11yKey.F { n })
+        ui.KeyIn.Char { ch } => .Some(A11yKey.Char { ch })
+        ui.KeyIn.Hotkey { id: _ } => .None
+    }
+}
+
+pub fn character_key(ch: u32) -> A11yKey {
+    let normalized: u32 = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
+    A11yKey.Char { ch: normalized }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShortcutAction {
+    DismissOverlay
+    ToggleCommandPalette
+    ToggleFocusView
+    DisarmShaker
+    StartRecording
+    StopRecording
+    OpenRecording
+    ReconnectAll
+    ToggleTheme
+    FocusNextGroup
+    FocusPreviousGroup
+}
+
+pub fn ShortcutAction.label(action: ShortcutAction) -> str {
+    match action {
+        ShortcutAction.DismissOverlay => "dismiss overlay"
+        ShortcutAction.ToggleCommandPalette => "toggle command palette"
+        ShortcutAction.ToggleFocusView => "toggle focus view"
+        ShortcutAction.DisarmShaker => "disarm shaker"
+        ShortcutAction.StartRecording => "start recording"
+        ShortcutAction.StopRecording => "stop recording"
+        ShortcutAction.OpenRecording => "open recording"
+        ShortcutAction.ReconnectAll => "reconnect all"
+        ShortcutAction.ToggleTheme => "toggle theme"
+        ShortcutAction.FocusNextGroup => "focus next group"
+        ShortcutAction.FocusPreviousGroup => "focus previous group"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShortcutContext {
+    Global
+    Capture
+    Replay
+    Dialog
+}
+
+pub fn ShortcutContext.label(context: ShortcutContext) -> str {
+    match context {
+        ShortcutContext.Global => "global"
+        ShortcutContext.Capture => "capture"
+        ShortcutContext.Replay => "replay"
+        ShortcutContext.Dialog => "dialog"
+    }
+}
+
+pub fn ShortcutContext.overlaps(context: ShortcutContext, other: ShortcutContext) -> bool {
+    context == other || context is .Global || other is .Global
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShortcutBinding {
+    pub action: ShortcutAction
+    pub key: A11yKey
+    pub modifiers: ShortcutModifiers
+    pub context: ShortcutContext = ShortcutContext.Global
+}
+
+pub fn shortcut_binding(
+    action: ShortcutAction,
+    key: A11yKey,
+    modifiers: ShortcutModifiers,
+    context: ShortcutContext,
+) -> ShortcutBinding {
+    ShortcutBinding { action, key, modifiers, context }
+}
+
+pub fn ShortcutBinding.chord(binding: ShortcutBinding) -> str {
+    let prefix = binding.modifiers.label()
+    let key_label = binding.key.label()
+    if prefix.len() == 0u64 { key_label } else { "${prefix}${key_label}" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShortcutRegistration {
+    Registered { index: u64 }
+    Updated { index: u64 }
+    Unchanged { index: u64 }
+    Conflict { index: u64, existing: ShortcutBinding }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShortcutConflict {
+    pub first_index: u64
+    pub second_index: u64
+    pub first: ShortcutBinding
+    pub second: ShortcutBinding
+}
+
+pub struct ShortcutRegistry {
+    pub bindings: Vec<ShortcutBinding>
+}
+
+pub fn ShortcutRegistry.new() -> ShortcutRegistry {
+    let bindings: Vec<ShortcutBinding> = []
+    ShortcutRegistry { bindings }
+}
+
+pub fn ShortcutRegistry.register(
+    mut registry: ShortcutRegistry,
+    binding: ShortcutBinding,
+) -> ShortcutRegistration {
+    let conflicted = false
+    let conflict_index = 0u64
+    let conflict_existing = binding
+    for i in 0..registry.bindings.len() {
+        if !conflicted {
+            match registry.bindings.get_cloned(i) {
+                .Some(existing) => {
+                    if existing.key == binding.key
+                        && existing.modifiers == binding.modifiers
+                        && existing.context.overlaps(binding.context)
+                        && existing.action != binding.action
+                    {
+                        conflicted = true
+                        conflict_index = i
+                        conflict_existing = existing
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    if conflicted {
+        return ShortcutRegistration.Conflict { index: conflict_index, existing: conflict_existing }
+    }
+    let replaced_index = Option<u64>.None
+    let unchanged_index = Option<u64>.None
+    for i in 0..registry.bindings.len() {
+        match registry.bindings.get_cloned(i) {
+            .Some(existing) => {
+                if existing.action == binding.action && existing.context == binding.context {
+                    if existing == binding {
+                        unchanged_index = .Some(i)
+                    } else if replaced_index is .None {
+                        replaced_index = .Some(i)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    match unchanged_index {
+        .Some(index) => {
+            return ShortcutRegistration.Unchanged { index }
+        }
+        .None => {}
+    }
+    match replaced_index {
+        .Some(index) => {
+            let updated: Vec<ShortcutBinding> = []
+            for i in 0..registry.bindings.len() {
+                match registry.bindings.get_cloned(i) {
+                    .Some(existing) => {
+                        if i == index {
+                            updated.push(binding)
+                        } else {
+                            updated.push(existing)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            registry.bindings = updated
+            ShortcutRegistration.Updated { index }
+        }
+        .None => {
+            let index = registry.bindings.len()
+            registry.bindings.push(binding)
+            ShortcutRegistration.Registered { index }
+        }
+    }
+}
+
+pub fn ShortcutRegistry.conflicts(registry: ShortcutRegistry) -> Vec<ShortcutConflict> {
+    let conflicts: Vec<ShortcutConflict> = []
+    let count = registry.bindings.len()
+    for i in 0..count {
+        let start = i + 1u64
+        for j in start..count {
+            let first_option = registry.bindings.get_cloned(i)
+            let second_option = registry.bindings.get_cloned(j)
+            match first_option {
+                .Some(first) => {
+                    match second_option {
+                        .Some(second) => {
+                            if first.key == second.key
+                                && first.modifiers == second.modifiers
+                                && first.context.overlaps(second.context)
+                                && first.action != second.action
+                            {
+                                conflicts.push(ShortcutConflict {
+                                    first_index: i
+                                    second_index: j
+                                    first
+                                    second
+                                })
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    conflicts
+}
+
+pub fn ShortcutRegistry.lookup(
+    registry: ShortcutRegistry,
+    key: A11yKey,
+    modifiers: ShortcutModifiers,
+    context: ShortcutContext,
+) -> Option<ShortcutAction> {
+    let exact = Option<ShortcutAction>.None
+    let global = Option<ShortcutAction>.None
+    for i in 0..registry.bindings.len() {
+        match registry.bindings.get_cloned(i) {
+            .Some(binding) => {
+                if binding.key == key && binding.modifiers == modifiers {
+                    if binding.context == context && exact is .None {
+                        exact = .Some(binding.action)
+                    }
+                    if binding.context is .Global && global is .None {
+                        global = .Some(binding.action)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    match exact {
+        .Some(action) => .Some(action)
+        .None => global
+    }
+}
+
+pub fn register_view_shortcut<Msg>(mut v: ui.View<Msg>, binding: ShortcutBinding, move msg: Msg) {
+    v.key(binding.key.to_ui(), binding.modifiers.to_ui(), move msg)
+}
+
+pub fn default_shortcuts() -> Vec<ShortcutBinding> {
+    let bindings: Vec<ShortcutBinding> = []
+    bindings.push(ShortcutBinding {
+        action: ShortcutAction.DismissOverlay
+        key: A11yKey.Escape
+        modifiers: ShortcutModifiers {}
+        context: ShortcutContext.Global
+    })
+    bindings.push(ShortcutBinding {
+        action: ShortcutAction.ToggleCommandPalette
+        key: character_key(107u32)
+        modifiers: ShortcutModifiers { cmd: true }
+        context: ShortcutContext.Global
+    })
+    bindings.push(ShortcutBinding {
+        action: ShortcutAction.ToggleTheme
+        key: character_key(116u32)
+        modifiers: ShortcutModifiers { cmd: true }
+        context: ShortcutContext.Global
+    })
+    bindings.push(ShortcutBinding {
+        action: ShortcutAction.ToggleFocusView
+        key: character_key(102u32)
+        modifiers: ShortcutModifiers { cmd: true, shift: true }
+        context: ShortcutContext.Global
+    })
+    bindings.push(ShortcutBinding {
+        action: ShortcutAction.DisarmShaker
+        key: character_key(100u32)
+        modifiers: ShortcutModifiers { cmd: true, shift: true }
+        context: ShortcutContext.Global
+    })
+    bindings
+}
+
+pub fn shortcut_registry_snapshot(registry: ShortcutRegistry) -> str {
+    let lines: Vec<str> = []
+    for i in 0..registry.bindings.len() {
+        match registry.bindings.get_cloned(i) {
+            .Some(binding) => {
+                let action_text = binding.action.label()
+                let chord_text = binding.chord()
+                let context_text = binding.context.label()
+                lines.push("${action_text}|${chord_text}|${context_text}")
+            }
+            .None => {}
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+@derive(Copy, Eq, Show)
+pub enum RovingOrientation {
+    Horizontal
+    Vertical
+    Both
+}
+
+pub fn RovingOrientation.accepts(orientation: RovingOrientation, key: A11yKey) -> bool {
+    match key {
+        A11yKey.Left | A11yKey.Right => orientation is .Horizontal || orientation is .Both
+        A11yKey.Up | A11yKey.Down => orientation is .Vertical || orientation is .Both
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FocusAvailability {
+    Focusable
+    Disabled { reason: DisabledReason }
+    Hidden
+}
+
+pub fn FocusAvailability.is_focusable(availability: FocusAvailability) -> bool {
+    availability is .Focusable
+}
+
+@derive(Eq, Show)
+pub struct RovingItem {
+    pub id: ui.Id
+    pub label: str
+    pub availability: FocusAvailability
+}
+
+pub fn RovingItem.focusable(id: ui.Id, label: str) -> RovingItem {
+    RovingItem { id, label: label.clone(), availability: FocusAvailability.Focusable }
+}
+
+pub fn RovingItem.disabled(id: ui.Id, label: str, reason: DisabledReason) -> RovingItem {
+    RovingItem { id, label: label.clone(), availability: FocusAvailability.Disabled { reason } }
+}
+
+pub fn RovingItem.hidden(id: ui.Id, label: str) -> RovingItem {
+    RovingItem { id, label: label.clone(), availability: FocusAvailability.Hidden }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FocusMoveReason {
+    Stayed
+    Arrow
+    Home
+    End
+    TypeAhead
+    Escape
+}
+
+@derive(Copy, Eq, Show)
+pub struct FocusTransition {
+    pub previous: Option<ui.Id>
+    pub current: Option<ui.Id>
+    pub moved: bool
+    pub consumed: bool
+    pub exits_group: bool
+    pub skipped: u64
+    pub reason: FocusMoveReason
+}
+
+pub struct RovingFocusGroup {
+    pub orientation: RovingOrientation
+    pub wrap: bool
+    pub items: Vec<RovingItem>
+    pub focused: Option<ui.Id>
+}
+
+priv fn roving_index_of_id(items: Vec<RovingItem>, id: ui.Id) -> Option<u64> {
+    for i in 0..items.len() {
+        match items.get_view(i) {
+            .Some(item) => {
+                if item.id == id {
+                    return .Some(i)
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn roving_id_at(items: Vec<RovingItem>, index: u64) -> Option<ui.Id> {
+    match items.get_view(index) {
+        .Some(item) => .Some(item.id),
+        .None => .None,
+    }
+}
+
+priv fn roving_item_focusable(items: Vec<RovingItem>, id: ui.Id) -> bool {
+    match roving_index_of_id(items, id) {
+        .Some(index) => match items.get_view(index) {
+            .Some(item) => item.availability.is_focusable(),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn roving_edge_index(items: Vec<RovingItem>, last: bool) -> (Option<u64>, u64) {
+    let skipped = 0u64
+    let count = items.len()
+    if count == 0u64 {
+        return (.None, 0u64)
+    }
+    if last {
+        let i = count
+        while i > 0u64 {
+            i -= 1u64
+            match items.get_view(i) {
+                .Some(item) => {
+                    if item.availability.is_focusable() {
+                        return (.Some(i), skipped)
+                    }
+                    skipped += 1u64
+                }
+                .None => {}
+            }
+        }
+    } else {
+        let i = 0u64
+        while i < count {
+            match items.get_view(i) {
+                .Some(item) => {
+                    if item.availability.is_focusable() {
+                        return (.Some(i), skipped)
+                    }
+                    skipped += 1u64
+                }
+                .None => {}
+            }
+            i += 1u64
+        }
+    }
+    (.None, skipped)
+}
+
+priv fn roving_next_index(
+    items: Vec<RovingItem>,
+    from: u64,
+    forward: bool,
+    wrap: bool,
+) -> (Option<u64>, u64) {
+    let count = items.len()
+    if count == 0u64 {
+        return (.None, 0u64)
+    }
+    let skipped = 0u64
+    let steps = 0u64
+    let index = from
+    while steps < count {
+        if forward {
+            if index + 1u64 < count {
+                index += 1u64
+            } else if wrap {
+                index = 0u64
+            } else {
+                break
+            }
+        } else {
+            if index > 0u64 {
+                index -= 1u64
+            } else if wrap {
+                index = count - 1u64
+            } else {
+                break
+            }
+        }
+        steps += 1u64
+        match items.get_view(index) {
+            .Some(item) => {
+                if item.availability.is_focusable() {
+                    return (.Some(index), skipped)
+                }
+                skipped += 1u64
+            }
+            .None => {}
+        }
+    }
+    (.None, skipped)
+}
+
+priv fn roving_type_ahead_index(
+    items: Vec<RovingItem>,
+    prefix: str,
+    current: Option<u64>,
+) -> (Option<u64>, u64) {
+    let lower_prefix = std.text.lower(prefix)
+    let count = items.len()
+    if count == 0u64 || lower_prefix.len() == 0u64 {
+        return (.None, 0u64)
+    }
+    let skipped = 0u64
+    let steps = 0u64
+    while steps < count {
+        let index = match current {
+            .Some(base) => (base + 1u64 + steps) % count,
+            .None => steps % count,
+        }
+        match items.get_view(index) {
+            .Some(item) => {
+                let focusable = item.availability.is_focusable()
+                if focusable && std.text.lower(item.label).starts_with(lower_prefix) {
+                    return (.Some(index), skipped)
+                }
+                if !focusable {
+                    skipped += 1u64
+                }
+            }
+            .None => {}
+        }
+        steps += 1u64
+    }
+    (.None, skipped)
+}
+
+pub fn RovingFocusGroup.new(
+    orientation: RovingOrientation,
+    wrap: bool,
+    items: Vec<RovingItem>,
+) -> RovingFocusGroup {
+    let initial = Option<ui.Id>.None
+    for i in 0..items.len() {
+        if initial is .None {
+            match items.get_view(i) {
+                .Some(item) => {
+                    if item.availability.is_focusable() {
+                        initial = .Some(item.id)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    RovingFocusGroup {
+        orientation
+        wrap
+        items: items.clone()
+        focused: initial
+    }
+}
+
+pub fn RovingFocusGroup.focusable_count(group: RovingFocusGroup) -> u64 {
+    let count = 0u64
+    for i in 0..group.items.len() {
+        match group.items.get_view(i) {
+            .Some(item) => {
+                if item.availability.is_focusable() {
+                    count += 1u64
+                }
+            }
+            .None => {}
+        }
+    }
+    count
+}
+
+pub fn RovingFocusGroup.tab_stop(group: RovingFocusGroup) -> Option<ui.Id> {
+    match group.focused {
+        .Some(id) => {
+            if roving_item_focusable(group.items, id) {
+                return .Some(id)
+            }
+        }
+        .None => {}
+    }
+    let (target, _skipped) = roving_edge_index(group.items, false)
+    match target {
+        .Some(index) => roving_id_at(group.items, index),
+        .None => .None,
+    }
+}
+
+pub fn RovingFocusGroup.is_tab_stop(group: RovingFocusGroup, id: ui.Id) -> bool {
+    match group.tab_stop() {
+        .Some(stop_id) => stop_id == id,
+        .None => false,
+    }
+}
+
+pub fn RovingFocusGroup.focus(mut group: RovingFocusGroup, id: ui.Id) -> bool {
+    if !roving_item_focusable(group.items, id) {
+        return false
+    }
+    let previous = group.focused
+    group.focused = .Some(id)
+    let target: Option<ui.Id> = .Some(id)
+    previous != target
+}
+
+pub fn RovingFocusGroup.on_key(
+    mut group: RovingFocusGroup,
+    key: A11yKey,
+    type_ahead: str,
+) -> FocusTransition {
+    let previous = group.focused
+    let prefix = type_ahead.trim()
+    if prefix.len() > 0u64 {
+        let current_index = match previous {
+            .Some(id) => roving_index_of_id(group.items, id),
+            .None => Option<u64>.None,
+        }
+        let (matched, skipped) = roving_type_ahead_index(group.items, prefix, current_index)
+        let current = match matched {
+            .Some(index) => match roving_id_at(group.items, index) {
+                .Some(id) => {
+                    group.focused = .Some(id)
+                    Option<ui.Id>.Some { value: id }
+                }
+                .None => previous,
+            },
+            .None => previous,
+        }
+        let moved = current != previous
+        return FocusTransition {
+            previous
+            current
+            moved
+            consumed: true
+            exits_group: false
+            skipped
+            reason: FocusMoveReason.TypeAhead
+        }
+    }
+    if key is .Escape {
+        return FocusTransition {
+            previous
+            current: previous
+            moved: false
+            consumed: true
+            exits_group: true
+            skipped: 0u64
+            reason: FocusMoveReason.Escape
+        }
+    }
+    match key {
+        A11yKey.Left | A11yKey.Right | A11yKey.Up | A11yKey.Down => {
+            if !group.orientation.accepts(key) {
+                return FocusTransition {
+                    previous
+                    current: previous
+                    moved: false
+                    consumed: false
+                    exits_group: false
+                    skipped: 0u64
+                    reason: FocusMoveReason.Stayed
+                }
+            }
+            let forward = (key is .Right) || (key is .Down)
+            let from_index = match previous {
+                .Some(id) => roving_index_of_id(group.items, id),
+                .None => Option<u64>.None,
+            }
+            let (target, skipped) = match from_index {
+                .Some(index) => roving_next_index(group.items, index, forward, group.wrap),
+                .None => roving_edge_index(group.items, !forward),
+            }
+            let current = match target {
+                .Some(index) => match roving_id_at(group.items, index) {
+                    .Some(id) => {
+                        group.focused = .Some(id)
+                        Option<ui.Id>.Some { value: id }
+                    }
+                    .None => previous,
+                },
+                .None => previous,
+            }
+            let moved = current != previous
+            FocusTransition {
+                previous
+                current
+                moved
+                consumed: true
+                exits_group: false
+                skipped
+                reason: FocusMoveReason.Arrow
+            }
+        }
+        A11yKey.Home | A11yKey.End => {
+            let last = key is .End
+            let (target, skipped) = roving_edge_index(group.items, last)
+            let current = match target {
+                .Some(index) => match roving_id_at(group.items, index) {
+                    .Some(id) => {
+                        group.focused = .Some(id)
+                        Option<ui.Id>.Some { value: id }
+                    }
+                    .None => previous,
+                },
+                .None => previous,
+            }
+            let moved = current != previous
+            let reason = if last { FocusMoveReason.End } else { FocusMoveReason.Home }
+            FocusTransition {
+                previous
+                current
+                moved
+                consumed: true
+                exits_group: false
+                skipped
+                reason
+            }
+        }
+        _ => FocusTransition {
+            previous
+            current: previous
+            moved: false
+            consumed: false
+            exits_group: false
+            skipped: 0u64
+            reason: FocusMoveReason.Stayed
+        }
+    }
+}
+
+pub fn skip_focus_traversal(
+    items: Vec<RovingItem>,
+    from: ui.Id,
+    forward: bool,
+    wrap: bool = true,
+) -> Option<ui.Id> {
+    let from_index = roving_index_of_id(items, from)
+    let (target, _skipped) = match from_index {
+        .Some(index) => roving_next_index(items, index, forward, wrap),
+        .None => roving_edge_index(items, !forward),
+    }
+    match target {
+        .Some(index) => roving_id_at(items, index),
+        .None => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnnouncementPriority {
+    Polite
+    Assertive
+}
+
+pub fn AnnouncementPriority.label(priority: AnnouncementPriority) -> str {
+    match priority {
+        AnnouncementPriority.Polite => "polite"
+        AnnouncementPriority.Assertive => "assertive"
+    }
+}
+
+pub fn AnnouncementPriority.is_polite(priority: AnnouncementPriority) -> bool {
+    priority is .Polite
+}
+
+@derive(Eq, Show)
+pub struct AnnouncementDelivery {
+    pub id: u64
+    pub text: str
+    pub priority: AnnouncementPriority
+    pub polite: bool
+    pub dismiss_on_escape: bool
+    pub return_focus: ui.Id
+}
+
+@derive(Eq, Show)
+pub struct Announcement {
+    pub id: u64
+    pub text: str
+    pub priority: AnnouncementPriority
+    pub dismiss_on_escape: bool
+    pub return_focus: ui.Id
+}
+
+pub fn Announcement.delivery(announcement: Announcement) -> AnnouncementDelivery {
+    AnnouncementDelivery {
+        id: announcement.id
+        text: announcement.text.clone()
+        priority: announcement.priority
+        polite: announcement.priority.is_polite()
+        dismiss_on_escape: announcement.dismiss_on_escape
+        return_focus: announcement.return_focus
+    }
+}
+
+pub fn announcement_delivery_snapshot(delivery: AnnouncementDelivery) -> str {
+    let priority_text = delivery.priority.label()
+    let polite_text = if delivery.polite { "yes" } else { "no" }
+    let dismiss_text = if delivery.dismiss_on_escape { "yes" } else { "no" }
+    let focus_text = if delivery.return_focus.is_none() { "none" } else { "set" }
+    "id=${delivery.id};priority=${priority_text};polite=${polite_text};dismiss=${dismiss_text};focus=${focus_text};text=${delivery.text}"
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnnouncementAdmission {
+    Queued { id: u64 }
+    Escalated { id: u64 }
+    Deduplicated { id: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnnouncementError {
+    EmptyText
+    Capacity { limit: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DismissOutcome {
+    Dismissed { id: u64, focus_return: ui.Id }
+    NotDismissible { id: u64 }
+    Missing { id: u64 }
+    Nothing
+}
+
+pub fn DismissOutcome.focus_target(outcome: DismissOutcome) -> Option<ui.Id> {
+    match outcome {
+        DismissOutcome.Dismissed { id: _, focus_return } => {
+            if focus_return.is_none() {
+                .None
+            } else {
+                .Some(focus_return)
+            }
+        }
+        DismissOutcome.NotDismissible { id: _ } => .None
+        DismissOutcome.Missing { id: _ } => .None
+        DismissOutcome.Nothing => .None
+    }
+}
+
+pub fn DismissOutcome.label(outcome: DismissOutcome) -> str {
+    match outcome {
+        DismissOutcome.Dismissed { id, focus_return } => {
+            let focus_text = if focus_return.is_none() { "none" } else { "set" }
+            "dismissed:${id}:focus=${focus_text}"
+        }
+        DismissOutcome.NotDismissible { id } => "not_dismissible:${id}"
+        DismissOutcome.Missing { id } => "missing:${id}"
+        DismissOutcome.Nothing => "nothing"
+    }
+}
+
+pub struct LiveAnnouncementQueue {
+    pub pending: Vec<Announcement>
+    pub active: Option<Announcement>
+    pub next_id: u64
+    pub limit: u64
+    pub total_announced: u64
+    pub total_deduplicated: u64
+    pub total_escalated: u64
+    pub total_dismissed: u64
+    pub max_pending_seen: u64
+}
+
+pub fn LiveAnnouncementQueue.new() -> LiveAnnouncementQueue {
+    let pending: Vec<Announcement> = []
+    LiveAnnouncementQueue {
+        pending
+        active: Option<Announcement>.None
+        next_id: 1u64
+        limit: A11Y_MAX_LIVE_ANNOUNCEMENTS
+        total_announced: 0u64
+        total_deduplicated: 0u64
+        total_escalated: 0u64
+        total_dismissed: 0u64
+        max_pending_seen: 0u64
+    }
+}
+
+pub fn LiveAnnouncementQueue.with_limit(limit: u64) -> LiveAnnouncementQueue {
+    let queue = LiveAnnouncementQueue.new()
+    queue.limit = limit
+    queue
+}
+
+pub fn LiveAnnouncementQueue.pending_count(queue: LiveAnnouncementQueue) -> u64 {
+    queue.pending.len()
+}
+
+pub fn LiveAnnouncementQueue.is_empty(queue: LiveAnnouncementQueue) -> bool {
+    queue.pending.len() == 0u64 && queue.active is .None
+}
+
+pub fn LiveAnnouncementQueue.current(queue: LiveAnnouncementQueue) -> Option<Announcement> {
+    queue.active.clone()
+}
+
+pub fn LiveAnnouncementQueue.enqueue(
+    mut queue: LiveAnnouncementQueue,
+    text: str,
+    priority: AnnouncementPriority,
+    dismiss_on_escape: bool,
+    return_focus: ui.Id,
+) -> Result<AnnouncementAdmission, AnnouncementError> {
+    let trimmed: str = text.trim().clone()
+    if trimmed.len() == 0u64 {
+        return .Err(AnnouncementError.EmptyText)
+    }
+    let active_snapshot = queue.active.clone()
+    match active_snapshot {
+        .Some(entry) => {
+            if entry.text == trimmed {
+                let entry_id = entry.id
+                if (entry.priority is .Polite) && (priority is .Assertive) {
+                    let updated = entry
+                    updated.priority = AnnouncementPriority.Assertive
+                    queue.active = .Some(updated)
+                    queue.total_escalated += 1u64
+                    return .Ok(AnnouncementAdmission.Escalated { id: entry_id })
+                }
+                queue.total_deduplicated += 1u64
+                return .Ok(AnnouncementAdmission.Deduplicated { id: entry_id })
+            }
+        }
+        .None => {}
+    }
+    let found = false
+    let found_id = 0u64
+    let found_priority = AnnouncementPriority.Polite
+    let found_index = 0u64
+    for i in 0..queue.pending.len() {
+        match queue.pending.get_view(i) {
+            .Some(entry) => {
+                if !found && entry.text == trimmed {
+                    found = true
+                    found_id = entry.id
+                    found_priority = entry.priority
+                    found_index = i
+                }
+            }
+            .None => {}
+        }
+    }
+    if found {
+        if (found_priority is .Polite) && (priority is .Assertive) {
+            let remaining: Vec<Announcement> = []
+            for i in 0..queue.pending.len() {
+                match queue.pending.get_cloned(i) {
+                    .Some(entry) => {
+                        if i == found_index {
+                            let updated = entry
+                            updated.priority = AnnouncementPriority.Assertive
+                            remaining.push(updated)
+                        } else {
+                            remaining.push(entry)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            queue.pending = remaining
+            queue.total_escalated += 1u64
+            return .Ok(AnnouncementAdmission.Escalated { id: found_id })
+        }
+        queue.total_deduplicated += 1u64
+        return .Ok(AnnouncementAdmission.Deduplicated { id: found_id })
+    }
+    if queue.pending.len() >= queue.limit {
+        return .Err(AnnouncementError.Capacity { limit: queue.limit })
+    }
+    let id = queue.next_id
+    queue.next_id += 1u64
+    if queue.next_id == 0u64 {
+        queue.next_id = 1u64
+    }
+    queue.pending.push(Announcement {
+        id
+        text: trimmed
+        priority
+        dismiss_on_escape
+        return_focus
+    })
+    if queue.pending.len() > queue.max_pending_seen {
+        queue.max_pending_seen = queue.pending.len()
+    }
+    .Ok(AnnouncementAdmission.Queued { id })
+}
+
+pub fn LiveAnnouncementQueue.activate_next(mut queue: LiveAnnouncementQueue) -> Option<Announcement> {
+    if queue.active is .Some(_) {
+        return .None
+    }
+    if queue.pending.len() == 0u64 {
+        return .None
+    }
+    let assertive_index = Option<u64>.None
+    for i in 0..queue.pending.len() {
+        if assertive_index is .None {
+            match queue.pending.get_view(i) {
+                .Some(entry) => {
+                    if entry.priority is .Assertive {
+                        assertive_index = .Some(i)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let chosen_index = match assertive_index {
+        .Some(index) => index,
+        .None => 0u64,
+    }
+    let remaining: Vec<Announcement> = []
+    let picked = Option<Announcement>.None
+    let picked_done = false
+    for i in 0..queue.pending.len() {
+        match queue.pending.get_cloned(i) {
+            .Some(entry) => {
+                if i == chosen_index && !picked_done {
+                    picked = .Some(entry)
+                    picked_done = true
+                } else {
+                    remaining.push(entry)
+                }
+            }
+            .None => {}
+        }
+    }
+    queue.pending = remaining
+    match picked {
+        .Some(entry) => {
+            queue.active = .Some(entry.clone())
+            queue.total_announced += 1u64
+            .Some(entry)
+        }
+        .None => .None,
+    }
+}
+
+pub fn LiveAnnouncementQueue.finish_active(mut queue: LiveAnnouncementQueue) -> Option<u64> {
+    let previous = queue.active.clone()
+    match previous {
+        .Some(entry) => {
+            let id = entry.id
+            queue.active = Option<Announcement>.None
+            .Some(id)
+        }
+        .None => .None,
+    }
+}
+
+pub fn LiveAnnouncementQueue.dismiss_on_escape(mut queue: LiveAnnouncementQueue) -> DismissOutcome {
+    let current = queue.active.clone()
+    match current {
+        .Some(entry) => {
+            if !entry.dismiss_on_escape {
+                return DismissOutcome.NotDismissible { id: entry.id }
+            }
+            let id = entry.id
+            let focus_return = entry.return_focus
+            queue.active = Option<Announcement>.None
+            queue.total_dismissed += 1u64
+            DismissOutcome.Dismissed { id, focus_return }
+        }
+        .None => DismissOutcome.Nothing,
+    }
+}
+
+pub fn LiveAnnouncementQueue.dismiss(mut queue: LiveAnnouncementQueue, id: u64) -> DismissOutcome {
+    let active_snapshot = queue.active.clone()
+    match active_snapshot {
+        .Some(entry) => {
+            if entry.id == id {
+                let focus_return = entry.return_focus
+                queue.active = Option<Announcement>.None
+                queue.total_dismissed += 1u64
+                return DismissOutcome.Dismissed { id, focus_return }
+            }
+        }
+        .None => {}
+    }
+    let found = false
+    let remaining: Vec<Announcement> = []
+    for i in 0..queue.pending.len() {
+        match queue.pending.get_cloned(i) {
+            .Some(entry) => {
+                if entry.id == id {
+                    found = true
+                } else {
+                    remaining.push(entry)
+                }
+            }
+            .None => {}
+        }
+    }
+    if found {
+        queue.pending = remaining
+        queue.total_dismissed += 1u64
+        return DismissOutcome.Dismissed { id, focus_return: ui.NO_KEY }
+    }
+    DismissOutcome.Missing { id }
+}
+
+pub fn LiveAnnouncementQueue.on_key(
+    mut queue: LiveAnnouncementQueue,
+    key: A11yKey,
+    modifiers: ShortcutModifiers,
+) -> DismissOutcome {
+    if key is .Escape && modifiers.is_none() {
+        return queue.dismiss_on_escape()
+    }
+    DismissOutcome.Nothing
+}
