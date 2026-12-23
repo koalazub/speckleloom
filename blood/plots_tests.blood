@@ -1,0 +1,644 @@
+namespace prophesee_capture
+
+priv fn plot_test_snapshot_f32(value: f32) -> str {
+    std.text.fmt_f32_fixed(value, 4u64)
+}
+
+priv fn plot_test_ready_model(kind: PlotKind, provenance: PlotProvenance) -> PlotModel fails { PlotError } {
+    let model = PlotModel.for_kind(
+        kind,
+        PlotState.Ready,
+        provenance,
+        PlotRange { min: 0.0, max: 2.0 },
+        PlotRange { min: 0.0, max: 1.0 },
+    )
+    let raw: [PlotSample] = [
+        PlotSample { x: 0.0, y: 0.0 },
+        PlotSample { x: 1.0, y: 0.5 },
+        PlotSample { x: 2.0, y: 1.0 },
+    ]
+    let policy = PlotDownsamplePolicy { mode: PlotDownsampleMode.MinMaxEnvelope, max_points: 16u64 }
+    let series = PlotSeries.new("Signal", raw, policy)?
+    model.series.push(series)
+    model
+}
+
+priv fn plot_test_axis_snapshot(axis: PlotAxisScene) -> str {
+    let parts: Vec<str> = []
+    for tick in axis.ticks {
+        parts.push("${tick.label}@${plot_test_snapshot_f32(tick.position)}")
+    }
+    "${axis.title}|${axis.unit_symbol}|${axis.scale.label()}|${std.text.join(parts, ";")}"
+}
+
+priv fn plot_test_scene_snapshot(scene: PlotScene) -> str {
+    let lines: Vec<str> = []
+    lines.push("title=${scene.title}")
+    lines.push("state=${scene.status_badge.label}|${scene.status_message}")
+    lines.push("provenance=${scene.provenance_badge.label}|${scene.provenance_badge.tone.label()}")
+    lines.push("x=${plot_test_axis_snapshot(scene.x_axis)}")
+    lines.push("y=${plot_test_axis_snapshot(scene.y_axis)}")
+    let area = scene.layout.plot_area
+    lines.push("area=${plot_test_snapshot_f32(area.x)},${plot_test_snapshot_f32(area.y)},${plot_test_snapshot_f32(area.w)},${plot_test_snapshot_f32(area.h)}")
+    for series in scene.series {
+        let points: Vec<str> = []
+        for point in series.points {
+            points.push("${plot_test_snapshot_f32(point.u)}:${plot_test_snapshot_f32(point.v)}")
+        }
+        lines.push("series=${series.label}|${series.source_samples}|${series.downsampled}|${std.text.join(points, ";")}")
+    }
+    for band in scene.bands {
+        lines.push("band=${band.kind.label()}|${band.label}|${plot_test_snapshot_f32(band.start)}:${plot_test_snapshot_f32(band.end)}")
+    }
+    for marker in scene.markers {
+        lines.push("marker=${marker.kind.label()}|${marker.label}|${plot_test_snapshot_f32(marker.position)}")
+    }
+    for legend in scene.legends {
+        lines.push("legend=${legend.role.label()}|${legend.label}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn plot_test_state_snapshot(scene: PlotScene) -> str {
+    "${scene.state.label()}|${scene.status_badge.label}|${scene.status_message}|${scene.provenance_badge.label}|${scene.provenance_badge.tone.label()}|${scene.series.len()}|${scene.bands.len()}|${scene.markers.len()}"
+}
+
+priv fn plot_test_samples_snapshot(samples: Vec<PlotSample>) -> str {
+    let parts: Vec<str> = []
+    for sample in samples {
+        parts.push("${std.text.fmt_f64_fixed(sample.x, 3u64)}:${std.text.fmt_f64_fixed(sample.y, 3u64)}")
+    }
+    std.text.join(parts, ";")
+}
+
+test "plot axes expose units labels and bounded deterministic ticks" {
+    let bounds = PlotBounds { x: 0.0, y: 0.0, w: 480.0, h: 240.0 }
+    let needle = plot_test_ready_model(PlotKind.NeedleDisplacement, PlotProvenance.Live)?
+    let scene = plot_scene(needle, bounds, 14.0)?
+    assert scene.x_axis.unit is .Millisecond
+    assert scene.x_axis.unit_symbol == "ms"
+    assert scene.x_axis.title == "Time (ms)"
+    assert scene.y_axis.unit is .Millimeter
+    assert scene.y_axis.unit_symbol == "mm"
+    assert scene.y_axis.title == "Needle displacement (mm)"
+    assert scene.x_axis.ticks.len() >= 2u64 && scene.x_axis.ticks.len() <= PLOT_MAX_TICKS
+    assert scene.y_axis.ticks.len() >= 2u64 && scene.y_axis.ticks.len() <= PLOT_MAX_TICKS
+    for tick in scene.x_axis.ticks {
+        assert tick.position >= 0.0 && tick.position <= 1.0
+        assert !tick.label.contains("e") && !tick.label.contains("E")
+    }
+    for tick in scene.y_axis.ticks {
+        assert tick.position >= 0.0 && tick.position <= 1.0
+        assert !tick.label.contains("e") && !tick.label.contains("E")
+    }
+    assert scene.layout.plot_area.x > scene.layout.bounds.x
+    assert scene.layout.plot_area.y > scene.layout.bounds.y
+    assert scene.layout.plot_area.x + scene.layout.plot_area.w <= bounds.x + bounds.w
+    assert scene.layout.plot_area.y + scene.layout.plot_area.h <= bounds.y + bounds.h
+    assert scene.layout.metrics.heading_font_pts == 14.0 * PLOT_HEADING_FONT_REM
+    let fallback = plot_layout_metrics(0.0)
+    assert fallback.rem == MIN_REM
+    let tiny = plot_canvas_layout(PlotBounds { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, 14.0)
+    assert tiny.plot_area.w == 0.0 && tiny.plot_area.h == 0.0
+
+    let expectations: [(PlotKind, PlotUnit, PlotUnit)] = [
+        (PlotKind.NeedleLvdtVoltage, PlotUnit.Millisecond, PlotUnit.Volt),
+        (PlotKind.NeedleDriveWaveform, PlotUnit.Millisecond, PlotUnit.Volt),
+        (PlotKind.PiezoContact, PlotUnit.Millisecond, PlotUnit.Count),
+        (PlotKind.PiezoQuantile, PlotUnit.Millisecond, PlotUnit.Count),
+        (PlotKind.PiezoOnset, PlotUnit.Millisecond, PlotUnit.Count),
+        (PlotKind.ScopeSignal, PlotUnit.Millisecond, PlotUnit.Volt),
+        (PlotKind.EventRate, PlotUnit.Millisecond, PlotUnit.Hertz),
+        (PlotKind.ActivityTimeline, PlotUnit.Millisecond, PlotUnit.Count),
+        (PlotKind.Sparkline, PlotUnit.Millisecond, PlotUnit.Count),
+    ]
+    for entry in expectations {
+        let (kind, x_unit, y_unit) = entry
+        assert kind.x_unit() == x_unit && kind.y_unit() == y_unit
+        let model = plot_test_ready_model(kind, PlotProvenance.Live)?
+        let rendered = plot_scene(model, bounds, 14.0)?
+        assert rendered.x_axis.unit == x_unit && rendered.y_axis.unit == y_unit
+        assert rendered.x_axis.title == "${kind.x_label()} (${x_unit.symbol()})"
+        assert rendered.y_axis.title == "${kind.y_label()} (${y_unit.symbol()})"
+    }
+    assert PlotUnit.Micrometer.symbol() == "µm"
+    assert PlotUnit.Second.symbol() == "s"
+    assert PlotUnit.Unitless.symbol() == ""
+    assert PlotKind.Sparkline.is_compact()
+    assert !PlotKind.ScopeSignal.is_compact()
+
+    let snapshot = plot_test_scene_snapshot(scene)
+    std.test.expect(snapshot, "title=Needle displacement\nstate=|\nprovenance=LIVE|live\nx=Time (ms)|ms|linear|0.0@0.0000;0.5@0.2500;1.0@0.5000;1.5@0.7500;2.0@1.0000\ny=Needle displacement (mm)|mm|linear|0.0@0.0000;0.2@0.2000;0.4@0.4000;0.6@0.6000;0.8@0.8000;1.0@1.0000\narea=45.5000,7.0000,427.5000,205.0000\nseries=Signal|3|false|0.0000:0.0000;0.5000:0.5000;1.0000:1.0000")
+}
+
+test "plot downsampling bounds samples bytes and preserves extrema" {
+    let raw: Vec<PlotSample> = []
+    for i in 0u64..1000u64 {
+        let x = i.to_f64() / 1000.0
+        let y: f64 = if i == 777u64 {
+            9.0
+        } else if i == 123u64 {
+            -4.0
+        } else {
+            (i % 7u64).to_f64() * 0.01
+        }
+        raw.push(PlotSample { x, y })
+    }
+    let policy = PlotDownsamplePolicy { mode: PlotDownsampleMode.MinMaxEnvelope, max_points: 64u64 }
+    let down = downsample_plot_samples(raw.view_of(), policy)?
+    assert down.source_count == 1000u64
+    assert down.mode is .MinMaxEnvelope
+    assert down.samples.len() <= 64u64 && down.samples.len() >= 2u64
+    let has_peak: bool = false
+    let has_trough: bool = false
+    for sample in down.samples {
+        if sample.y == 9.0 {
+            has_peak = true
+        }
+        if sample.y == -4.0 {
+            has_trough = true
+        }
+    }
+    assert has_peak && has_trough
+    let again = downsample_plot_samples(raw.view_of(), policy)?
+    assert again.samples.len() == down.samples.len()
+    for i in 0u64..down.samples.len() {
+        match down.samples.get_view(i) {
+            .Some(first) => {
+                match again.samples.get_view(i) {
+                    .Some(second) => {
+                        assert first.x == second.x && first.y == second.y
+                    }
+                    .None => assert false
+                }
+            }
+            .None => assert false
+        }
+    }
+    let snapshot = plot_test_samples_snapshot(down.samples)
+    assert snapshot.len() > 0u64
+    std.test.expect(snapshot, "0.000:0.000;0.006:0.060;0.034:0.060;0.035:0.000;0.069:0.060;0.070:0.000;0.097:0.060;0.123:-4.000;0.132:0.060;0.133:0.000;0.160:0.060;0.161:0.000;0.195:0.060;0.196:0.000;0.224:0.000;0.230:0.060;0.258:0.060;0.259:0.000;0.287:0.000;0.293:0.060;0.321:0.060;0.322:0.000;0.349:0.060;0.350:0.000;0.384:0.060;0.385:0.000;0.412:0.060;0.413:0.000;0.447:0.060;0.448:0.000;0.475:0.060;0.476:0.000;0.504:0.000;0.510:0.060;0.538:0.060;0.539:0.000;0.566:0.060;0.567:0.000;0.601:0.060;0.602:0.000;0.629:0.060;0.630:0.000;0.664:0.060;0.665:0.000;0.692:0.060;0.693:0.000;0.721:0.000;0.727:0.060;0.756:0.000;0.777:9.000;0.783:0.060;0.784:0.000;0.818:0.060;0.819:0.000;0.846:0.060;0.847:0.000;0.881:0.060;0.882:0.000;0.909:0.060;0.910:0.000;0.938:0.000;0.944:0.060;0.972:0.060;0.973:0.000")
+
+    let none_policy = PlotDownsamplePolicy { mode: PlotDownsampleMode.None, max_points: 16u64 }
+    let .Err(none_error) = try { downsample_plot_samples(raw.view_of(), none_policy)? } else { assert false; return }
+    assert none_error == PlotError.DownsamplingRequired { samples: 1000u64, limit: 16u64 }
+    let zero_policy = PlotDownsamplePolicy { mode: PlotDownsampleMode.MinMaxEnvelope, max_points: 0u64 }
+    let .Err(zero_error) = try { downsample_plot_samples(raw.view_of(), zero_policy)? } else { assert false; return }
+    assert zero_error == PlotError.InvalidSampleBudget { requested: 0u64, limit: PLOT_MAX_SAMPLES }
+    let over_policy = PlotDownsamplePolicy { mode: PlotDownsampleMode.MinMaxEnvelope, max_points: 513u64 }
+    let .Err(over_error) = try { downsample_plot_samples(raw.view_of(), over_policy)? } else { assert false; return }
+    assert over_error == PlotError.InvalidSampleBudget { requested: 513u64, limit: PLOT_MAX_SAMPLES }
+    let non_finite: Vec<PlotSample> = []
+    non_finite.push(PlotSample { x: 0.0, y: 0.0 })
+    non_finite.push(PlotSample { x: 1.0, y: std.f64.from_bits(0x7ff8_0000_0000_0000u64) })
+    let .Err(bad_sample) = try { downsample_plot_samples(non_finite.view_of(), policy)? } else { assert false; return }
+    assert bad_sample == PlotError.NonFiniteSample { index: 1u64 }
+
+    let uniform_policy = PlotDownsamplePolicy { mode: PlotDownsampleMode.UniformStride, max_points: 10u64 }
+    let uniform = downsample_plot_samples(raw.view_of(), uniform_policy)?
+    assert uniform.samples.len() == 10u64
+    match uniform.samples.get_view(0u64) {
+        .Some(first) => assert first.x == 0.0,
+        .None => assert false
+    }
+    match uniform.samples.get_view(9u64) {
+        .Some(last) => assert last.x == 0.999,
+        .None => assert false
+    }
+
+    let model = PlotModel.for_kind(
+        PlotKind.PiezoContact,
+        PlotState.Ready,
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: -5.0, max: 10.0 },
+    )
+    let series = PlotSeries.new("Contact", raw.view_of(), policy)?
+    assert PlotSeries.was_downsampled(series)
+    assert PlotModel.retained_bytes(model) <= PLOT_MAX_RETAINED_BYTES
+    model.series.push(series)
+    model.validate()?
+    assert PlotModel.total_samples(model) <= PLOT_MAX_SAMPLES
+    let long_label = std.text.repeat("a", PLOT_MAX_LABEL_BYTES + 1u64)
+    let .Err(label_error) = try { PlotSeries.new(long_label, raw.view_of(), policy)? } else { assert false; return }
+    assert label_error == PlotError.LabelTooLong { bytes: PLOT_MAX_LABEL_BYTES + 1u64, limit: PLOT_MAX_LABEL_BYTES }
+    let chunk_policy = PlotDownsamplePolicy { mode: PlotDownsampleMode.MinMaxEnvelope, max_points: 300u64 }
+    let overfull = PlotModel.for_kind(
+        PlotKind.PiezoContact,
+        PlotState.Ready,
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: -5.0, max: 10.0 },
+    )
+    overfull.series.push(PlotSeries.new("First", raw.view_of(), chunk_policy)?)
+    overfull.series.push(PlotSeries.new("Second", raw.view_of(), chunk_policy)?)
+    let .Err(sample_limit) = try { overfull.validate()? } else { assert false; return }
+    match sample_limit {
+        PlotError.TooManySamples { samples, limit } => {
+            assert samples > limit && limit == PLOT_MAX_SAMPLES
+        }
+        _ => assert false
+    }
+    let reserved: Vec<PlotSample> = Vec.with_capacity<PlotSample>(4096u64)
+    reserved.push(PlotSample { x: 0.0, y: 0.0 })
+    let bytes_model = PlotModel.for_kind(
+        PlotKind.ScopeSignal,
+        PlotState.Ready,
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: -1.0, max: 1.0 },
+    )
+    bytes_model.series.push(PlotSeries { label: "Reserved", samples: reserved, raw_sample_count: 1u64 })
+    let .Err(bytes_error) = try { bytes_model.validate()? } else { assert false; return }
+    match bytes_error {
+        PlotError.RetainedBytesExceeded { bytes, limit } => {
+            assert bytes > limit && limit == PLOT_MAX_RETAINED_BYTES
+        }
+        _ => assert false
+    }
+    let too_many_series = PlotModel.for_kind(
+        PlotKind.PiezoContact,
+        PlotState.Ready,
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: -5.0, max: 10.0 },
+    )
+    let single: [PlotSample] = [PlotSample { x: 0.0, y: 0.0 }]
+    for _index in 0u64..(PLOT_MAX_SERIES + 1u64) {
+        too_many_series.series.push(PlotSeries.new("Series", single, PlotDownsamplePolicy {})?)
+    }
+    let .Err(series_error) = try { too_many_series.validate()? } else { assert false; return }
+    assert series_error == PlotError.TooManySeries { count: PLOT_MAX_SERIES + 1u64, limit: PLOT_MAX_SERIES }
+}
+
+test "plot states preserve empty unknown stale unavailable and provenance truthfully" {
+    let bounds = PlotBounds { x: 0.0, y: 0.0, w: 420.0, h: 220.0 }
+    let ready = plot_test_ready_model(PlotKind.NeedleLvdtVoltage, PlotProvenance.Synthetic)?
+    let ready_scene = plot_scene(ready, bounds, 14.0)?
+    assert ready_scene.series.len() == 1u64
+    match ready_scene.series.get_view(0u64) {
+        .Some(series) => assert series.points.len() == 3u64,
+        .None => assert false
+    }
+    assert ready_scene.status_badge.label == ""
+    assert ready_scene.status_message == ""
+    assert ready_scene.provenance_badge.label == "SYNTHETIC"
+    assert ready_scene.provenance_badge.tone is .Synthetic
+
+    let stale_model = PlotModel.for_kind(
+        PlotKind.NeedleDriveWaveform,
+        PlotState.Stale { age_ms: 450u64, stale_after_ms: 250u64 },
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 2.0 },
+        PlotRange { min: -1.0, max: 1.0 },
+    )
+    let raw: [PlotSample] = [
+        PlotSample { x: 0.0, y: 0.0 },
+        PlotSample { x: 1.0, y: 0.5 },
+        PlotSample { x: 2.0, y: 0.0 },
+    ]
+    stale_model.series.push(PlotSeries.new("Drive", raw, PlotDownsamplePolicy {})?)
+    let stale_scene = plot_scene(stale_model, bounds, 14.0)?
+    assert stale_scene.series.len() == 1u64
+    match stale_scene.series.get_view(0u64) {
+        .Some(series) => assert series.points.len() == 3u64,
+        .None => assert false
+    }
+    assert stale_scene.status_badge.label == "STALE"
+    assert stale_scene.status_badge.tone is .Warning
+    assert stale_scene.status_message == "Stale: 450 ms old (limit 250 ms)"
+    assert stale_scene.provenance_badge.label == "LIVE"
+    assert stale_scene.provenance_badge.tone is .Live
+
+    let empty_model = PlotModel.for_kind(
+        PlotKind.PiezoContact,
+        PlotState.Empty,
+        PlotProvenance.Replay,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: 0.0, max: 1.0 },
+    )
+    let empty_scene = plot_scene(empty_model, bounds, 14.0)?
+    assert empty_scene.series.len() == 0u64
+    assert empty_scene.bands.len() == 0u64 && empty_scene.markers.len() == 0u64
+    assert empty_scene.status_badge.label == "EMPTY"
+    assert empty_scene.status_message == "Empty: no samples"
+    assert empty_scene.provenance_badge.label == "REPLAY"
+    assert empty_scene.provenance_badge.tone is .Neutral
+
+    let unknown_model = PlotModel.for_kind(
+        PlotKind.ScopeSignal,
+        PlotState.Unknown,
+        PlotProvenance.Unknown,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: -1.0, max: 1.0 },
+    )
+    let unknown_scene = plot_scene(unknown_model, bounds, 14.0)?
+    assert unknown_scene.series.len() == 0u64
+    assert unknown_scene.status_badge.label == "UNKNOWN"
+    assert unknown_scene.status_message == "Unknown: not measured"
+    assert unknown_scene.provenance_badge.label == "UNKNOWN SOURCE"
+    assert unknown_scene.provenance_badge.tone is .Warning
+
+    let unavailable_model = PlotModel.for_kind(
+        PlotKind.EventRate,
+        PlotState.Unavailable,
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: 0.0, max: 100.0 },
+    )
+    let unavailable_scene = plot_scene(unavailable_model, bounds, 14.0)?
+    assert unavailable_scene.series.len() == 0u64
+    assert unavailable_scene.status_badge.label == "UNAVAILABLE"
+    assert unavailable_scene.status_message == "Unavailable"
+    assert unavailable_scene.status_badge.tone is .Danger
+
+    let state_lines: Vec<str> = []
+    state_lines.push(plot_test_state_snapshot(ready_scene))
+    state_lines.push(plot_test_state_snapshot(stale_scene))
+    state_lines.push(plot_test_state_snapshot(empty_scene))
+    state_lines.push(plot_test_state_snapshot(unknown_scene))
+    state_lines.push(plot_test_state_snapshot(unavailable_scene))
+    std.test.expect(std.text.join(state_lines, "\n"), "Ready|||SYNTHETIC|synthetic|1|0|0\nStale|STALE|Stale: 450 ms old (limit 250 ms)|LIVE|live|1|0|0\nEmpty|EMPTY|Empty: no samples|REPLAY|neutral|0|0|0\nUnknown|UNKNOWN|Unknown: not measured|UNKNOWN SOURCE|warning|0|0|0\nUnavailable|UNAVAILABLE|Unavailable|LIVE|live|0|0|0")
+
+    let conflict_ready = PlotModel.for_kind(
+        PlotKind.PiezoQuantile,
+        PlotState.Ready,
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: 0.0, max: 1.0 },
+    )
+    let .Err(ready_error) = try { conflict_ready.validate()? } else { assert false; return }
+    assert ready_error is PlotError.SampleStateConflict
+    let conflict_empty = PlotModel.for_kind(
+        PlotKind.PiezoQuantile,
+        PlotState.Empty,
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: 0.0, max: 1.0 },
+    )
+    conflict_empty.series.push(PlotSeries.new("Signal", raw, PlotDownsamplePolicy {})?)
+    let .Err(empty_error) = try { conflict_empty.validate()? } else { assert false; return }
+    assert empty_error is PlotError.SampleStateConflict
+    let conflict_unknown = PlotModel.for_kind(
+        PlotKind.PiezoQuantile,
+        PlotState.Unknown,
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: 0.0, max: 1.0 },
+    )
+    conflict_unknown.series.push(PlotSeries.new("Signal", raw, PlotDownsamplePolicy {})?)
+    let .Err(unknown_error) = try { conflict_unknown.validate()? } else { assert false; return }
+    assert unknown_error is PlotError.SampleStateConflict
+}
+
+test "plot geometry keeps bands markers log scales and layout deterministic" {
+    let bounds = PlotBounds { x: 0.0, y: 0.0, w: 480.0, h: 260.0 }
+    let model = plot_test_ready_model(PlotKind.NeedleDisplacement, PlotProvenance.Replay)?
+    model.bands.push(PlotBand {
+        label: "Calibration"
+        kind: PlotBandKind.Calibration
+        range: PlotRange { min: 0.25, max: 0.75 }
+        axis: PlotAxisId.Y
+    })
+    model.bands.push(PlotBand {
+        label: "Soft limit"
+        kind: PlotBandKind.SoftLimit
+        range: PlotRange { min: 0.8, max: 1.0 }
+        axis: PlotAxisId.Y
+    })
+    model.markers.push(PlotMarker {
+        label: "Threshold"
+        kind: PlotMarkerKind.Threshold
+        value: 0.6
+        axis: PlotAxisId.Y
+    })
+    model.markers.push(PlotMarker {
+        label: "Onset"
+        kind: PlotMarkerKind.Onset
+        value: 1.0
+        axis: PlotAxisId.X
+    })
+    model.legends.push(PlotLegendEntry.new("Signal", PlotLegendRole.Series))
+    model.legends.push(PlotLegendEntry.new("Calibration", PlotLegendRole.CalibrationBand))
+    let scene = plot_scene(model, bounds, 14.0)?
+    assert scene.series.len() == 1u64
+    match scene.series.get_view(0u64) {
+        .Some(series) => {
+            assert series.label == "Signal"
+            assert series.points.len() == 3u64
+            match series.points.get_view(0u64) {
+                .Some(first) => assert first.u == 0.0 && first.v == 0.0,
+                .None => assert false
+            }
+            match series.points.get_view(2u64) {
+                .Some(last) => assert last.u == 1.0 && last.v == 1.0,
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    assert scene.bands.len() == 2u64
+    match scene.bands.get_view(0u64) {
+        .Some(band) => {
+            assert band.label == "Calibration"
+            assert band.kind is .Calibration
+            assert band.start == 0.25 && band.end == 0.75
+        }
+        .None => assert false
+    }
+    match scene.bands.get_view(1u64) {
+        .Some(band) => assert band.kind is .SoftLimit && band.start == 0.8 && band.end == 1.0,
+        .None => assert false
+    }
+    assert scene.markers.len() == 2u64
+    match scene.markers.get_view(0u64) {
+        .Some(marker) => assert marker.kind is .Threshold && marker.position == 0.6,
+        .None => assert false
+    }
+    match scene.markers.get_view(1u64) {
+        .Some(marker) => assert marker.kind is .Onset && marker.position == 0.5,
+        .None => assert false
+    }
+    assert scene.legends.len() == 2u64
+    match scene.legends.get_view(0u64) {
+        .Some(legend) => assert legend.label == "Signal" && legend.role is .Series,
+        .None => assert false
+    }
+    match scene.legends.get_view(1u64) {
+        .Some(legend) => assert legend.label == "Calibration" && legend.role is .CalibrationBand,
+        .None => assert false
+    }
+    let first_snapshot = plot_test_scene_snapshot(scene)
+    let again = plot_scene(model, bounds, 14.0)?
+    let second_snapshot = plot_test_scene_snapshot(again)
+    assert first_snapshot == second_snapshot
+    std.test.expect(first_snapshot, "title=Needle displacement\nstate=|\nprovenance=REPLAY|neutral\nx=Time (ms)|ms|linear|0.0@0.0000;0.5@0.2500;1.0@0.5000;1.5@0.7500;2.0@1.0000\ny=Needle displacement (mm)|mm|linear|0.0@0.0000;0.2@0.2000;0.4@0.4000;0.6@0.6000;0.8@0.8000;1.0@1.0000\narea=45.5000,7.0000,427.5000,225.0000\nseries=Signal|3|false|0.0000:0.0000;0.5000:0.5000;1.0000:1.0000\nband=Calibration|Calibration|0.2500:0.7500\nband=Soft limit|Soft limit|0.8000:1.0000\nmarker=Threshold|Threshold|0.6000\nmarker=Onset|Onset|0.5000\nlegend=series|Signal\nlegend=calibration|Calibration")
+    let shifted_bounds = PlotBounds { x: 12.0, y: 8.0, w: 480.0, h: 260.0 }
+    let shifted = plot_scene(model, shifted_bounds, 16.0)?
+    assert shifted.layout.plot_area.x > scene.layout.plot_area.x
+    assert shifted.layout.metrics.stroke_width_pts > scene.layout.metrics.stroke_width_pts
+    assert plot_test_scene_snapshot(shifted).len() > 0u64
+
+    let log_model = PlotModel.for_kind(
+        PlotKind.EventRate,
+        PlotState.Ready,
+        PlotProvenance.Live,
+        PlotRange { min: 1.0, max: 1000.0 },
+        PlotRange { min: 0.0, max: 10.0 },
+    )
+    log_model.x_axis.scale = PlotScale.Log10
+    let one_sample: [PlotSample] = [PlotSample { x: 10.0, y: 5.0 }]
+    log_model.series.push(PlotSeries.new("Rate", one_sample, PlotDownsamplePolicy {})?)
+    let log_scene = plot_scene(log_model, bounds, 14.0)?
+    assert log_scene.x_axis.scale is .Log10
+    assert log_scene.x_axis.ticks.len() >= 2u64
+    match log_scene.series.get_view(0u64) {
+        .Some(series) => {
+            match series.points.get_view(0u64) {
+                .Some(point) => {
+                    assert std.f32.abs(point.u - 0.3333) < 0.001
+                    assert std.f32.abs(point.v - 0.5) < 0.001
+                }
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    match plot_axis_fraction(log_model.x_axis, 100.0) {
+        .Some(fraction) => assert std.f32.abs(fraction - 0.6667) < 0.001,
+        .None => assert false
+    }
+    let invalid_log = PlotModel.for_kind(
+        PlotKind.EventRate,
+        PlotState.Empty,
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 10.0 },
+        PlotRange { min: 0.0, max: 10.0 },
+    )
+    invalid_log.x_axis.scale = PlotScale.Log10
+    let .Err(log_error) = try { invalid_log.validate()? } else { assert false; return }
+    assert log_error == PlotError.InvalidLogRange { axis: PlotAxisId.X }
+    let invalid_range = PlotModel.for_kind(
+        PlotKind.EventRate,
+        PlotState.Empty,
+        PlotProvenance.Live,
+        PlotRange { min: 5.0, max: 5.0 },
+        PlotRange { min: 0.0, max: 10.0 },
+    )
+    let .Err(range_error) = try { invalid_range.validate()? } else { assert false; return }
+    assert range_error == PlotError.InvalidRange { axis: PlotAxisId.X }
+}
+
+test "plot model validation bounds labels bands markers and formatting" {
+    let base = PlotModel.for_kind(
+        PlotKind.ScopeSignal,
+        PlotState.Empty,
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: -1.0, max: 1.0 },
+    )
+    base.title = ""
+    let .Err(title_error) = try { base.validate()? } else { assert false; return }
+    assert title_error is PlotError.EmptyTitle
+    let long_title = std.text.repeat("t", PLOT_MAX_TITLE_BYTES + 1u64)
+    let with_long_title = PlotModel.for_kind(
+        PlotKind.ScopeSignal,
+        PlotState.Empty,
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: -1.0, max: 1.0 },
+    )
+    with_long_title.title = long_title
+    let .Err(long_title_error) = try { with_long_title.validate()? } else { assert false; return }
+    assert long_title_error == PlotError.TitleTooLong { bytes: PLOT_MAX_TITLE_BYTES + 1u64, limit: PLOT_MAX_TITLE_BYTES }
+
+    let bad_ticks = PlotModel.for_kind(
+        PlotKind.ScopeSignal,
+        PlotState.Empty,
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: -1.0, max: 1.0 },
+    )
+    bad_ticks.x_axis.tick_count = 1u64
+    let .Err(tick_error) = try { bad_ticks.validate()? } else { assert false; return }
+    assert tick_error == PlotError.InvalidTickCount { axis: PlotAxisId.X, requested: 1u64 }
+
+    let too_many_legends = PlotModel.for_kind(
+        PlotKind.PiezoQuantile,
+        PlotState.Empty,
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: 0.0, max: 1.0 },
+    )
+    for i in 0u64..(PLOT_MAX_LEGENDS + 1u64) {
+        let label = "Legend ${i}"
+        too_many_legends.legends.push(PlotLegendEntry.new(label, PlotLegendRole.Series))
+    }
+    let .Err(legend_count_error) = try { too_many_legends.validate()? } else { assert false; return }
+    assert legend_count_error == PlotError.TooManyLegends { count: PLOT_MAX_LEGENDS + 1u64, limit: PLOT_MAX_LEGENDS }
+
+    let invalid_band = PlotModel.for_kind(
+        PlotKind.PiezoContact,
+        PlotState.Empty,
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: 0.0, max: 1.0 },
+    )
+    invalid_band.bands.push(PlotBand {
+        label: "Bad band"
+        kind: PlotBandKind.Threshold
+        range: PlotRange { min: 2.0, max: 1.0 }
+        axis: PlotAxisId.Y
+    })
+    let .Err(band_error) = try { invalid_band.validate()? } else { assert false; return }
+    assert band_error == PlotError.InvalidBandRange { index: 0u64 }
+
+    let invalid_marker = PlotModel.for_kind(
+        PlotKind.PiezoContact,
+        PlotState.Empty,
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: 0.0, max: 1.0 },
+    )
+    invalid_marker.markers.push(PlotMarker {
+        label: "Bad marker"
+        kind: PlotMarkerKind.Onset
+        value: std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+        axis: PlotAxisId.X
+    })
+    let .Err(marker_error) = try { invalid_marker.validate()? } else { assert false; return }
+    assert marker_error == PlotError.InvalidMarkerValue { index: 0u64 }
+
+    assert format_plot_axis_value(0.0, 1.0) == "0"
+    assert format_plot_axis_value(10.0, 2.0) == "10"
+    assert format_plot_axis_value(2.5, 2.5) == "2.5"
+    assert format_plot_axis_value(1234.5, 0.5) == "1234.5"
+    assert format_plot_axis_value(0.00025, 0.0001) == "0.0003"
+    assert format_plot_axis_value(-0.0002, 0.001) == "0.000"
+    assert format_plot_axis_value(-1.5, 0.25) == "-1.50"
+    assert format_plot_axis_value(1.0 / 3.0, 0.25) == "0.33"
+    assert format_plot_axis_value(std.f64.from_bits(0x7ff8_0000_0000_0000u64), 1.0) == "NaN"
+    assert format_plot_axis_value(std.f64.from_bits(0x7ff0_0000_0000_0000u64), 1.0) == "inf"
+    assert format_plot_axis_value(std.f64.from_bits(0xfff0_0000_0000_0000u64), 1.0) == "-inf"
+    assert plot_step_decimals(0.0) == 0u8
+    assert plot_step_decimals(0.25) == 2u8
+    assert plot_nice_step(10.0, 4u64) == 2.0
+    let labels: Vec<str> = []
+    labels.push(format_plot_axis_value(0.0, 1.0))
+    labels.push(format_plot_axis_value(10.0, 2.0))
+    labels.push(format_plot_axis_value(2.5, 2.5))
+    labels.push(format_plot_axis_value(1234.5, 0.5))
+    labels.push(format_plot_axis_value(0.00025, 0.0001))
+    labels.push(format_plot_axis_value(-0.0002, 0.001))
+    labels.push(format_plot_axis_value(-1.5, 0.25))
+    labels.push(format_plot_axis_value(1.0 / 3.0, 0.25))
+    for label in labels {
+        assert !label.contains("e") && !label.contains("E")
+    }
+    std.test.expect(std.text.join(labels, "|"), "0|10|2.5|1234.5|0.0003|0.000|-1.50|0.33")
+    assert PlotError.EmptyTitle.message() == "plot title is empty"
+    assert PlotBandKind.SoftLimit.label() == "Soft limit"
+    assert PlotMarkerKind.Onset.label() == "Onset"
+    assert PlotLegendRole.SoftLimit.label() == "soft_limit"
+    assert PlotProvenance.Synthetic.label() == "Synthetic"
+}

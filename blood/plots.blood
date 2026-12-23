@@ -1,0 +1,1239 @@
+namespace prophesee_capture
+
+pub const PLOT_MAX_SAMPLES: u64 = 512u64
+pub const PLOT_MAX_SERIES: u64 = 4u64
+pub const PLOT_MAX_BANDS: u64 = 8u64
+pub const PLOT_MAX_MARKERS: u64 = 16u64
+pub const PLOT_MAX_LEGENDS: u64 = 8u64
+pub const PLOT_MAX_TICKS: u64 = 9u64
+pub const PLOT_DEFAULT_TICKS: u64 = 5u64
+pub const PLOT_MAX_LABEL_BYTES: u64 = 48u64
+pub const PLOT_MAX_TITLE_BYTES: u64 = 96u64
+pub const PLOT_MAX_RETAINED_BYTES: u64 = 32_768u64
+
+pub const PLOT_PAD_REM: f32 = 0.5
+pub const PLOT_GAP_REM: f32 = 0.25
+pub const PLOT_AXIS_GUTTER_LEFT_REM: f32 = 3.25
+pub const PLOT_AXIS_GUTTER_BOTTOM_REM: f32 = 2.0
+pub const PLOT_TICK_LENGTH_REM: f32 = 0.25
+pub const PLOT_STROKE_WIDTH_REM: f32 = 0.125
+pub const PLOT_GRID_WIDTH_REM: f32 = 0.0625
+pub const PLOT_LEGEND_SWATCH_REM: f32 = 0.5
+pub const PLOT_HEADING_FONT_REM: f32 = 0.875
+pub const PLOT_LABEL_FONT_REM: f32 = 0.75
+pub const PLOT_SMALL_FONT_REM: f32 = 0.75
+pub const PLOT_RADIUS_REM: f32 = 0.375
+pub const PLOT_SPARKLINE_HEIGHT_REM: f32 = 2.75
+pub const PLOT_CANVAS_HEIGHT_REM: f32 = 7.0
+pub const PLOT_CONTROL_HEIGHT_REM: f32 = 1.75
+
+@derive(Copy, Eq, Show)
+pub enum PlotUnit {
+    Millimeter
+    Micrometer
+    Volt
+    Millisecond
+    Second
+    Hertz
+    Count
+    Unitless
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlotAxisId { X, Y }
+
+@derive(Copy, Eq, Show)
+pub enum PlotScale { Linear, Log10 }
+
+@derive(Copy, Eq, Show)
+pub enum PlotKind {
+    NeedleDisplacement
+    NeedleLvdtVoltage
+    NeedleDriveWaveform
+    PiezoContact
+    PiezoQuantile
+    PiezoOnset
+    ScopeSignal
+    EventRate
+    ActivityTimeline
+    Sparkline
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlotProvenance {
+    Live
+    Replay
+    Synthetic
+    Unknown
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlotBadgeTone {
+    Neutral
+    Live
+    Synthetic
+    Warning
+    Danger
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlotState {
+    Ready
+    Empty
+    Unknown
+    Stale { age_ms: u64, stale_after_ms: u64 }
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlotDownsampleMode {
+    None
+    MinMaxEnvelope
+    UniformStride
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlotBandKind {
+    Calibration
+    Threshold
+    SoftLimit
+    Quantile
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlotMarkerKind {
+    Onset
+    Threshold
+    CalibrationPoint
+    Peak
+    Cursor
+    Median
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlotLegendRole {
+    Series
+    CalibrationBand
+    Threshold
+    SoftLimit
+    QuantileBand
+    Onset
+    Marker
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlotError {
+    EmptyTitle
+    TitleTooLong { bytes: u64, limit: u64 }
+    LabelTooLong { bytes: u64, limit: u64 }
+    EmptySeriesLabel { index: u64 }
+    EmptyLegendLabel { index: u64 }
+    InvalidRange { axis: PlotAxisId }
+    InvalidLogRange { axis: PlotAxisId }
+    InvalidTickCount { axis: PlotAxisId, requested: u64 }
+    InvalidSampleBudget { requested: u64, limit: u64 }
+    DownsamplingRequired { samples: u64, limit: u64 }
+    NonFiniteSample { index: u64 }
+    TooManySamples { samples: u64, limit: u64 }
+    TooManySeries { count: u64, limit: u64 }
+    TooManyBands { count: u64, limit: u64 }
+    TooManyMarkers { count: u64, limit: u64 }
+    TooManyLegends { count: u64, limit: u64 }
+    InvalidBandRange { index: u64 }
+    InvalidMarkerValue { index: u64 }
+    SampleStateConflict
+    RetainedBytesExceeded { bytes: u64, limit: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlotSample {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlotRange {
+    pub min: f64
+    pub max: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlotBounds {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlotPointGeometry {
+    pub u: f32
+    pub v: f32
+}
+
+pub struct PlotBadge {
+    pub label: str
+    pub tone: PlotBadgeTone
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlotDownsamplePolicy {
+    pub mode: PlotDownsampleMode = PlotDownsampleMode.MinMaxEnvelope
+    pub max_points: u64 = PLOT_MAX_SAMPLES
+}
+
+pub struct PlotAxis {
+    pub label: str
+    pub unit: PlotUnit
+    pub range: PlotRange
+    pub scale: PlotScale = PlotScale.Linear
+    pub tick_count: u64 = PLOT_DEFAULT_TICKS
+}
+
+pub struct PlotSeries {
+    pub label: str
+    pub samples: Vec<PlotSample>
+    pub raw_sample_count: u64 = 0u64
+}
+
+pub struct PlotBand {
+    pub label: str
+    pub kind: PlotBandKind
+    pub range: PlotRange
+    pub axis: PlotAxisId = PlotAxisId.Y
+}
+
+pub struct PlotMarker {
+    pub label: str
+    pub kind: PlotMarkerKind
+    pub value: f64
+    pub axis: PlotAxisId = PlotAxisId.X
+}
+
+pub struct PlotLegendEntry {
+    pub label: str
+    pub role: PlotLegendRole
+}
+
+pub struct PlotModel {
+    pub kind: PlotKind
+    pub title: str
+    pub state: PlotState
+    pub provenance: PlotProvenance
+    pub x_axis: PlotAxis
+    pub y_axis: PlotAxis
+    pub series: Vec<PlotSeries>
+    pub bands: Vec<PlotBand>
+    pub markers: Vec<PlotMarker>
+    pub legends: Vec<PlotLegendEntry>
+}
+
+pub struct PlotDownsampleResult {
+    pub samples: Vec<PlotSample>
+    pub source_count: u64
+    pub mode: PlotDownsampleMode
+}
+
+pub struct PlotAxisTick {
+    pub value: f64
+    pub label: str
+    pub position: f32
+}
+
+pub struct PlotAxisScene {
+    pub title: str
+    pub unit: PlotUnit
+    pub unit_symbol: str
+    pub scale: PlotScale
+    pub range: PlotRange
+    pub ticks: Vec<PlotAxisTick>
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlotLayoutMetrics {
+    pub rem: f32
+    pub pad_pts: f32
+    pub gap_pts: f32
+    pub axis_gutter_left_pts: f32
+    pub axis_gutter_bottom_pts: f32
+    pub tick_length_pts: f32
+    pub stroke_width_pts: f32
+    pub grid_width_pts: f32
+    pub legend_swatch_pts: f32
+    pub heading_font_pts: f32
+    pub label_font_pts: f32
+    pub small_font_pts: f32
+    pub radius_pts: f32
+    pub sparkline_height_pts: f32
+    pub canvas_height_pts: f32
+    pub control_height_pts: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlotCanvasLayout {
+    pub bounds: PlotBounds
+    pub plot_area: PlotBounds
+    pub metrics: PlotLayoutMetrics
+}
+
+pub struct PlotSeriesGeometry {
+    pub label: str
+    pub points: Vec<PlotPointGeometry>
+    pub source_samples: u64
+    pub downsampled: bool
+}
+
+pub struct PlotBandGeometry {
+    pub label: str
+    pub kind: PlotBandKind
+    pub axis: PlotAxisId
+    pub start: f32
+    pub end: f32
+}
+
+pub struct PlotMarkerGeometry {
+    pub label: str
+    pub kind: PlotMarkerKind
+    pub axis: PlotAxisId
+    pub position: f32
+}
+
+pub struct PlotScene {
+    pub kind: PlotKind
+    pub title: str
+    pub state: PlotState
+    pub provenance: PlotProvenance
+    pub provenance_badge: PlotBadge
+    pub status_badge: PlotBadge
+    pub status_message: str
+    pub x_axis: PlotAxisScene
+    pub y_axis: PlotAxisScene
+    pub layout: PlotCanvasLayout
+    pub series: Vec<PlotSeriesGeometry>
+    pub bands: Vec<PlotBandGeometry>
+    pub markers: Vec<PlotMarkerGeometry>
+    pub legends: Vec<PlotLegendEntry>
+}
+
+pub fn PlotUnit.symbol(unit: PlotUnit) -> str {
+    match unit {
+        PlotUnit.Millimeter => "mm"
+        PlotUnit.Micrometer => "µm"
+        PlotUnit.Volt => "V"
+        PlotUnit.Millisecond => "ms"
+        PlotUnit.Second => "s"
+        PlotUnit.Hertz => "Hz"
+        PlotUnit.Count => "count"
+        PlotUnit.Unitless => ""
+    }
+}
+
+pub fn PlotScale.label(scale: PlotScale) -> str {
+    match scale {
+        PlotScale.Linear => "linear"
+        PlotScale.Log10 => "log10"
+    }
+}
+
+pub fn PlotBadgeTone.label(tone: PlotBadgeTone) -> str {
+    match tone {
+        PlotBadgeTone.Neutral => "neutral"
+        PlotBadgeTone.Live => "live"
+        PlotBadgeTone.Synthetic => "synthetic"
+        PlotBadgeTone.Warning => "warning"
+        PlotBadgeTone.Danger => "danger"
+    }
+}
+
+pub fn PlotKind.title(kind: PlotKind) -> str {
+    match kind {
+        PlotKind.NeedleDisplacement => "Needle displacement"
+        PlotKind.NeedleLvdtVoltage => "LVDT voltage"
+        PlotKind.NeedleDriveWaveform => "Drive waveform"
+        PlotKind.PiezoContact => "Piezo contact"
+        PlotKind.PiezoQuantile => "Piezo quantile bands"
+        PlotKind.PiezoOnset => "Piezo onset markers"
+        PlotKind.ScopeSignal => "Oscilloscope signal"
+        PlotKind.EventRate => "Event rate"
+        PlotKind.ActivityTimeline => "Activity timeline"
+        PlotKind.Sparkline => "Activity sparkline"
+    }
+}
+
+pub fn PlotKind.x_label(kind: PlotKind) -> str {
+    match kind {
+        PlotKind.Sparkline => "Window"
+        PlotKind.NeedleDisplacement
+        | PlotKind.NeedleLvdtVoltage
+        | PlotKind.NeedleDriveWaveform
+        | PlotKind.PiezoContact
+        | PlotKind.PiezoQuantile
+        | PlotKind.PiezoOnset
+        | PlotKind.ScopeSignal
+        | PlotKind.EventRate
+        | PlotKind.ActivityTimeline => "Time"
+    }
+}
+
+pub fn PlotKind.x_unit(kind: PlotKind) -> PlotUnit {
+    match kind {
+        PlotKind.NeedleDisplacement
+        | PlotKind.NeedleLvdtVoltage
+        | PlotKind.NeedleDriveWaveform
+        | PlotKind.PiezoContact
+        | PlotKind.PiezoQuantile
+        | PlotKind.PiezoOnset
+        | PlotKind.ScopeSignal
+        | PlotKind.EventRate
+        | PlotKind.ActivityTimeline
+        | PlotKind.Sparkline => PlotUnit.Millisecond
+    }
+}
+
+pub fn PlotKind.y_label(kind: PlotKind) -> str {
+    match kind {
+        PlotKind.NeedleDisplacement => "Needle displacement"
+        PlotKind.NeedleLvdtVoltage => "LVDT voltage"
+        PlotKind.NeedleDriveWaveform => "Drive voltage"
+        PlotKind.PiezoContact => "Contact signal"
+        PlotKind.PiezoQuantile => "Contact quantile"
+        PlotKind.PiezoOnset => "Onset marker"
+        PlotKind.ScopeSignal => "Voltage"
+        PlotKind.EventRate => "Event rate"
+        PlotKind.ActivityTimeline => "Event count"
+        PlotKind.Sparkline => "Activity"
+    }
+}
+
+pub fn PlotKind.y_unit(kind: PlotKind) -> PlotUnit {
+    match kind {
+        PlotKind.NeedleDisplacement => PlotUnit.Millimeter
+        PlotKind.NeedleLvdtVoltage
+        | PlotKind.NeedleDriveWaveform
+        | PlotKind.ScopeSignal => PlotUnit.Volt
+        PlotKind.PiezoContact
+        | PlotKind.PiezoQuantile
+        | PlotKind.PiezoOnset
+        | PlotKind.ActivityTimeline
+        | PlotKind.Sparkline => PlotUnit.Count
+        PlotKind.EventRate => PlotUnit.Hertz
+    }
+}
+
+pub fn PlotKind.is_compact(kind: PlotKind) -> bool {
+    match kind {
+        PlotKind.Sparkline => true
+        PlotKind.NeedleDisplacement
+        | PlotKind.NeedleLvdtVoltage
+        | PlotKind.NeedleDriveWaveform
+        | PlotKind.PiezoContact
+        | PlotKind.PiezoQuantile
+        | PlotKind.PiezoOnset
+        | PlotKind.ScopeSignal
+        | PlotKind.EventRate
+        | PlotKind.ActivityTimeline => false
+    }
+}
+
+pub fn PlotProvenance.label(provenance: PlotProvenance) -> str {
+    match provenance {
+        PlotProvenance.Live => "Live"
+        PlotProvenance.Replay => "Replay"
+        PlotProvenance.Synthetic => "Synthetic"
+        PlotProvenance.Unknown => "Unknown"
+    }
+}
+
+pub fn PlotProvenance.badge(provenance: PlotProvenance) -> PlotBadge {
+    match provenance {
+        PlotProvenance.Live => PlotBadge { label: "LIVE", tone: PlotBadgeTone.Live }
+        PlotProvenance.Replay => PlotBadge { label: "REPLAY", tone: PlotBadgeTone.Neutral }
+        PlotProvenance.Synthetic => PlotBadge { label: "SYNTHETIC", tone: PlotBadgeTone.Synthetic }
+        PlotProvenance.Unknown => PlotBadge { label: "UNKNOWN SOURCE", tone: PlotBadgeTone.Warning }
+    }
+}
+
+pub fn PlotState.label(state: PlotState) -> str {
+    match state {
+        PlotState.Ready => "Ready"
+        PlotState.Empty => "Empty"
+        PlotState.Unknown => "Unknown"
+        PlotState.Stale { .. } => "Stale"
+        PlotState.Unavailable => "Unavailable"
+    }
+}
+
+pub fn PlotState.message(state: PlotState) -> str {
+    match state {
+        PlotState.Ready => ""
+        PlotState.Empty => "Empty: no samples"
+        PlotState.Unknown => "Unknown: not measured"
+        PlotState.Stale { age_ms, stale_after_ms } => "Stale: ${age_ms} ms old (limit ${stale_after_ms} ms)"
+        PlotState.Unavailable => "Unavailable"
+    }
+}
+
+pub fn PlotState.badge(state: PlotState) -> PlotBadge {
+    match state {
+        PlotState.Ready => PlotBadge { label: "", tone: PlotBadgeTone.Neutral }
+        PlotState.Empty => PlotBadge { label: "EMPTY", tone: PlotBadgeTone.Neutral }
+        PlotState.Unknown => PlotBadge { label: "UNKNOWN", tone: PlotBadgeTone.Warning }
+        PlotState.Stale { .. } => PlotBadge { label: "STALE", tone: PlotBadgeTone.Warning }
+        PlotState.Unavailable => PlotBadge { label: "UNAVAILABLE", tone: PlotBadgeTone.Danger }
+    }
+}
+
+pub fn PlotState.shows_samples(state: PlotState) -> bool {
+    match state {
+        PlotState.Ready | PlotState.Stale { .. } => true
+        PlotState.Empty | PlotState.Unknown | PlotState.Unavailable => false
+    }
+}
+
+pub fn PlotBandKind.label(kind: PlotBandKind) -> str {
+    match kind {
+        PlotBandKind.Calibration => "Calibration"
+        PlotBandKind.Threshold => "Threshold"
+        PlotBandKind.SoftLimit => "Soft limit"
+        PlotBandKind.Quantile => "Quantile"
+    }
+}
+
+pub fn PlotMarkerKind.label(kind: PlotMarkerKind) -> str {
+    match kind {
+        PlotMarkerKind.Onset => "Onset"
+        PlotMarkerKind.Threshold => "Threshold"
+        PlotMarkerKind.CalibrationPoint => "Calibration point"
+        PlotMarkerKind.Peak => "Peak"
+        PlotMarkerKind.Cursor => "Cursor"
+        PlotMarkerKind.Median => "Median"
+    }
+}
+
+pub fn PlotLegendRole.label(role: PlotLegendRole) -> str {
+    match role {
+        PlotLegendRole.Series => "series"
+        PlotLegendRole.CalibrationBand => "calibration"
+        PlotLegendRole.Threshold => "threshold"
+        PlotLegendRole.SoftLimit => "soft_limit"
+        PlotLegendRole.QuantileBand => "quantile"
+        PlotLegendRole.Onset => "onset"
+        PlotLegendRole.Marker => "marker"
+    }
+}
+
+pub fn PlotError.message(error: PlotError) -> str {
+    match error {
+        PlotError.EmptyTitle => "plot title is empty"
+        PlotError.TitleTooLong { bytes, limit } => "plot title is ${bytes} bytes; limit is ${limit}"
+        PlotError.LabelTooLong { bytes, limit } => "plot label is ${bytes} bytes; limit is ${limit}"
+        PlotError.EmptySeriesLabel { index } => "plot series ${index} has no label"
+        PlotError.EmptyLegendLabel { index } => "plot legend ${index} has no label"
+        PlotError.InvalidRange { axis } => "plot ${axis_name(axis)} axis range is invalid"
+        PlotError.InvalidLogRange { axis } => "plot ${axis_name(axis)} logarithmic range requires positive bounds"
+        PlotError.InvalidTickCount { axis, requested } => "plot ${axis_name(axis)} tick count ${requested} is outside 2..${PLOT_MAX_TICKS}"
+        PlotError.InvalidSampleBudget { requested, limit } => "plot sample budget ${requested} is outside 1..${limit}"
+        PlotError.DownsamplingRequired { samples, limit } => "plot received ${samples} samples without an explicit downsample budget of ${limit}"
+        PlotError.NonFiniteSample { index } => "plot sample ${index} is not finite"
+        PlotError.TooManySamples { samples, limit } => "plot retains ${samples} samples; limit is ${limit}"
+        PlotError.TooManySeries { count, limit } => "plot has ${count} series; limit is ${limit}"
+        PlotError.TooManyBands { count, limit } => "plot has ${count} bands; limit is ${limit}"
+        PlotError.TooManyMarkers { count, limit } => "plot has ${count} markers; limit is ${limit}"
+        PlotError.TooManyLegends { count, limit } => "plot has ${count} legends; limit is ${limit}"
+        PlotError.InvalidBandRange { index } => "plot band ${index} has an invalid range"
+        PlotError.InvalidMarkerValue { index } => "plot marker ${index} has an invalid value"
+        PlotError.SampleStateConflict => "plot state conflicts with retained samples"
+        PlotError.RetainedBytesExceeded { bytes, limit } => "plot retains ${bytes} bytes; limit is ${limit}"
+    }
+}
+
+priv fn axis_name(axis: PlotAxisId) -> str {
+    match axis {
+        PlotAxisId.X => "x"
+        PlotAxisId.Y => "y"
+    }
+}
+
+pub fn PlotAxis.new(label: str, unit: PlotUnit, range: PlotRange) -> PlotAxis {
+    PlotAxis {
+        label: label.clone()
+        unit
+        range
+        scale: PlotScale.Linear
+        tick_count: PLOT_DEFAULT_TICKS
+    }
+}
+
+pub fn PlotAxis.title(axis: PlotAxis) -> str {
+    let symbol = axis.unit.symbol()
+    if symbol.len() == 0u64 {
+        axis.label.clone()
+    } else if axis.label.len() == 0u64 {
+        symbol
+    } else {
+        "${axis.label} (${symbol})"
+    }
+}
+
+pub fn PlotLegendEntry.new(label: str, role: PlotLegendRole) -> PlotLegendEntry {
+    PlotLegendEntry { label: label.clone(), role }
+}
+
+pub fn PlotModel.for_kind(
+    kind: PlotKind,
+    state: PlotState,
+    provenance: PlotProvenance,
+    x_range: PlotRange,
+    y_range: PlotRange,
+) -> PlotModel {
+    let series: Vec<PlotSeries> = []
+    let bands: Vec<PlotBand> = []
+    let markers: Vec<PlotMarker> = []
+    let legends: Vec<PlotLegendEntry> = []
+    PlotModel {
+        kind
+        title: kind.title()
+        state
+        provenance
+        x_axis: PlotAxis {
+            label: kind.x_label()
+            unit: kind.x_unit()
+            range: x_range
+            scale: PlotScale.Linear
+            tick_count: PLOT_DEFAULT_TICKS
+        }
+        y_axis: PlotAxis {
+            label: kind.y_label()
+            unit: kind.y_unit()
+            range: y_range
+            scale: PlotScale.Linear
+            tick_count: PLOT_DEFAULT_TICKS
+        }
+        series
+        bands
+        markers
+        legends
+    }
+}
+
+priv fn plot_range_valid(range: PlotRange) -> bool {
+    std.f64.is_finite(range.min) && std.f64.is_finite(range.max) && range.min < range.max
+}
+
+pub fn plot_layout_metrics(rem: f32) -> PlotLayoutMetrics {
+    let active_rem: f32 = if std.f32.is_finite(rem) && rem > 0.0 { rem } else { MIN_REM }
+    PlotLayoutMetrics {
+        rem: active_rem
+        pad_pts: active_rem * PLOT_PAD_REM
+        gap_pts: active_rem * PLOT_GAP_REM
+        axis_gutter_left_pts: active_rem * PLOT_AXIS_GUTTER_LEFT_REM
+        axis_gutter_bottom_pts: active_rem * PLOT_AXIS_GUTTER_BOTTOM_REM
+        tick_length_pts: active_rem * PLOT_TICK_LENGTH_REM
+        stroke_width_pts: active_rem * PLOT_STROKE_WIDTH_REM
+        grid_width_pts: active_rem * PLOT_GRID_WIDTH_REM
+        legend_swatch_pts: active_rem * PLOT_LEGEND_SWATCH_REM
+        heading_font_pts: active_rem * PLOT_HEADING_FONT_REM
+        label_font_pts: active_rem * PLOT_LABEL_FONT_REM
+        small_font_pts: active_rem * PLOT_SMALL_FONT_REM
+        radius_pts: active_rem * PLOT_RADIUS_REM
+        sparkline_height_pts: active_rem * PLOT_SPARKLINE_HEIGHT_REM
+        canvas_height_pts: active_rem * PLOT_CANVAS_HEIGHT_REM
+        control_height_pts: active_rem * PLOT_CONTROL_HEIGHT_REM
+    }
+}
+
+pub fn plot_canvas_layout(bounds: PlotBounds, rem: f32) -> PlotCanvasLayout {
+    let metrics = plot_layout_metrics(rem)
+    let x: f32 = if std.f32.is_finite(bounds.x) { bounds.x } else { 0.0 }
+    let y: f32 = if std.f32.is_finite(bounds.y) { bounds.y } else { 0.0 }
+    let w: f32 = if std.f32.is_finite(bounds.w) && bounds.w > 0.0 { bounds.w } else { 0.0 }
+    let h: f32 = if std.f32.is_finite(bounds.h) && bounds.h > 0.0 { bounds.h } else { 0.0 }
+    let clean_bounds = PlotBounds { x, y, w, h }
+    let available_w: f32 = w - metrics.axis_gutter_left_pts - metrics.pad_pts
+    let available_h: f32 = h - metrics.pad_pts - metrics.axis_gutter_bottom_pts
+    let plot_w: f32 = if available_w > 0.0 { available_w } else { 0.0 }
+    let plot_h: f32 = if available_h > 0.0 { available_h } else { 0.0 }
+    PlotCanvasLayout {
+        bounds: clean_bounds
+        plot_area: PlotBounds {
+            x: x + metrics.axis_gutter_left_pts
+            y: y + metrics.pad_pts
+            w: plot_w
+            h: plot_h
+        }
+        metrics
+    }
+}
+
+pub fn plot_step_decimals(step: f64) -> u8 {
+    if !std.f64.is_finite(step) || step <= 0.0 {
+        return 0u8
+    }
+    let scaled: f64 = step
+    let decimals: u8 = 0u8
+    while decimals < 6u8 {
+        let rounded = std.f64.round(scaled)
+        if std.f64.abs(scaled - rounded) <= 0.000000001 {
+            break
+        }
+        scaled *= 10.0
+        decimals += 1u8
+    }
+    decimals
+}
+
+priv fn plot_decimal_unit(decimals: u8) -> f64 {
+    let unit: f64 = 1.0
+    let i: u8 = 0u8
+    while i < decimals {
+        unit /= 10.0
+        i += 1u8
+    }
+    unit
+}
+
+pub fn format_plot_axis_value(value: f64, step: f64) -> str {
+    if std.f64.is_nan(value) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(value) {
+        return if value > 0.0 { "inf" } else { "-inf" }
+    }
+    let decimals = plot_step_decimals(step)
+    let unit = plot_decimal_unit(decimals)
+    let normalized: f64 = if std.f64.abs(value) < unit * 0.5 { 0.0 } else { value }
+    std.text.fmt_f64_fixed(normalized, decimals.to_u64())
+}
+
+pub fn plot_nice_step(span: f64, target_intervals: u64) -> f64 {
+    if !std.f64.is_finite(span) || span <= 0.0 || target_intervals == 0u64 {
+        return 1.0
+    }
+    let rough = span / target_intervals.to_f64()
+    let exponent = std.f64.floor(std.f64.log10(rough))
+    let magnitude = std.f64.pow(10.0, exponent)
+    let fraction = rough / magnitude
+    let nice: f64 = if fraction < 1.5 {
+        1.0
+    } else if fraction < 3.5 {
+        2.0
+    } else if fraction < 7.5 {
+        5.0
+    } else {
+        10.0
+    }
+    nice * magnitude
+}
+
+pub fn plot_axis_fraction(axis: PlotAxis, value: f64) -> Option<f32> {
+    if !plot_range_valid(axis.range) || !std.f64.is_finite(value) {
+        return .None
+    }
+    let fraction: f64 = match axis.scale {
+        PlotScale.Linear => (value - axis.range.min) / (axis.range.max - axis.range.min)
+        PlotScale.Log10 => {
+            if axis.range.min <= 0.0 || value <= 0.0 {
+                return .None
+            }
+            let min_log = std.f64.log10(axis.range.min)
+            let max_log = std.f64.log10(axis.range.max)
+            (std.f64.log10(value) - min_log) / (max_log - min_log)
+        }
+    }
+    if !std.f64.is_finite(fraction) {
+        return .None
+    }
+    let clamped: f64 = if fraction < 0.0 {
+        0.0
+    } else if fraction > 1.0 {
+        1.0
+    } else {
+        fraction
+    }
+    .Some(clamped.to_f32())
+}
+
+pub fn validate_plot_axis(axis: PlotAxis, axis_id: PlotAxisId) fails { PlotError } {
+    if !plot_range_valid(axis.range) {
+        fail PlotError.InvalidRange { axis: axis_id }
+    }
+    if (axis.scale is .Log10) && axis.range.min <= 0.0 {
+        fail PlotError.InvalidLogRange { axis: axis_id }
+    }
+    if axis.tick_count < 2u64 || axis.tick_count > PLOT_MAX_TICKS {
+        fail PlotError.InvalidTickCount { axis: axis_id, requested: axis.tick_count }
+    }
+    if axis.label.len() > PLOT_MAX_LABEL_BYTES {
+        fail PlotError.LabelTooLong { bytes: axis.label.len(), limit: PLOT_MAX_LABEL_BYTES }
+    }
+}
+
+pub fn downsample_plot_samples(raw: [PlotSample], policy: PlotDownsamplePolicy) -> PlotDownsampleResult fails { PlotError } {
+    if policy.max_points == 0u64 || policy.max_points > PLOT_MAX_SAMPLES {
+        fail PlotError.InvalidSampleBudget { requested: policy.max_points, limit: PLOT_MAX_SAMPLES }
+    }
+    let source_index: u64 = 0u64
+    for sample in raw {
+        if !std.f64.is_finite(sample.x) || !std.f64.is_finite(sample.y) {
+            fail PlotError.NonFiniteSample { index: source_index }
+        }
+        source_index += 1u64
+    }
+    let count: u64 = raw.len()
+    let output: Vec<PlotSample> = Vec.with_capacity<PlotSample>(policy.max_points)
+    if count == 0u64 {
+        return PlotDownsampleResult { samples: output, source_count: 0u64, mode: policy.mode }
+    }
+    if policy.mode is .None {
+        if count > policy.max_points {
+            fail PlotError.DownsamplingRequired { samples: count, limit: policy.max_points }
+        }
+        for sample in raw {
+            output.push(sample)
+        }
+        return PlotDownsampleResult { samples: output, source_count: count, mode: policy.mode }
+    }
+    if count <= policy.max_points {
+        for sample in raw {
+            output.push(sample)
+        }
+        return PlotDownsampleResult { samples: output, source_count: count, mode: policy.mode }
+    }
+    if policy.mode is .UniformStride {
+        if policy.max_points == 1u64 {
+            for sample in raw {
+                output.push(sample)
+                return PlotDownsampleResult { samples: output, source_count: count, mode: policy.mode }
+            }
+        }
+        let last_index: u64 = count - 1u64
+        let denominator: u64 = policy.max_points - 1u64
+        let current_index: u64 = 0u64
+        let next_output: u64 = 0u64
+        for sample in raw {
+            if next_output >= policy.max_points {
+                break
+            }
+            let target = next_output.saturating_mul(last_index) / denominator
+            if current_index == target {
+                output.push(sample)
+                next_output += 1u64
+            }
+            current_index += 1u64
+        }
+        return PlotDownsampleResult { samples: output, source_count: count, mode: policy.mode }
+    }
+    if policy.max_points == 1u64 {
+        for sample in raw {
+            output.push(sample)
+            return PlotDownsampleResult { samples: output, source_count: count, mode: policy.mode }
+        }
+    }
+    let buckets: u64 = policy.max_points / 2u64
+    let quotient: u64 = count / buckets
+    let remainder: u64 = count % buckets
+    let bucket: u64 = 0u64
+    let bucket_len: u64 = quotient + (if remainder > 0u64 { 1u64 } else { 0u64 })
+    let in_bucket: u64 = 0u64
+    let started: bool = false
+    let min_sample: PlotSample = PlotSample { x: 0.0, y: 0.0 }
+    let max_sample: PlotSample = PlotSample { x: 0.0, y: 0.0 }
+    let min_index: u64 = 0u64
+    let max_index: u64 = 0u64
+    let global_index: u64 = 0u64
+    let active_len: u64 = bucket_len
+    for sample in raw {
+        if bucket >= buckets {
+            break
+        }
+        if !started {
+            min_sample = sample
+            max_sample = sample
+            min_index = global_index
+            max_index = global_index
+            started = true
+        } else {
+            if sample.y < min_sample.y {
+                min_sample = sample
+                min_index = global_index
+            }
+            if sample.y > max_sample.y {
+                max_sample = sample
+                max_index = global_index
+            }
+        }
+        in_bucket += 1u64
+        if in_bucket >= active_len {
+            if min_index <= max_index {
+                output.push(min_sample)
+                if max_index != min_index {
+                    output.push(max_sample)
+                }
+            } else {
+                output.push(max_sample)
+                if max_index != min_index {
+                    output.push(min_sample)
+                }
+            }
+            bucket += 1u64
+            in_bucket = 0u64
+            started = false
+            active_len = quotient + (if bucket < remainder { 1u64 } else { 0u64 })
+        }
+        global_index += 1u64
+    }
+    PlotDownsampleResult { samples: output, source_count: count, mode: policy.mode }
+}
+
+pub fn PlotSeries.new(label: str, raw: [PlotSample], policy: PlotDownsamplePolicy) -> PlotSeries fails { PlotError } {
+    if label.len() > PLOT_MAX_LABEL_BYTES {
+        fail PlotError.LabelTooLong { bytes: label.len(), limit: PLOT_MAX_LABEL_BYTES }
+    }
+    let downsampled = downsample_plot_samples(raw, policy)?
+    let source_count = downsampled.source_count
+    PlotSeries {
+        label: label.clone()
+        samples: downsampled.samples
+        raw_sample_count: source_count
+    }
+}
+
+pub fn PlotSeries.was_downsampled(series: PlotSeries) -> bool {
+    series.raw_sample_count > series.samples.len()
+}
+
+pub fn PlotModel.total_samples(model: PlotModel) -> u64 {
+    let total: u64 = 0u64
+    for series in model.series {
+        total = total.saturating_add(series.samples.len())
+    }
+    total
+}
+
+pub fn PlotModel.retained_bytes(model: PlotModel) -> u64 {
+    let total: u64 = model.title.len()
+    total = total.saturating_add(model.x_axis.label.len())
+    total = total.saturating_add(model.y_axis.label.len())
+    total = total.saturating_add(model.series.cap().saturating_mul(std.mem.size_of<PlotSeries>()))
+    for series in model.series {
+        total = total.saturating_add(series.label.len())
+        total = total.saturating_add(series.samples.cap().saturating_mul(std.mem.size_of<PlotSample>()))
+    }
+    total = total.saturating_add(model.bands.cap().saturating_mul(std.mem.size_of<PlotBand>()))
+    for band in model.bands {
+        total = total.saturating_add(band.label.len())
+    }
+    total = total.saturating_add(model.markers.cap().saturating_mul(std.mem.size_of<PlotMarker>()))
+    for marker in model.markers {
+        total = total.saturating_add(marker.label.len())
+    }
+    total = total.saturating_add(model.legends.cap().saturating_mul(std.mem.size_of<PlotLegendEntry>()))
+    for legend in model.legends {
+        total = total.saturating_add(legend.label.len())
+    }
+    total
+}
+
+pub fn PlotModel.validate(model: PlotModel) fails { PlotError } {
+    if model.title.len() == 0u64 {
+        fail PlotError.EmptyTitle
+    }
+    if model.title.len() > PLOT_MAX_TITLE_BYTES {
+        fail PlotError.TitleTooLong { bytes: model.title.len(), limit: PLOT_MAX_TITLE_BYTES }
+    }
+    validate_plot_axis(model.x_axis, PlotAxisId.X)?
+    validate_plot_axis(model.y_axis, PlotAxisId.Y)?
+    if model.series.len() > PLOT_MAX_SERIES {
+        fail PlotError.TooManySeries { count: model.series.len(), limit: PLOT_MAX_SERIES }
+    }
+    if model.bands.len() > PLOT_MAX_BANDS {
+        fail PlotError.TooManyBands { count: model.bands.len(), limit: PLOT_MAX_BANDS }
+    }
+    if model.markers.len() > PLOT_MAX_MARKERS {
+        fail PlotError.TooManyMarkers { count: model.markers.len(), limit: PLOT_MAX_MARKERS }
+    }
+    if model.legends.len() > PLOT_MAX_LEGENDS {
+        fail PlotError.TooManyLegends { count: model.legends.len(), limit: PLOT_MAX_LEGENDS }
+    }
+    let legend_index: u64 = 0u64
+    for legend in model.legends {
+        if legend.label.len() == 0u64 {
+            fail PlotError.EmptyLegendLabel { index: legend_index }
+        }
+        if legend.label.len() > PLOT_MAX_LABEL_BYTES {
+            fail PlotError.LabelTooLong { bytes: legend.label.len(), limit: PLOT_MAX_LABEL_BYTES }
+        }
+        legend_index += 1u64
+    }
+    let band_index: u64 = 0u64
+    for band in model.bands {
+        if !plot_range_valid(band.range) {
+            fail PlotError.InvalidBandRange { index: band_index }
+        }
+        if band.label.len() > PLOT_MAX_LABEL_BYTES {
+            fail PlotError.LabelTooLong { bytes: band.label.len(), limit: PLOT_MAX_LABEL_BYTES }
+        }
+        if band.axis is .X && model.x_axis.scale is .Log10 && band.range.min <= 0.0 {
+            fail PlotError.InvalidBandRange { index: band_index }
+        }
+        if band.axis is .Y && model.y_axis.scale is .Log10 && band.range.min <= 0.0 {
+            fail PlotError.InvalidBandRange { index: band_index }
+        }
+        band_index += 1u64
+    }
+    let marker_index: u64 = 0u64
+    for marker in model.markers {
+        if !std.f64.is_finite(marker.value) {
+            fail PlotError.InvalidMarkerValue { index: marker_index }
+        }
+        if marker.label.len() > PLOT_MAX_LABEL_BYTES {
+            fail PlotError.LabelTooLong { bytes: marker.label.len(), limit: PLOT_MAX_LABEL_BYTES }
+        }
+        if marker.axis is .X && model.x_axis.scale is .Log10 && marker.value <= 0.0 {
+            fail PlotError.InvalidMarkerValue { index: marker_index }
+        }
+        if marker.axis is .Y && model.y_axis.scale is .Log10 && marker.value <= 0.0 {
+            fail PlotError.InvalidMarkerValue { index: marker_index }
+        }
+        marker_index += 1u64
+    }
+    let total_samples: u64 = PlotModel.total_samples(model)
+    if total_samples > PLOT_MAX_SAMPLES {
+        fail PlotError.TooManySamples { samples: total_samples, limit: PLOT_MAX_SAMPLES }
+    }
+    let series_index: u64 = 0u64
+    let sample_index: u64 = 0u64
+    for series in model.series {
+        if series.label.len() == 0u64 {
+            fail PlotError.EmptySeriesLabel { index: series_index }
+        }
+        if series.label.len() > PLOT_MAX_LABEL_BYTES {
+            fail PlotError.LabelTooLong { bytes: series.label.len(), limit: PLOT_MAX_LABEL_BYTES }
+        }
+        for sample in series.samples {
+            if !std.f64.is_finite(sample.x) || !std.f64.is_finite(sample.y) {
+                fail PlotError.NonFiniteSample { index: sample_index }
+            }
+            sample_index += 1u64
+        }
+        series_index += 1u64
+    }
+    match model.state {
+        PlotState.Ready => {
+            if total_samples == 0u64 {
+                fail PlotError.SampleStateConflict
+            }
+        }
+        PlotState.Empty | PlotState.Unknown | PlotState.Unavailable => {
+            if total_samples != 0u64 || model.series.len() != 0u64 {
+                fail PlotError.SampleStateConflict
+            }
+        }
+        PlotState.Stale { .. } => {}
+    }
+    let retained: u64 = PlotModel.retained_bytes(model)
+    if retained > PLOT_MAX_RETAINED_BYTES {
+        fail PlotError.RetainedBytesExceeded { bytes: retained, limit: PLOT_MAX_RETAINED_BYTES }
+    }
+}
+
+pub fn plot_axis_ticks(axis: PlotAxis, axis_id: PlotAxisId) -> Vec<PlotAxisTick> fails { PlotError } {
+    validate_plot_axis(axis, axis_id)?
+    let ticks: Vec<PlotAxisTick> = Vec.with_capacity<PlotAxisTick>(PLOT_MAX_TICKS)
+    if axis.scale is .Log10 {
+        let min_log = std.f64.log10(axis.range.min)
+        let max_log = std.f64.log10(axis.range.max)
+        let start_exp: i64 = std.f64.ceil(min_log - 0.000000001).to_i64()
+        let end_exp: i64 = std.f64.floor(max_log + 0.000000001).to_i64()
+        if end_exp >= start_exp {
+            let total_exponents: u64 = (end_exp - start_exp).to_u64() + 1u64
+            let stride: u64 = if total_exponents > axis.tick_count {
+                (total_exponents + axis.tick_count - 1u64) / axis.tick_count
+            } else {
+                1u64
+            }
+            let exponent: i64 = start_exp
+            let emitted: u64 = 0u64
+            while exponent <= end_exp && emitted < PLOT_MAX_TICKS {
+                let offset: i64 = exponent - start_exp
+                if offset % stride.to_i64() == 0i64 {
+                    let value = std.f64.pow(10.0, exponent.to_f64())
+                    let label = format_plot_axis_value(value, value)
+                    if label.len() <= PLOT_MAX_LABEL_BYTES {
+                        if plot_axis_fraction(axis, value) is .Some(position) {
+                            ticks.push(PlotAxisTick { value, label, position })
+                        }
+                    }
+                }
+                exponent += stride.to_i64()
+                emitted += 1u64
+            }
+        }
+    } else {
+        let span = axis.range.max - axis.range.min
+        let intervals: u64 = axis.tick_count - 1u64
+        let step = plot_nice_step(span, intervals)
+        let max_ticks: u64 = if axis.tick_count < PLOT_MAX_TICKS { axis.tick_count + 1u64 } else { PLOT_MAX_TICKS }
+        let first_k: i64 = std.f64.ceil(axis.range.min / step - 0.000000001).to_i64()
+        let k: i64 = first_k
+        let count: u64 = 0u64
+        while count < max_ticks {
+            let value = k.to_f64() * step
+            if value > axis.range.max + step * 0.000000001 {
+                break
+            }
+            if value >= axis.range.min - step * 0.000000001 {
+                let label = format_plot_axis_value(value, step)
+                if label.len() <= PLOT_MAX_LABEL_BYTES {
+                    if plot_axis_fraction(axis, value) is .Some(position) {
+                        ticks.push(PlotAxisTick { value, label, position })
+                    }
+                }
+            }
+            k += 1i64
+            count += 1u64
+        }
+    }
+    if ticks.len() < 2u64 {
+        ticks.clear()
+        let span = axis.range.max - axis.range.min
+        let min_label = format_plot_axis_value(axis.range.min, span)
+        let max_label = format_plot_axis_value(axis.range.max, span)
+        if min_label.len() <= PLOT_MAX_LABEL_BYTES {
+            ticks.push(PlotAxisTick { value: axis.range.min, label: min_label, position: 0.0 })
+        }
+        if max_label.len() <= PLOT_MAX_LABEL_BYTES {
+            ticks.push(PlotAxisTick { value: axis.range.max, label: max_label, position: 1.0 })
+        }
+    }
+    ticks
+}
+
+priv fn band_axis_geometry(axis: PlotAxis, range: PlotRange) -> Option<(f32, f32)> {
+    if !plot_range_valid(axis.range) || !plot_range_valid(range) {
+        return .None
+    }
+    if range.max < axis.range.min || range.min > axis.range.max {
+        return .None
+    }
+    match plot_axis_fraction(axis, range.min) {
+        .Some(start) => match plot_axis_fraction(axis, range.max) {
+            .Some(end) => .Some((start, end)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn marker_axis_geometry(axis: PlotAxis, value: f64) -> Option<f32> {
+    if !plot_range_valid(axis.range) || !std.f64.is_finite(value) {
+        return .None
+    }
+    if value < axis.range.min || value > axis.range.max {
+        return .None
+    }
+    plot_axis_fraction(axis, value)
+}
+
+priv fn plot_series_geometry(model: PlotModel, series: PlotSeries) -> PlotSeriesGeometry {
+    let points: Vec<PlotPointGeometry> = Vec.with_capacity<PlotPointGeometry>(series.samples.len())
+    for sample in series.samples {
+        match plot_axis_fraction(model.x_axis, sample.x) {
+            .Some(u) => {
+                match plot_axis_fraction(model.y_axis, sample.y) {
+                    .Some(v) => points.push(PlotPointGeometry { u, v }),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    PlotSeriesGeometry {
+        label: series.label.clone()
+        points
+        source_samples: series.raw_sample_count
+        downsampled: series.raw_sample_count > series.samples.len()
+    }
+}
+
+pub fn plot_scene(model: PlotModel, bounds: PlotBounds, rem: f32) -> PlotScene fails { PlotError } {
+    model.validate()?
+    let layout = plot_canvas_layout(bounds, rem)
+    let ticks_x = plot_axis_ticks(model.x_axis, PlotAxisId.X)?
+    let ticks_y = plot_axis_ticks(model.y_axis, PlotAxisId.Y)?
+    let x_axis_scene = PlotAxisScene {
+        title: model.x_axis.title()
+        unit: model.x_axis.unit
+        unit_symbol: model.x_axis.unit.symbol()
+        scale: model.x_axis.scale
+        range: model.x_axis.range
+        ticks: ticks_x
+    }
+    let y_axis_scene = PlotAxisScene {
+        title: model.y_axis.title()
+        unit: model.y_axis.unit
+        unit_symbol: model.y_axis.unit.symbol()
+        scale: model.y_axis.scale
+        range: model.y_axis.range
+        ticks: ticks_y
+    }
+    let series_geometry: Vec<PlotSeriesGeometry> = Vec.with_capacity<PlotSeriesGeometry>(model.series.len())
+    let band_geometry: Vec<PlotBandGeometry> = Vec.with_capacity<PlotBandGeometry>(model.bands.len())
+    let marker_geometry: Vec<PlotMarkerGeometry> = Vec.with_capacity<PlotMarkerGeometry>(model.markers.len())
+    if model.state.shows_samples() {
+        for series in model.series {
+            series_geometry.push(plot_series_geometry(model, series))
+        }
+        for band in model.bands {
+            let geometry: Option<(f32, f32)> = match band.axis {
+                PlotAxisId.X => band_axis_geometry(model.x_axis, band.range),
+                PlotAxisId.Y => band_axis_geometry(model.y_axis, band.range),
+            }
+            match geometry {
+                .Some((start, end)) => band_geometry.push(PlotBandGeometry {
+                    label: band.label.clone()
+                    kind: band.kind
+                    axis: band.axis
+                    start
+                    end
+                }),
+                .None => {}
+            }
+        }
+        for marker in model.markers {
+            let position: Option<f32> = match marker.axis {
+                PlotAxisId.X => marker_axis_geometry(model.x_axis, marker.value),
+                PlotAxisId.Y => marker_axis_geometry(model.y_axis, marker.value),
+            }
+            match position {
+                .Some(place) => marker_geometry.push(PlotMarkerGeometry {
+                    label: marker.label.clone()
+                    kind: marker.kind
+                    axis: marker.axis
+                    position: place
+                }),
+                .None => {}
+            }
+        }
+    }
+    let legends: Vec<PlotLegendEntry> = Vec.with_capacity<PlotLegendEntry>(model.legends.len())
+    for legend in model.legends {
+        legends.push(PlotLegendEntry { label: legend.label.clone(), role: legend.role })
+    }
+    PlotScene {
+        kind: model.kind
+        title: model.title.clone()
+        state: model.state
+        provenance: model.provenance
+        provenance_badge: model.provenance.badge()
+        status_badge: model.state.badge()
+        status_message: model.state.message()
+        x_axis: x_axis_scene
+        y_axis: y_axis_scene
+        layout
+        series: series_geometry
+        bands: band_geometry
+        markers: marker_geometry
+        legends
+    }
+}
