@@ -9,12 +9,17 @@ mod frame_buffer;
 mod metal_accumulator;
 mod metal_ffi;
 mod model;
+mod palette;
 mod slot;
 
 pub use backend::{AccumulatorFallbackReason, PreviewAccumulatorState};
 pub use error::{MetalError, PreviewAllocation, PreviewError};
 pub use frame_buffer::PreviewFrameBuffer;
 pub use native_stream_types::NativePreviewFrame;
+pub use palette::{
+    PREVIEW_BACKGROUND_RGBA, PREVIEW_NEGATIVE_RGBA, PREVIEW_PALETTE, PREVIEW_POSITIVE_RGBA,
+    preview_palette_rgba,
+};
 pub use slot::{LatestSlot, LatestSlotCounters, RetainedBytes};
 
 use backend::PreviewBackend;

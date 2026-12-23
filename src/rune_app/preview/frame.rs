@@ -5,17 +5,12 @@ use native_stream_types::{
     FrameGeometry, FrameGeometryError, PREVIEW_SENSOR_BOUNDS, SensorGeometry,
 };
 
-pub use native_preview::MAX_PREVIEW_MEMORY_BYTES;
+pub use native_preview::{
+    MAX_PREVIEW_MEMORY_BYTES, PREVIEW_BACKGROUND_RGBA, PREVIEW_NEGATIVE_RGBA, PREVIEW_PALETTE,
+    PREVIEW_POSITIVE_RGBA, preview_palette_rgba,
+};
 
 pub const PREVIEW_RGBA_BYTES_PER_PIXEL: usize = 4;
-pub const PREVIEW_BACKGROUND_RGBA: [u8; 4] = [0, 0, 0, 255];
-pub const PREVIEW_POSITIVE_RGBA: [u8; 4] = [255, 205, 0, 255];
-pub const PREVIEW_NEGATIVE_RGBA: [u8; 4] = [0, 184, 255, 255];
-pub const PREVIEW_PALETTE: [[u8; 4]; 3] = [
-    PREVIEW_BACKGROUND_RGBA,
-    PREVIEW_POSITIVE_RGBA,
-    PREVIEW_NEGATIVE_RGBA,
-];
 pub const PREVIEW_DEFAULT_ASPECT_RATIO: f32 = 16.0 / 9.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,14 +51,6 @@ impl std::error::Error for PreviewFrameError {
 impl From<FrameGeometryError> for PreviewFrameError {
     fn from(error: FrameGeometryError) -> Self {
         Self::Geometry(error)
-    }
-}
-
-pub const fn preview_palette_rgba(pixel: u8) -> [u8; 4] {
-    match pixel {
-        1 => PREVIEW_POSITIVE_RGBA,
-        2 => PREVIEW_NEGATIVE_RGBA,
-        _ => PREVIEW_BACKGROUND_RGBA,
     }
 }
 

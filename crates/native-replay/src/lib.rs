@@ -1,3 +1,4 @@
+pub mod bench;
 mod catalog;
 pub mod fixture;
 mod index;

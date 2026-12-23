@@ -497,6 +497,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blood-backend"
+version = "0.1.0"
+dependencies = [
+ "native-preview",
+ "native-replay",
+ "native-stream-types",
+ "thiserror",
+]
+
+[[package]]
 name = "bstr"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
