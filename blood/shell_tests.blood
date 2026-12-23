@@ -199,3 +199,224 @@ test "truth comparison counts palette pixels without masking mismatches" {
     assert bad.rendered_other_pixels == 1u64
     assert !bad.palette_ok()
 }
+
+test "surface and replay labels stay explicit and default status is truthful" {
+    assert ShellSurface.Capture.label() == "Capture"
+    assert ShellSurface.Settings.label() == "Settings"
+    assert ShellSurface.DeviceControls.label() == "Camera Controls"
+    assert ShellSurface.RecordingContext.label() == "Recording Context"
+    assert ShellSurface.Provenance.label() == "Provenance"
+    assert ShellSurface.About.label() == "About"
+    assert ShellSurface.Replay.label() == "Replay"
+    assert ReplaySection.Controls.label() == "Controls"
+    assert ReplaySection.Timeline.label() == "Timeline"
+    assert ReplaySection.Needle.label() == "Needle"
+    assert ReplaySection.Piezo.label() == "Piezo"
+    assert ReplayDataState.Unavailable.label() == "Unavailable"
+    assert ReplayDataState.Empty.label() == "Empty"
+    let st = AppState {}
+    assert st.surface is .Capture
+    assert st.bridge_state is .Unavailable
+    assert st.replay_section is .Controls
+    assert st.replay_controls_state is .Unavailable
+    assert st.replay_timeline_state is .Unavailable
+    assert st.replay_needle_state is .Unavailable
+    assert st.replay_piezo_state is .Unavailable
+    assert st.camera_state is .Unknown
+    assert st.piezo_state is .Unknown
+    assert st.wavegen_state is .Unknown
+    assert st.wavegen_output is .Unknown
+    assert st.scope_state is .Unknown
+    assert st.recording_phase is .Idle
+    assert st.preview_image.is_none()
+}
+
+test "surface navigation opens each secondary pane and returns to capture" {
+    let st = AppState {}
+    let w = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    let body = ui.key("capture-root").child("capture-shell").child("capture-body")
+    let left = body.child("left-rail")
+    assert w.rect_of(body.child("preview-pane")) is .Some(_)
+
+    w.input_with(mut st, ui.Input.Activate { id: left.child("surface-nav-primary").child("nav-settings") }, draw, on)
+    assert st.surface is .Settings && !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.rect_of(body.child("settings-surface")) is .Some(_)
+    assert w.rect_of(body.child("preview-pane")) is .None
+
+    w.input_with(mut st, ui.Input.Activate { id: left.child("surface-nav-device").child("nav-device-controls") }, draw, on)
+    assert st.surface is .DeviceControls && !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.rect_of(body.child("device-controls-surface")) is .Some(_)
+
+    w.input_with(mut st, ui.Input.Activate { id: left.child("surface-nav-device").child("nav-recording-context") }, draw, on)
+    assert st.surface is .RecordingContext && !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.rect_of(body.child("recording-context-surface")) is .Some(_)
+
+    w.input_with(mut st, ui.Input.Activate { id: left.child("surface-nav-inspect").child("nav-provenance") }, draw, on)
+    assert st.surface is .Provenance && !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.rect_of(body.child("provenance-surface")) is .Some(_)
+
+    w.input_with(mut st, ui.Input.Activate { id: left.child("surface-nav-inspect").child("nav-about") }, draw, on)
+    assert st.surface is .About && !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.rect_of(body.child("about-surface")) is .Some(_)
+
+    w.input_with(mut st, ui.Input.Activate { id: left.child("surface-nav-replay").child("nav-replay") }, draw, on)
+    assert st.surface is .Replay && !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.rect_of(body.child("replay-surface")) is .Some(_)
+
+    w.input_with(mut st, ui.Input.Activate { id: left.child("surface-nav-primary").child("nav-capture") }, draw, on)
+    assert st.surface is .Capture && !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.rect_of(body.child("preview-pane")) is .Some(_)
+
+    assert st.camera_state is .Unknown
+    assert st.piezo_state is .Unknown
+    assert st.wavegen_state is .Unknown
+    assert st.wavegen_output is .Unknown
+    assert st.scope_state is .Unknown
+    assert st.recording_phase is .Idle
+}
+
+test "device controls and settings keep unknown values and bridge-required controls" {
+    let st = AppState {}
+    st.surface = ShellSurface.DeviceControls
+    let w = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    let body = ui.key("capture-root").child("capture-shell").child("capture-body")
+    let pane = body.child("device-controls-surface")
+    let pane_before = w.rect_of(pane)
+    let left_before = w.rect_of(body.child("left-rail"))
+
+    w.input_with(mut st, ui.Input.Activate { id: pane.child("device-controls-header").child("device-controls-actions").child("device-apply") }, draw, on)
+    assert st.show_notice
+    assert st.surface is .DeviceControls
+    assert st.camera_state is .Unknown
+    assert st.piezo_state is .Unknown
+    assert st.wavegen_state is .Unknown
+    assert st.wavegen_output is .Unknown
+    assert st.scope_state is .Unknown
+    assert st.bridge_state is .Unavailable
+    assert st.recording_phase is .Idle
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.rect_of(pane) == pane_before
+    assert w.rect_of(body.child("left-rail")) == left_before
+    let notice_card = ui.key("capture-root").child("notice-layer").child("notice-card")
+    assert w.rect_of(notice_card) is .Some(_)
+    w.input_with(mut st, ui.Input.Activate { id: notice_card.child("notice-dismiss") }, draw, on)
+    assert !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+
+    let left = body.child("left-rail")
+    w.input_with(mut st, ui.Input.Activate { id: left.child("surface-nav-primary").child("nav-settings") }, draw, on)
+    let _ = w.step_with(st, mut sh, text, draw)
+    let settings = body.child("settings-surface")
+    assert w.rect_of(settings) is .Some(_)
+    w.input_with(mut st, ui.Input.Activate { id: settings.child("settings-scroll").child("settings-startup").child("settings-apply-startup") }, draw, on)
+    assert st.show_notice
+    assert st.surface is .Settings
+    assert st.camera_state is .Unknown
+    assert st.piezo_state is .Unknown
+    assert st.wavegen_state is .Unknown
+    assert st.wavegen_output is .Unknown
+    assert st.scope_state is .Unknown
+    assert st.recording_phase is .Idle
+}
+
+test "replay pane navigates controls, timeline, needle and piezo without fabricating data" {
+    let st = AppState {}
+    st.surface = ShellSurface.Replay
+    let w = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    let body = ui.key("capture-root").child("capture-shell").child("capture-body")
+    let replay = body.child("replay-surface")
+    let tabs = replay.child("replay-header").child("replay-tabs")
+    let content = replay.child("replay-content")
+    assert w.rect_of(replay) is .Some(_)
+    assert w.rect_of(content.child("replay-controls-pane")) is .Some(_)
+
+    w.input_with(mut st, ui.Input.Activate { id: tabs.child("replay-tab-timeline") }, draw, on)
+    assert st.replay_section is .Timeline && !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.rect_of(content.child("replay-controls-pane")) is .None
+    assert w.rect_of(content.child("replay-timeline-pane")) is .Some(_)
+
+    w.input_with(mut st, ui.Input.Activate { id: tabs.child("replay-tab-needle") }, draw, on)
+    assert st.replay_section is .Needle && !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.rect_of(content.child("replay-needle-pane")) is .Some(_)
+
+    w.input_with(mut st, ui.Input.Activate { id: tabs.child("replay-tab-piezo") }, draw, on)
+    assert st.replay_section is .Piezo && !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.rect_of(content.child("replay-piezo-pane")) is .Some(_)
+
+    w.input_with(mut st, ui.Input.Activate { id: tabs.child("replay-tab-controls") }, draw, on)
+    assert st.replay_section is .Controls
+    let _ = w.step_with(st, mut sh, text, draw)
+    w.input_with(mut st, ui.Input.Activate { id: content.child("replay-controls-pane").child("replay-controls-actions").child("replay-play") }, draw, on)
+    assert st.show_notice
+    assert st.replay_section is .Controls
+    assert st.replay_controls_state is .Unavailable
+    assert st.replay_timeline_state is .Unavailable
+    assert st.replay_needle_state is .Unavailable
+    assert st.replay_piezo_state is .Unavailable
+    assert st.camera_state is .Unknown
+    assert st.piezo_state is .Unknown
+}
+
+test "recording context, provenance and about panes expose typed sections" {
+    let st = AppState {}
+    st.surface = ShellSurface.RecordingContext
+    let w = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    let body = ui.key("capture-root").child("capture-shell").child("capture-body")
+    assert w.rect_of(body.child("recording-context-surface")) is .Some(_)
+    assert w.rect_of(body.child("recording-context-surface").child("recording-context-header").child("recording-context-actions")) is .Some(_)
+    assert w.rect_of(body.child("recording-context-surface").child("recording-context-scroll").child("context-declarations")) is .Some(_)
+
+    st.surface = ShellSurface.Provenance
+    w.invalidate()
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.rect_of(body.child("provenance-surface")) is .Some(_)
+    assert w.rect_of(body.child("provenance-surface").child("provenance-header").child("provenance-actions")) is .Some(_)
+    assert w.rect_of(body.child("provenance-surface").child("provenance-scroll").child("provenance-file")) is .Some(_)
+
+    st.surface = ShellSurface.About
+    w.invalidate()
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.rect_of(body.child("about-surface")) is .Some(_)
+    assert w.rect_of(body.child("about-surface").child("about-scroll").child("about-application")) is .Some(_)
+
+    assert st.bridge_state is .Unavailable
+    assert st.camera_state is .Unknown
+    assert st.recording_phase is .Idle
+}
+
+test "secondary panes stay responsive in stacked layout" {
+    let st = AppState {}
+    st.surface = ShellSurface.Settings
+    let w = ui.Scene.open<Msg>(128u64, 900.0, 700.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    let body = ui.key("capture-root").child("capture-shell").child("capture-body")
+    let .Some(left) = w.rect_of(body.child("left-rail")) else { assert false; return }
+    let .Some(pane) = w.rect_of(body.child("settings-surface")) else { assert false; return }
+    assert pane.y > left.y
+    assert pane.w >= 800.0
+    assert left.w >= 800.0
+}

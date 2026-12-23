@@ -1,0 +1,419 @@
+namespace prophesee_capture
+
+priv fn surface_header_pane(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    detail: str,
+    bridge: HardwareState,
+    theme: ui.Theme,
+    rem: f32,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let style = pane_style(mut v, theme, rem)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style, gap: rem * SECTION_GAP_REM }, |mut v| {
+        v.row("title-row", ui.Box { w: .Fill, h: .Hug, gap: rem * PANE_GAP_REM, align: .Center }, |mut v| {
+            v.text("title", title, heading_style(mut v, theme, rem))
+            v.space()
+            v.text("bridge", "Supervisor bridge: ${bridge.label()}", body_style(mut v, theme, rem))
+        })
+        v.text("scope", detail, body_style(mut v, theme, rem))
+        body(mut v)
+    })
+}
+
+priv fn value_row(mut v: ui.View<Msg>, key: str, label: str, value: str, theme: ui.Theme, rem: f32) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+        v.text("label", label, body_style(mut v, theme, rem))
+        v.space()
+        v.text("value", value, value_style(mut v, theme, rem))
+    })
+}
+
+priv fn pane_section(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    detail: str,
+    theme: ui.Theme,
+    rem: f32,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let style = pane_style(mut v, theme, rem)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style, gap: rem * SECTION_GAP_REM }, |mut v| {
+        v.text("heading", title, section_style(mut v, theme, rem))
+        if detail.len > 0u64 {
+            v.text("detail", detail, body_style(mut v, theme, rem))
+        }
+        body(mut v)
+    })
+}
+
+priv fn unknown() -> str {
+    HardwareState.Unknown.label()
+}
+
+priv fn unavailable() -> str {
+    HardwareState.Unavailable.label()
+}
+
+pub fn draw_surface_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
+    match s.surface {
+        ShellSurface.Settings => draw_settings_pane(mut v, s, theme, rem)
+        ShellSurface.DeviceControls => draw_device_controls_pane(mut v, s, theme, rem)
+        ShellSurface.RecordingContext => draw_recording_context_pane(mut v, s, theme, rem)
+        ShellSurface.Provenance => draw_provenance_pane(mut v, s, theme, rem)
+        ShellSurface.About => draw_about_pane(mut v, s, theme, rem)
+        ShellSurface.Replay => draw_replay_pane(mut v, s, theme, rem)
+        ShellSurface.Capture => ()
+    }
+}
+
+priv fn draw_settings_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
+    v.col("settings-surface", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+        surface_header_pane(
+            mut v,
+            "settings-header",
+            "Settings",
+            "Preferences require the Rust supervisor bridge; no setting was changed.",
+            s.bridge_state,
+            theme,
+            rem,
+            |mut _v| {},
+        )
+        v.scroll("settings-scroll", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+            pane_section(mut v, "settings-startup", "Startup", "", theme, rem, |mut v| {
+                value_row(mut v, "settings-startup-source", "Startup source", unknown(), theme, rem)
+                value_row(mut v, "settings-startup-window", "Window size on launch", unknown(), theme, rem)
+                pane_button(mut v, "settings-apply-startup", "Apply Startup Settings", theme, rem, .BridgeRequired)
+            })
+            pane_section(mut v, "settings-recordings", "Recordings", "", theme, rem, |mut v| {
+                value_row(mut v, "settings-destination", "Destination folder", unknown(), theme, rem)
+                value_row(mut v, "settings-voice-commands", "Voice commands", unknown(), theme, rem)
+                pane_button(mut v, "settings-copy-destination", "Copy Destination Path", theme, rem, .BridgeRequired)
+            })
+            pane_section(mut v, "settings-preview", "Preview", "", theme, rem, |mut v| {
+                let session_theme = if s.theme_light { "Light" } else { "Dark" }
+                value_row(mut v, "settings-session-theme", "Window theme (session)", session_theme, theme, rem)
+                value_row(mut v, "settings-saved-appearance", "Saved appearance", unknown(), theme, rem)
+                value_row(mut v, "settings-fit-preview", "Fit preview to window", unknown(), theme, rem)
+                value_row(mut v, "settings-centre-view", "Default centre view", unknown(), theme, rem)
+                value_row(mut v, "settings-needle-channel", "Needle scope channel", unknown(), theme, rem)
+                value_row(mut v, "settings-needle-limits", "Needle soft limits", unknown(), theme, rem)
+            })
+            pane_section(mut v, "settings-playback", "Playback shortcuts", "", theme, rem, |mut v| {
+                value_row(mut v, "settings-shortcut-bindings", "Playback bindings", unknown(), theme, rem)
+                pane_button(mut v, "settings-edit-shortcuts", "Edit Playback Shortcuts", theme, rem, .BridgeRequired)
+                pane_button(mut v, "settings-reset-shortcuts", "Reset Playback Shortcuts", theme, rem, .BridgeRequired)
+            })
+            pane_section(mut v, "settings-bench", "Bench instruments", "", theme, rem, |mut v| {
+                value_row(mut v, "settings-auto-bench", "Auto-setup bench", unknown(), theme, rem)
+                value_row(mut v, "settings-auto-camera", "Auto-connect EVK4 on launch", unknown(), theme, rem)
+                value_row(mut v, "settings-precalibrate", "Pre-calibrate hot pixels", unknown(), theme, rem)
+                value_row(mut v, "settings-darken-displays", "Darken bench displays", unknown(), theme, rem)
+                value_row(mut v, "settings-wavegen-config", "Wavegen configuration", unknown(), theme, rem)
+                value_row(mut v, "settings-scope-config", "Scope configuration", unknown(), theme, rem)
+                pane_button(mut v, "settings-apply-bench", "Apply Bench Preset", theme, rem, .BridgeRequired)
+                pane_button(mut v, "settings-reset-bench", "Reset Bench Preset", theme, rem, .BridgeRequired)
+            })
+            pane_section(mut v, "settings-developer", "Developer", "", theme, rem, |mut v| {
+                value_row(mut v, "settings-development-metrics", "Development metrics", unknown(), theme, rem)
+                v.text("settings-developer-note", "Telemetry and raw counters appear only when enabled through the supervisor.", body_style(mut v, theme, rem))
+            })
+            value_row(mut v, "settings-status", "Settings status", unavailable(), theme, rem)
+        })
+    })
+}
+
+priv fn draw_device_controls_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
+    v.col("device-controls-surface", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+        surface_header_pane(
+            mut v,
+            "device-controls-header",
+            "Camera Controls",
+            "Sensor, display and hot-pixel controls require the Rust supervisor bridge.",
+            s.bridge_state,
+            theme,
+            rem,
+            |mut v| {
+                v.row("device-controls-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
+                    pane_button(mut v, "device-apply", "Apply", theme, rem, .BridgeRequired)
+                    pane_button(mut v, "device-revert", "Revert", theme, rem, .BridgeRequired)
+                    pane_button(mut v, "device-reconnect", "Reconnect Camera", theme, rem, .BridgeRequired)
+                })
+            },
+        )
+        v.scroll("device-controls-scroll", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+            pane_section(mut v, "device-live", "Live sensor settings", "Live sensor writes are locked until the supervisor bridge confirms device state.", theme, rem, |mut v| {
+                value_row(mut v, "device-camera-state", "Camera state", s.camera_state.label(), theme, rem)
+                value_row(mut v, "device-write-access", "Write access", unavailable(), theme, rem)
+                value_row(mut v, "device-requested", "Requested configuration", unknown(), theme, rem)
+                value_row(mut v, "device-applied", "Applied shadow", unknown(), theme, rem)
+                value_row(mut v, "device-readback", "Driver readback", unknown(), theme, rem)
+                value_row(mut v, "device-clock", "Clock source", unknown(), theme, rem)
+                value_row(mut v, "device-trigger", "External trigger", unknown(), theme, rem)
+                value_row(mut v, "device-erc", "ERC rate limiter", unknown(), theme, rem)
+            })
+            pane_section(mut v, "device-masks", "Sensor masks", "", theme, rem, |mut v| {
+                value_row(mut v, "device-x-mask", "X mask", unknown(), theme, rem)
+                value_row(mut v, "device-y-mask", "Y mask", unknown(), theme, rem)
+                value_row(mut v, "device-pixel-mask", "Pixel mask", unknown(), theme, rem)
+                value_row(mut v, "device-mask-intersection", "Mask intersection only", unknown(), theme, rem)
+            })
+            pane_section(mut v, "device-presets", "Presets and defaults", "", theme, rem, |mut v| {
+                value_row(mut v, "device-preset-path", "Preset path", unknown(), theme, rem)
+                value_row(mut v, "device-defaults-summary", "Driver defaults", unknown(), theme, rem)
+                pane_button(mut v, "device-save-preset", "Save Preset", theme, rem, .BridgeRequired)
+                pane_button(mut v, "device-load-preset", "Load Preset", theme, rem, .BridgeRequired)
+                pane_button(mut v, "device-stage-defaults", "Stage Driver Defaults", theme, rem, .BridgeRequired)
+            })
+            pane_section(mut v, "device-display", "Preview display", "", theme, rem, |mut v| {
+                value_row(mut v, "device-wavegen-output", "Wavegen output", s.wavegen_output.label(), theme, rem)
+                value_row(mut v, "device-darken", "Display darkening", unknown(), theme, rem)
+                value_row(mut v, "device-preview-state", "Preview display state", unknown(), theme, rem)
+            })
+            pane_section(mut v, "device-hot-pixel", "Hot-pixel check", "", theme, rem, |mut v| {
+                value_row(mut v, "device-hot-pixel-profile", "Hot-pixel profile", unknown(), theme, rem)
+                value_row(mut v, "device-hot-pixel-candidates", "Candidate slots", unknown(), theme, rem)
+                value_row(mut v, "device-hot-pixel-status", "Calibration status", unknown(), theme, rem)
+                pane_button(mut v, "device-check-hot-pixels", "Check Hot Pixels", theme, rem, .BridgeRequired)
+                pane_button(mut v, "device-apply-hot-pixels", "Apply Selected Mask", theme, rem, .BridgeRequired)
+                pane_button(mut v, "device-calibrate-record", "Calibrate and Record", theme, rem, .BridgeRequired)
+            })
+            pane_section(mut v, "device-diagnostics", "Diagnostics", "", theme, rem, |mut v| {
+                value_row(mut v, "device-provenance-requested", "Requested values", unknown(), theme, rem)
+                value_row(mut v, "device-provenance-shadow", "Applied shadow", unknown(), theme, rem)
+                value_row(mut v, "device-provenance-returned", "Driver returned", unknown(), theme, rem)
+                value_row(mut v, "device-provenance-readback", "Hardware readback", unknown(), theme, rem)
+                pane_button(mut v, "device-copy-diagnostics", "Copy Diagnostics", theme, rem, .BridgeRequired)
+            })
+        })
+    })
+}
+
+priv fn draw_recording_context_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
+    v.col("recording-context-surface", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+        surface_header_pane(
+            mut v,
+            "recording-context-header",
+            "Recording Context",
+            "Declarations apply to the next recording; the Rust supervisor bridge is not connected.",
+            s.bridge_state,
+            theme,
+            rem,
+            |mut v| {
+                v.row("recording-context-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
+                    pane_button(mut v, "context-load", "Load Context", theme, rem, .BridgeRequired)
+                    pane_button(mut v, "context-save", "Save Context", theme, rem, .BridgeRequired)
+                })
+            },
+        )
+        v.scroll("recording-context-scroll", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+            pane_section(mut v, "context-declarations", "Declarations", "Values distinguish unknown from not-applicable; quantities carry units.", theme, rem, |mut v| {
+                value_row(mut v, "context-intent", "Recording intent", unknown(), theme, rem)
+                value_row(mut v, "context-loading", "Loading mode", unknown(), theme, rem)
+                value_row(mut v, "context-calibration", "Calibration status", unknown(), theme, rem)
+                value_row(mut v, "context-notes", "Operator notes", unknown(), theme, rem)
+            })
+            pane_section(mut v, "context-status", "Context status", "", theme, rem, |mut v| {
+                value_row(mut v, "context-bridge", "Context editor", unavailable(), theme, rem)
+                value_row(mut v, "context-phase", "Recording phase", s.recording_label(), theme, rem)
+                value_row(mut v, "context-frozen", "Saved context", unknown(), theme, rem)
+            })
+        })
+    })
+}
+
+priv fn draw_provenance_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
+    v.col("provenance-surface", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+        surface_header_pane(
+            mut v,
+            "provenance-header",
+            "Provenance",
+            "Read-only summary of a saved MCAP. No recording has been inspected.",
+            s.bridge_state,
+            theme,
+            rem,
+            |mut v| {
+                v.row("provenance-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
+                    pane_button(mut v, "provenance-open", "Open Recording", theme, rem, .BridgeRequired)
+                    pane_button(mut v, "provenance-inspect", "Inspect Recording File", theme, rem, .BridgeRequired)
+                })
+            },
+        )
+        v.scroll("provenance-scroll", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+            pane_section(mut v, "provenance-file", "File", "", theme, rem, |mut v| {
+                value_row(mut v, "provenance-path", "Path", unknown(), theme, rem)
+                value_row(mut v, "provenance-format", "Format", unknown(), theme, rem)
+            })
+            pane_section(mut v, "provenance-declaration", "Declaration", "", theme, rem, |mut v| {
+                value_row(mut v, "provenance-context", "Recording context", unknown(), theme, rem)
+                value_row(mut v, "provenance-intent", "Recording intent", unknown(), theme, rem)
+            })
+            pane_section(mut v, "provenance-configuration", "Configuration", "", theme, rem, |mut v| {
+                value_row(mut v, "provenance-config-requested", "Requested configuration", unknown(), theme, rem)
+                value_row(mut v, "provenance-config-applied", "Applied configuration", unknown(), theme, rem)
+                value_row(mut v, "provenance-config-returned", "Driver returned", unknown(), theme, rem)
+                value_row(mut v, "provenance-config-readback", "Hardware readback", unknown(), theme, rem)
+            })
+            pane_section(mut v, "provenance-validation", "Validation", "", theme, rem, |mut v| {
+                value_row(mut v, "provenance-completion", "Completion", unknown(), theme, rem)
+                value_row(mut v, "provenance-event-count", "Event count", unknown(), theme, rem)
+                value_row(mut v, "provenance-trigger-count", "Trigger count", unknown(), theme, rem)
+                value_row(mut v, "provenance-sha256", "Source SHA-256", unknown(), theme, rem)
+            })
+            pane_section(mut v, "provenance-configuration-provenance", "Configuration provenance", "", theme, rem, |mut v| {
+                value_row(mut v, "provenance-config-metadata", "Configuration metadata", unknown(), theme, rem)
+            })
+            pane_section(mut v, "provenance-legacy-declarations", "Legacy declarations", "", theme, rem, |mut v| {
+                value_row(mut v, "provenance-legacy-entries", "Legacy entries", unknown(), theme, rem)
+            })
+            pane_section(mut v, "provenance-inspection-notes", "Inspection notes", "", theme, rem, |mut v| {
+                value_row(mut v, "provenance-notes", "Inspection notes", unknown(), theme, rem)
+            })
+        })
+    })
+}
+
+priv fn draw_about_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
+    v.col("about-surface", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+        surface_header_pane(
+            mut v,
+            "about-header",
+            "About Prophesee Capture",
+            "Third-party notices are bundled with the application.",
+            s.bridge_state,
+            theme,
+            rem,
+            |mut _v| {},
+        )
+        v.scroll("about-scroll", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+            pane_section(mut v, "about-application", "Application", "", theme, rem, |mut v| {
+                value_row(mut v, "about-name", "Application", "Prophesee Capture", theme, rem)
+                value_row(mut v, "about-version", "Version", unknown(), theme, rem)
+                value_row(mut v, "about-platform", "Platform", unknown(), theme, rem)
+            })
+            pane_section(mut v, "about-credits", "Open source credits", "", theme, rem, |mut v| {
+                value_row(mut v, "about-credit-rune", "Rune", "Anomaly · MIT", theme, rem)
+                value_row(mut v, "about-credit-forks", "Rune forks", "winit, wgpu, naga, accesskit · MIT OR Apache-2.0", theme, rem)
+                value_row(mut v, "about-credit-neuromorphic", "Neuromorphic Drivers", "International Centre for Neuromorphic Systems · MIT", theme, rem)
+                value_row(mut v, "about-credit-rerun", "Rerun", "Rerun · MIT OR Apache-2.0", theme, rem)
+                value_row(mut v, "about-credit-mcap", "MCAP", "Foxglove · MIT", theme, rem)
+                value_row(mut v, "about-credit-flatbuffers", "FlatBuffers", "Google · Apache-2.0", theme, rem)
+            })
+        })
+    })
+}
+
+priv fn draw_replay_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
+    v.col("replay-surface", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+        surface_header_pane(
+            mut v,
+            "replay-header",
+            "Replay",
+            "Replay data, needle and piezo views require real replay input through the Rust supervisor bridge.",
+            s.bridge_state,
+            theme,
+            rem,
+            |mut v| {
+                v.row("replay-tabs", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
+                    nav_button(mut v, "replay-tab-controls", "Controls", s.replay_section is .Controls, theme, rem, .SelectReplaySection(.Controls))
+                    nav_button(mut v, "replay-tab-timeline", "Timeline", s.replay_section is .Timeline, theme, rem, .SelectReplaySection(.Timeline))
+                    nav_button(mut v, "replay-tab-needle", "Needle", s.replay_section is .Needle, theme, rem, .SelectReplaySection(.Needle))
+                    nav_button(mut v, "replay-tab-piezo", "Piezo", s.replay_section is .Piezo, theme, rem, .SelectReplaySection(.Piezo))
+                })
+            },
+        )
+        v.scroll("replay-content", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+            match s.replay_section {
+                ReplaySection.Controls => draw_replay_controls_section(mut v, s, theme, rem)
+                ReplaySection.Timeline => draw_replay_timeline_section(mut v, s, theme, rem)
+                ReplaySection.Needle => draw_replay_needle_section(mut v, s, theme, rem)
+                ReplaySection.Piezo => draw_replay_piezo_section(mut v, s, theme, rem)
+            }
+        })
+    })
+}
+
+priv fn draw_replay_controls_section(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
+    pane_section(
+        mut v,
+        "replay-controls-pane",
+        "Replay controls",
+        "Transport controls require the Rust supervisor bridge and a loaded replay recording.",
+        theme,
+        rem,
+        |mut v| {
+            value_row(mut v, "replay-controls-data", "Replay data", s.replay_controls_state.label(), theme, rem)
+            value_row(mut v, "replay-playback-state", "Playback state", unknown(), theme, rem)
+            value_row(mut v, "replay-position", "Position", unknown(), theme, rem)
+            value_row(mut v, "replay-duration", "Duration", unknown(), theme, rem)
+            value_row(mut v, "replay-rate", "Playback rate", unknown(), theme, rem)
+            value_row(mut v, "replay-loop-range", "Loop range", unknown(), theme, rem)
+            value_row(mut v, "replay-filters", "Filters", unavailable(), theme, rem)
+            v.row("replay-controls-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
+                pane_button(mut v, "replay-play", "Play", theme, rem, .BridgeRequired)
+                pane_button(mut v, "replay-pause", "Pause", theme, rem, .BridgeRequired)
+                pane_button(mut v, "replay-set-in", "Set In", theme, rem, .BridgeRequired)
+                pane_button(mut v, "replay-set-out", "Set Out", theme, rem, .BridgeRequired)
+            })
+        },
+    )
+}
+
+priv fn draw_replay_timeline_section(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
+    pane_section(
+        mut v,
+        "replay-timeline-pane",
+        "Timeline",
+        "Timeline data appears only from a loaded replay recording.",
+        theme,
+        rem,
+        |mut v| {
+            value_row(mut v, "replay-timeline-data", "Timeline data", s.replay_timeline_state.label(), theme, rem)
+            value_row(mut v, "replay-timeline-range", "Sensor range", unknown(), theme, rem)
+            value_row(mut v, "replay-timeline-cursor", "Cursor", unknown(), theme, rem)
+            value_row(mut v, "replay-timeline-bins", "Activity bins", unknown(), theme, rem)
+            value_row(mut v, "replay-timeline-selection", "Selection", unknown(), theme, rem)
+            pane_button(mut v, "replay-timeline-open", "Open Recording", theme, rem, .BridgeRequired)
+        },
+    )
+}
+
+priv fn draw_replay_needle_section(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
+    pane_section(
+        mut v,
+        "replay-needle-pane",
+        "Needle",
+        "Needle observations appear only from real LVDT replay samples.",
+        theme,
+        rem,
+        |mut v| {
+            value_row(mut v, "replay-needle-data", "LVDT data", s.replay_needle_state.label(), theme, rem)
+            value_row(mut v, "replay-needle-position", "Needle position", unknown(), theme, rem)
+            value_row(mut v, "replay-needle-voltage", "LVDT voltage", unknown(), theme, rem)
+            value_row(mut v, "replay-needle-calibration", "Calibration", unknown(), theme, rem)
+            value_row(mut v, "replay-needle-limits", "Soft limits", unknown(), theme, rem)
+            pane_button(mut v, "replay-needle-calibrate", "Calibrate Needle", theme, rem, .BridgeRequired)
+        },
+    )
+}
+
+priv fn draw_replay_piezo_section(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
+    pane_section(
+        mut v,
+        "replay-piezo-pane",
+        "Piezo",
+        "Contact observations appear only from real piezo replay samples.",
+        theme,
+        rem,
+        |mut v| {
+            value_row(mut v, "replay-piezo-data", "Contact data", s.replay_piezo_state.label(), theme, rem)
+            value_row(mut v, "replay-piezo-signal", "Piezo signal", unknown(), theme, rem)
+            value_row(mut v, "replay-piezo-contact", "Contact state", unknown(), theme, rem)
+            value_row(mut v, "replay-piezo-onsets", "Onsets", unknown(), theme, rem)
+            value_row(mut v, "replay-piezo-selection", "Selection", unknown(), theme, rem)
+            pane_button(mut v, "replay-piezo-clear", "Clear Selection", theme, rem, .BridgeRequired)
+        },
+    )
+}

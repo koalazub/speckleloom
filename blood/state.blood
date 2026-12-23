@@ -9,6 +9,23 @@ pub enum RecordingPhase { Idle, Starting, Recording, Flushing, Completed, Failed
 @derive(Copy, Eq, Show)
 pub enum BenchTab { Source, Setup, Bench }
 
+@derive(Copy, Eq, Show)
+pub enum ShellSurface {
+    Capture
+    Settings
+    DeviceControls
+    RecordingContext
+    Provenance
+    About
+    Replay
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplaySection { Controls, Timeline, Needle, Piezo }
+
+@derive(Copy, Eq, Show)
+pub enum ReplayDataState { Unavailable, Empty }
+
 @derive(Copy, Eq)
 pub enum Msg {
     ToggleTheme
@@ -16,6 +33,8 @@ pub enum Msg {
     SelectBenchTab(u64)
     DismissNotification
     BridgeRequired
+    SelectSurface(ShellSurface)
+    SelectReplaySection(ReplaySection)
 }
 
 pub struct AppState {
@@ -30,13 +49,48 @@ pub struct AppState {
     pub preview_height: u32 = 720u32
     pub preview_positive: u64 = 0u64
     pub preview_negative: u64 = 0u64
+    pub bridge_state: HardwareState = HardwareState.Unavailable
+    pub surface: ShellSurface = ShellSurface.Capture
+    pub replay_section: ReplaySection = ReplaySection.Controls
+    pub replay_controls_state: ReplayDataState = ReplayDataState.Unavailable
+    pub replay_timeline_state: ReplayDataState = ReplayDataState.Unavailable
+    pub replay_needle_state: ReplayDataState = ReplayDataState.Unavailable
+    pub replay_piezo_state: ReplayDataState = ReplayDataState.Unavailable
     pub camera_state: HardwareState = HardwareState.Unknown
     pub piezo_state: HardwareState = HardwareState.Unknown
     pub wavegen_state: HardwareState = HardwareState.Unknown
     pub wavegen_output: HardwareState = HardwareState.Unknown
     pub scope_state: HardwareState = HardwareState.Unknown
-    pub notice: str = "Recording commands require the Rust supervisor bridge; no hardware action was taken."
+    pub notice: str = "This action requires the Rust supervisor bridge; no hardware action was taken."
     pub show_notice: bool = false
+}
+
+pub fn ShellSurface.label(surface: ShellSurface) -> str {
+    match surface {
+        ShellSurface.Capture => "Capture"
+        ShellSurface.Settings => "Settings"
+        ShellSurface.DeviceControls => "Camera Controls"
+        ShellSurface.RecordingContext => "Recording Context"
+        ShellSurface.Provenance => "Provenance"
+        ShellSurface.About => "About"
+        ShellSurface.Replay => "Replay"
+    }
+}
+
+pub fn ReplaySection.label(section: ReplaySection) -> str {
+    match section {
+        ReplaySection.Controls => "Controls"
+        ReplaySection.Timeline => "Timeline"
+        ReplaySection.Needle => "Needle"
+        ReplaySection.Piezo => "Piezo"
+    }
+}
+
+pub fn ReplayDataState.label(state: ReplayDataState) -> str {
+    match state {
+        ReplayDataState.Unavailable => "Unavailable"
+        ReplayDataState.Empty => "Empty"
+    }
 }
 
 pub fn AppState.source_label(s: AppState) -> str {
@@ -97,5 +151,7 @@ pub fn AppState.on(mut s: AppState, move msg: Msg) {
         }
         Msg.DismissNotification => s.show_notice = false
         Msg.BridgeRequired => s.show_notice = true
+        Msg.SelectSurface(surface) => s.surface = surface
+        Msg.SelectReplaySection(section) => s.replay_section = section
     }
 }

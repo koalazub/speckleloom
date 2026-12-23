@@ -1,45 +1,89 @@
 namespace prophesee_capture
 
-priv fn pane_style(mut v: ui.View<Msg>, theme: ui.Theme) -> ui.StyleId {
+pub fn pane_style(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
     v.style(ui.Style {
         bg: .Some(theme.surface)
-        border_w: 1.0
+        border_w: rem * BORDER_WIDTH_REM
         border: .Some(theme.border)
-        radius: 8.0
+        radius: rem * PANE_RADIUS_REM
         clip_children: true
-        pad: ui.Insets.all(10.0)
+        pad: ui.Insets.all(rem * PANE_PAD_REM)
     })
 }
 
-priv fn section_style(mut v: ui.View<Msg>, theme: ui.Theme) -> ui.StyleId {
+pub fn heading_style(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
     v.style(ui.Style {
         color: .Some(theme.text)
-        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        font: ui.Font.sized(rem * HEADING_FONT_REM, ui.FACE_SEMIBOLD)
     })
 }
 
-priv fn body_style(mut v: ui.View<Msg>, theme: ui.Theme) -> ui.StyleId {
+pub fn section_style(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(theme.text)
+        font: ui.Font.sized(rem * SECTION_FONT_REM, ui.FACE_SEMIBOLD)
+    })
+}
+
+pub fn body_style(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
     v.style(ui.Style {
         color: .Some(theme.muted)
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_REGULAR)
     })
 }
 
-priv fn value_style(mut v: ui.View<Msg>, theme: ui.Theme) -> ui.StyleId {
+pub fn value_style(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
     v.style(ui.Style {
         color: .Some(theme.text)
-        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_MONO)
     })
 }
 
-priv fn draw_droplet(mut v: ui.View<Msg>, key: str, label: str, state: HardwareState, theme: ui.Theme) {
+pub fn nav_button(mut v: ui.View<Msg>, key: str, label: str, selected: bool, theme: ui.Theme, rem: f32, move msg: Msg) {
+    let owner = v.scope_id().child(key)
+    let fill = if selected { theme.accent.with_alpha(0.18) } else { theme.bg }
+    let border = if selected { theme.accent } else { theme.border }
+    let ink = if selected { theme.text } else { theme.muted }
+    let style = v.style(ui.Style {
+        bg: .Some(fill)
+        hover_bg: .Some(theme.accent.with_alpha(0.12))
+        pressed_bg: .Some(theme.accent.with_alpha(0.24))
+        border_w: rem * BORDER_WIDTH_REM
+        border: .Some(border)
+        radius: rem * CONTROL_RADIUS_REM
+        pad: ui.Insets.xy(rem * CONTROL_PAD_X_REM, rem * CONTROL_PAD_Y_REM)
+        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_MEDIUM)
+        color: .Some(ink)
+        focus_for: owner
+    })
+    v.button_styled(key, label, style, move msg)
+}
+
+pub fn pane_button(mut v: ui.View<Msg>, key: str, label: str, theme: ui.Theme, rem: f32, move msg: Msg) {
+    let owner = v.scope_id().child(key)
     let style = v.style(ui.Style {
         bg: .Some(theme.bg)
-        border_w: 1.0
+        hover_bg: .Some(theme.border)
+        pressed_bg: .Some(theme.accent.with_alpha(0.18))
+        border_w: rem * BORDER_WIDTH_REM
         border: .Some(theme.border)
-        radius: 10.0
-        pad: ui.Insets.xy(8.0, 4.0)
-        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        radius: rem * CONTROL_RADIUS_REM
+        pad: ui.Insets.xy(rem * CONTROL_PAD_X_REM, rem * CONTROL_PAD_Y_REM)
+        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_MEDIUM)
+        color: .Some(theme.text)
+        focus_for: owner
+    })
+    v.button_styled(key, label, style, move msg)
+}
+
+priv fn draw_droplet(mut v: ui.View<Msg>, key: str, label: str, state: HardwareState, theme: ui.Theme, rem: f32) {
+    let style = v.style(ui.Style {
+        bg: .Some(theme.bg)
+        border_w: rem * BORDER_WIDTH_REM
+        border: .Some(theme.border)
+        radius: rem * PANE_RADIUS_REM
+        pad: ui.Insets.xy(rem * CONTROL_PAD_X_REM, rem * CONTROL_PAD_Y_REM)
+        font: ui.Font.sized(rem * SMALL_FONT_REM, ui.FACE_MEDIUM)
         color: .Some(theme.muted)
     })
     v.text(key, "${label} · ${state.label()}", style)
@@ -48,37 +92,34 @@ priv fn draw_droplet(mut v: ui.View<Msg>, key: str, label: str, state: HardwareS
 priv fn draw_toolbar(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
     let bar_style = v.style(ui.Style {
         bg: .Some(theme.bg)
-        border_w: 1.0
+        border_w: rem * BORDER_WIDTH_REM
         border: .Some(theme.border)
         pad: ui.Insets.xy(rem * 0.75, 0.0)
     })
-    let title_style = v.style(ui.Style {
-        color: .Some(theme.text)
-        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
-    })
-    let mode_style = body_style(mut v, theme)
+    let title_style = heading_style(mut v, theme, rem)
+    let mode_style = body_style(mut v, theme, rem)
     v.row("capture-toolbar", ui.Box { w: .Fill, h: .Fixed(rem * 3.25), style: bar_style, gap: rem * 0.6, align: .Center }, |mut v| {
         v.text("capture-title", "Prophesee Capture", title_style)
         v.text("capture-mode", "Source: ${s.source_label()} · Recording: ${s.recording_label()}", mode_style)
         v.space()
-        draw_droplet(mut v, "droplet-camera", "EVK4", s.camera_state, theme)
-        draw_droplet(mut v, "droplet-piezo", "Piezo", s.piezo_state, theme)
-        draw_droplet(mut v, "droplet-wavegen", "Wavegen", s.wavegen_state, theme)
-        draw_droplet(mut v, "droplet-scope", "Scope", s.scope_state, theme)
+        draw_droplet(mut v, "droplet-camera", "EVK4", s.camera_state, theme, rem)
+        draw_droplet(mut v, "droplet-piezo", "Piezo", s.piezo_state, theme, rem)
+        draw_droplet(mut v, "droplet-wavegen", "Wavegen", s.wavegen_state, theme, rem)
+        draw_droplet(mut v, "droplet-scope", "Scope", s.scope_state, theme, rem)
         v.button("theme-toggle", if s.theme_light { "Dark theme" } else { "Light theme" }, .ToggleTheme)
     })
 }
 
 priv fn draw_left_rail(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, width_pts: f32) {
-    let style = pane_style(mut v, theme)
-    v.col("left-rail", ui.Box { w: .Fixed { pt: width_pts }, h: .Fill, style, gap: rem * 0.5 }, |mut v| {
+    let style = pane_style(mut v, theme, rem)
+    v.col("left-rail", ui.Box { w: .Fixed { pt: width_pts }, h: .Fill, style, gap: rem * PANE_GAP_REM }, |mut v| {
         v.row("rail-tabs", ui.Box { w: .Fill, h: .Hug, gap: rem * 0.4 }, |mut v| {
             v.button("rail-tab-source", "Source", .SelectBenchTab(0u64))
             v.button("rail-tab-setup", "Setup", .SelectBenchTab(1u64))
             v.button("rail-tab-bench", "Bench", .SelectBenchTab(2u64))
         })
-        v.text("rail-section-title", s.bench_tab.label(), section_style(mut v, theme))
-        v.text("rail-section-detail", "Instruments reconnect through the typed supervisor bridge.", body_style(mut v, theme))
+        v.text("rail-section-title", s.bench_tab.label(), section_style(mut v, theme, rem))
+        v.text("rail-section-detail", "Instruments reconnect through the typed supervisor bridge.", body_style(mut v, theme, rem))
         v.row("source-choices", ui.Box { w: .Fill, h: .Hug, gap: rem * 0.4 }, |mut v| {
             v.button("source-camera", "Camera", .SelectSource(0u64))
             v.button("source-synthetic", "Synthetic", .SelectSource(1u64))
@@ -86,6 +127,22 @@ priv fn draw_left_rail(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f
         })
         v.button("open-recording", "Open Recording", .BridgeRequired)
         v.button("connect-camera", "Connect Camera", .BridgeRequired)
+        v.text("surface-nav-title", "Surfaces", section_style(mut v, theme, rem))
+        v.row("surface-nav-primary", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
+            nav_button(mut v, "nav-capture", "Capture", s.surface is .Capture, theme, rem, .SelectSurface(.Capture))
+            nav_button(mut v, "nav-settings", "Settings", s.surface is .Settings, theme, rem, .SelectSurface(.Settings))
+        })
+        v.row("surface-nav-device", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
+            nav_button(mut v, "nav-device-controls", "Camera", s.surface is .DeviceControls, theme, rem, .SelectSurface(.DeviceControls))
+            nav_button(mut v, "nav-recording-context", "Context", s.surface is .RecordingContext, theme, rem, .SelectSurface(.RecordingContext))
+        })
+        v.row("surface-nav-inspect", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
+            nav_button(mut v, "nav-provenance", "Provenance", s.surface is .Provenance, theme, rem, .SelectSurface(.Provenance))
+            nav_button(mut v, "nav-about", "About", s.surface is .About, theme, rem, .SelectSurface(.About))
+        })
+        v.row("surface-nav-replay", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
+            nav_button(mut v, "nav-replay", "Replay", s.surface is .Replay, theme, rem, .SelectSurface(.Replay))
+        })
     })
 }
 
@@ -97,32 +154,32 @@ pub fn preview_image_size(centre_width_pts: f32, rem: f32) -> ui.Size {
 }
 
 priv fn draw_preview(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, decision: ShellLayoutDecision) {
-    let style = pane_style(mut v, theme)
+    let style = pane_style(mut v, theme, rem)
     let preview_style = v.style(ui.Style {
         bg: .Some(theme.bg)
-        border_w: 1.0
+        border_w: rem * BORDER_WIDTH_REM
         border: .Some(theme.border)
-        radius: 6.0
+        radius: rem * CONTROL_RADIUS_REM
         clip_children: true
     })
     let image_size: ui.Size = preview_image_size(decision.centre_width_pts, rem)
-    v.col("preview-pane", ui.Box { w: .Fill, h: .Fill, style, gap: rem * 0.5 }, |mut v| {
+    v.col("preview-pane", ui.Box { w: .Fill, h: .Fill, style, gap: rem * PANE_GAP_REM }, |mut v| {
         v.row("preview-header", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
-            v.text("preview-title", "Event preview", section_style(mut v, theme))
+            v.text("preview-title", "Event preview", section_style(mut v, theme, rem))
             v.space()
-            v.text("preview-format", "${s.preview_width}×${s.preview_height}", body_style(mut v, theme))
+            v.text("preview-format", "${s.preview_width}×${s.preview_height}", body_style(mut v, theme, rem))
         })
         v.stack("preview-viewport", ui.Box { w: .Fill, h: .Fill, style: preview_style }, |mut v| {
             if s.preview_image.is_none() {
-                v.col("preview-empty", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(theme.bg) }), align: .Center, justify: .Center, gap: rem * 0.5 }, |mut v| {
+                v.col("preview-empty", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(theme.bg) }), align: .Center, justify: .Center, gap: rem * PANE_GAP_REM }, |mut v| {
                     let headline = if s.preview_sequence == 0u64 { "No preview frame yet" } else { "Preview sequence ${s.preview_sequence}" }
-                    v.text("preview-status", headline, section_style(mut v, theme))
+                    v.text("preview-status", headline, section_style(mut v, theme, rem))
                     let detail = if s.preview_sequence == 0u64 {
                         "Events render only from real acquisition or replay frames."
                     } else {
                         "Sensor clock ${s.preview_sensor_clock_us} µs · ON ${s.preview_positive} · OFF ${s.preview_negative}"
                     }
-                    v.text("preview-detail", detail, body_style(mut v, theme))
+                    v.text("preview-detail", detail, body_style(mut v, theme, rem))
                 })
             } else {
                 v.col("preview-image-fit", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
@@ -133,23 +190,23 @@ priv fn draw_preview(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32
         v.row("preview-controls", ui.Box { w: .Fill, h: .Hug, gap: rem * 0.4, align: .Center }, |mut v| {
             v.button("preview-pause", "Pause preview", .BridgeRequired)
             v.button("preview-fit", "Fit preview", .BridgeRequired)
-            v.text("preview-caption", "Preview, recording and Rerun remain independent operations.", body_style(mut v, theme))
+            v.text("preview-caption", "Preview, recording and Rerun remain independent operations.", body_style(mut v, theme, rem))
         })
     })
 }
 
 priv fn draw_right_rail(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, width_pts: f32) {
-    let style = pane_style(mut v, theme)
-    v.col("right-rail", ui.Box { w: .Fixed { pt: width_pts }, h: .Fill, style, gap: rem * 0.5 }, |mut v| {
-        v.text("recording-title", "Recording", section_style(mut v, theme))
-        v.text("recording-status", "Phase: ${s.recording_label()}", body_style(mut v, theme))
-        v.text("amplifier-status", s.wavegen_output.amplifier_caption(), value_style(mut v, theme))
+    let style = pane_style(mut v, theme, rem)
+    v.col("right-rail", ui.Box { w: .Fixed { pt: width_pts }, h: .Fill, style, gap: rem * PANE_GAP_REM }, |mut v| {
+        v.text("recording-title", "Recording", section_style(mut v, theme, rem))
+        v.text("recording-status", "Phase: ${s.recording_label()}", body_style(mut v, theme, rem))
+        v.text("amplifier-status", s.wavegen_output.amplifier_caption(), value_style(mut v, theme, rem))
         v.row("recording-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * 0.4 }, |mut v| {
             v.button("record-start", "Start Recording", .BridgeRequired)
             v.button("record-stop", "Stop Recording", .BridgeRequired)
         })
         v.button("reconnect-all", "Reconnect All", .BridgeRequired)
-        v.text("bench-note", "Stage presets before recording: displays darken, then wavegen output and sync arm only after readback passes.", body_style(mut v, theme))
+        v.text("bench-note", "Stage presets before recording: displays darken, then wavegen output and sync arm only after readback passes.", body_style(mut v, theme, rem))
     })
 }
 
@@ -161,8 +218,12 @@ priv fn draw_body(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, d
         })
         v.row("capture-body", ui.Box { w: .Fill, h: .Fill, style: body_style, gap: rem * COLUMN_GUTTER_WIDTH_REM }, |mut v| {
             draw_left_rail(mut v, s, theme, rem, decision.left_width_pts)
-            draw_preview(mut v, s, theme, rem, decision)
-            draw_right_rail(mut v, s, theme, rem, decision.right_width_pts)
+            if s.surface is .Capture {
+                draw_preview(mut v, s, theme, rem, decision)
+                draw_right_rail(mut v, s, theme, rem, decision.right_width_pts)
+            } else {
+                draw_surface_pane(mut v, s, theme, rem)
+            }
         })
     } else {
         let body_style = v.style(ui.Style {
@@ -171,8 +232,12 @@ priv fn draw_body(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, d
         })
         v.scroll("capture-body", ui.Box { w: .Fill, h: .Fill, style: body_style, gap: rem * COLUMN_GUTTER_WIDTH_REM }, |mut v| {
             draw_left_rail(mut v, s, theme, rem, decision.left_width_pts)
-            draw_preview(mut v, s, theme, rem, decision)
-            draw_right_rail(mut v, s, theme, rem, decision.right_width_pts)
+            if s.surface is .Capture {
+                draw_preview(mut v, s, theme, rem, decision)
+                draw_right_rail(mut v, s, theme, rem, decision.right_width_pts)
+            } else {
+                draw_surface_pane(mut v, s, theme, rem)
+            }
         })
     }
 }
@@ -203,17 +268,17 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
                     overlay: true
                     blocks_input: true
                     bg: .Some(theme.surface)
-                    border_w: 1.0
+                    border_w: rem * BORDER_WIDTH_REM
                     border: .Some(theme.border)
-                    radius: 10.0
-                    pad: ui.Insets.xy(rem * 0.75, rem * 0.5)
+                    radius: rem * PANE_RADIUS_REM
+                    pad: ui.Insets.xy(rem * 0.75, rem * PANE_PAD_REM)
                 })
                 let notice_text_style = v.style(ui.Style {
                     overlay: true
                     color: .Some(theme.text)
-                    font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                    font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_REGULAR)
                 })
-                v.row("notice-card", ui.Box { w: .Hug, h: .Hug, style: notice_style, gap: rem * 0.5, align: .Center }, |mut v| {
+                v.row("notice-card", ui.Box { w: .Hug, h: .Hug, style: notice_style, gap: rem * PANE_GAP_REM, align: .Center }, |mut v| {
                     v.text("notice-text", s.notice, notice_text_style)
                     v.button("notice-dismiss", "Dismiss", .DismissNotification)
                 })
