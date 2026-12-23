@@ -1,0 +1,1374 @@
+namespace prophesee_capture
+
+priv fn instruments_test_wavegen_command_position(
+    commands: [WavegenCommand],
+    target: str,
+) -> Option<u64> {
+    let index: u64 = 0u64
+    for command in commands {
+        let text: str = format_wavegen_command(command) ?? ""
+        if text == target {
+            return .Some(index)
+        }
+        index += 1u64
+    }
+    .None
+}
+
+priv fn instruments_test_oscilloscope_command_position(
+    commands: [OscilloscopeCommand],
+    target: str,
+) -> Option<u64> {
+    let index: u64 = 0u64
+    for command in commands {
+        let text: str = format_oscilloscope_command(command) ?? ""
+        if text == target {
+            return .Some(index)
+        }
+        index += 1u64
+    }
+    .None
+}
+
+priv fn instruments_test_close(left: f64, right: f64) -> bool {
+    let diff: f64 = std.f64.abs(left - right)
+    let scale: f64 = if std.f64.abs(left) > std.f64.abs(right) {
+        std.f64.abs(left)
+    } else {
+        std.f64.abs(right)
+    }
+    let tolerance: f64 = if scale * 0.000000001 > 0.000000001 {
+        scale * 0.000000001
+    } else {
+        0.000000001
+    }
+    diff <= tolerance
+}
+
+priv fn instruments_test_nan() -> f64 {
+    std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+}
+
+priv fn instruments_test_infinity() -> f64 {
+    std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+}
+
+priv fn instruments_test_nominal_envelope() -> WavegenMechanicalEnvelope {
+    WavegenMechanicalEnvelope.Configured {
+        max_amplitude_vpp: 0.36
+        max_abs_offset_v: 0.18
+        max_frequency_hz: 0.5
+    }
+}
+
+priv fn instruments_test_full_envelope() -> WavegenMechanicalEnvelope {
+    WavegenMechanicalEnvelope.Configured {
+        max_amplitude_vpp: 10.0
+        max_abs_offset_v: 5.0
+        max_frequency_hz: 30_000_000.0
+    }
+}
+
+priv fn instruments_test_nominal_limits() -> WavegenVoltageLimits fails { InstrumentError } {
+    WavegenVoltageLimits.new(0.0, 0.36, true)?
+}
+
+priv fn instruments_test_configuration(
+    function: WavegenFunction,
+    amplitude_vpp: f64,
+    offset_v: f64,
+    frequency_hz: f64,
+) -> WavegenConfiguration {
+    WavegenConfiguration {
+        function: function
+        amplitude_vpp: amplitude_vpp
+        offset_v: offset_v
+        frequency_hz: frequency_hz
+    }
+}
+
+priv fn instruments_test_fault_is(
+    controller: WavegenSafetyController,
+    expected: WavegenSafetyFault,
+) -> bool {
+    match controller.fault {
+        .Some(fault) => fault == expected
+        .None => false
+    }
+}
+
+test "wavegen scpi commands format deterministically and reject nonfinite values" {
+    assert format_wavegen_command(WavegenCommand.QueryIdentity)? == "*IDN?"
+    assert format_wavegen_command(WavegenCommand.ClearStatus)? == "*CLS"
+    assert format_wavegen_command(WavegenCommand.SetFunction(WavegenFunction.Sine))? == "FUNCtion SINusoid"
+    assert format_wavegen_command(WavegenCommand.SetFunction(WavegenFunction.Square))? == "FUNCtion SQUare"
+    assert format_wavegen_command(WavegenCommand.SetFunction(WavegenFunction.Ramp))? == "FUNCtion RAMP"
+    assert format_wavegen_command(WavegenCommand.SetFunction(WavegenFunction.Pulse))? == "FUNCtion PULSe"
+    assert format_wavegen_command(WavegenCommand.SetFunction(WavegenFunction.Noise))? == "FUNCtion NOISe"
+    assert format_wavegen_command(WavegenCommand.SetFunction(WavegenFunction.Dc))? == "FUNCtion DC"
+    assert format_wavegen_command(WavegenCommand.QueryFunction)? == "FUNCtion?"
+    assert format_wavegen_command(WavegenCommand.SetAmplitudeVpp(0.36))? == "VOLTage 0.36"
+    assert format_wavegen_command(WavegenCommand.SetAmplitudeVpp(-0.0))? == "VOLTage 0"
+    assert format_wavegen_command(WavegenCommand.QueryAmplitudeVpp)? == "VOLTage?"
+    assert format_wavegen_command(WavegenCommand.SetOffsetV(-0.18))? == "VOLTage:OFFSet -0.18"
+    assert format_wavegen_command(WavegenCommand.QueryOffsetV)? == "VOLTage:OFFSet?"
+    assert format_wavegen_command(WavegenCommand.SetFrequencyHz(0.5))? == "FREQuency 0.5"
+    assert format_wavegen_command(WavegenCommand.SetFrequencyHz(30_000_000.0))? == "FREQuency 30000000"
+    assert format_wavegen_command(WavegenCommand.QueryFrequencyHz)? == "FREQuency?"
+    assert format_wavegen_command(WavegenCommand.OutputOn)? == "OUTPut ON"
+    assert format_wavegen_command(WavegenCommand.OutputOff)? == "OUTPut OFF"
+    assert format_wavegen_command(WavegenCommand.QueryOutput)? == "OUTPut?"
+    assert format_wavegen_command(WavegenCommand.SyncOn)? == "OUTPut:SYNC ON"
+    assert format_wavegen_command(WavegenCommand.SyncOff)? == "OUTPut:SYNC OFF"
+    assert format_wavegen_command(WavegenCommand.QuerySync)? == "OUTPut:SYNC?"
+    assert format_wavegen_command(WavegenCommand.SetLoadFiftyOhm)? == "OUTPut:LOAD 50"
+    assert format_wavegen_command(WavegenCommand.QueryLoad)? == "OUTPut:LOAD?"
+    assert format_wavegen_command(WavegenCommand.SetVoltageUnitVpp)? == "VOLTage:UNIT VPP"
+    assert format_wavegen_command(WavegenCommand.SetVoltageLimitLow(0.0))? == "VOLTage:LIMit:LOW 0"
+    assert format_wavegen_command(WavegenCommand.QueryVoltageLimitLow)? == "VOLTage:LIMit:LOW?"
+    assert format_wavegen_command(WavegenCommand.SetVoltageLimitHigh(0.36))? == "VOLTage:LIMit:HIGH 0.36"
+    assert format_wavegen_command(WavegenCommand.QueryVoltageLimitHigh)? == "VOLTage:LIMit:HIGH?"
+    assert format_wavegen_command(WavegenCommand.SetVoltageLimitState(true))? == "VOLTage:LIMit:STATe ON"
+    assert format_wavegen_command(WavegenCommand.SetVoltageLimitState(false))? == "VOLTage:LIMit:STATe OFF"
+    assert format_wavegen_command(WavegenCommand.QueryVoltageLimitState)? == "VOLTage:LIMit:STATe?"
+    assert format_wavegen_command(WavegenCommand.QueryErrorQueue)? == "SYSTem:ERRor?"
+
+    let .Err(nan_error) = try {
+        format_wavegen_command(WavegenCommand.SetAmplitudeVpp(instruments_test_nan()))?
+    } else {
+        assert false
+        return
+    }
+    assert nan_error is .NonFiniteNumber
+    let .Err(inf_error) = try {
+        format_wavegen_command(WavegenCommand.SetVoltageLimitHigh(instruments_test_infinity()))?
+    } else {
+        assert false
+        return
+    }
+    assert inf_error is .NonFiniteNumber
+
+    let parameter_commands = build_wavegen_parameter_commands(WavegenConfiguration.nominal())?
+    let .Some(sync_off) = instruments_test_wavegen_command_position(parameter_commands.view_of(), "OUTPut:SYNC OFF") else { assert false; return }
+    let .Some(output_off) = instruments_test_wavegen_command_position(parameter_commands.view_of(), "OUTPut OFF") else { assert false; return }
+    let .Some(function_command) = instruments_test_wavegen_command_position(parameter_commands.view_of(), "FUNCtion SINusoid") else { assert false; return }
+    let .Some(frequency_command) = instruments_test_wavegen_command_position(parameter_commands.view_of(), "FREQuency 0.5") else { assert false; return }
+    let .Some(offset_command) = instruments_test_wavegen_command_position(parameter_commands.view_of(), "VOLTage:OFFSet 0.18") else { assert false; return }
+    let .Some(transit_command) = instruments_test_wavegen_command_position(parameter_commands.view_of(), "VOLTage 0.01") else { assert false; return }
+    let .Some(amplitude_command) = instruments_test_wavegen_command_position(parameter_commands.view_of(), "VOLTage 0.36") else { assert false; return }
+    assert sync_off < output_off
+    assert output_off < transit_command
+    assert transit_command < function_command
+    assert function_command < frequency_command
+    assert frequency_command < offset_command
+    assert offset_command < amplitude_command
+    let output_on_position = instruments_test_wavegen_command_position(parameter_commands.view_of(), "OUTPut ON")
+    assert output_on_position is .None
+}
+
+test "wavegen scpi parsers accept valid readbacks and reject malformed truncated contradictory data" {
+    let wavegen_identity = verify_wavegen_identity("Keysight Technologies,33521A,MY50002254,1.0")?
+    assert wavegen_identity.kind is .WaveformGenerator
+    assert wavegen_identity.provider is .ScpiIdentity
+    assert wavegen_identity.presence is .Available
+    assert wavegen_identity.provenance is .ScpiIdentity
+    assert wavegen_identity.manufacturer == "Keysight Technologies"
+    assert wavegen_identity.model == "33521A"
+    assert wavegen_identity.serial == "MY50002254"
+    assert wavegen_identity.firmware == "1.0"
+    assert wavegen_identity.serial_matches("MY50002254")
+    assert !wavegen_identity.serial_matches("OTHER")
+    assert wavegen_identity.is_available()
+
+    let scope_identity = verify_scope_identity("Keysight Technologies,DSO-X 2024A,MY51290250,2.0")?
+    assert scope_identity.kind is .Oscilloscope
+    assert scope_identity.model == "DSO-X 2024A"
+    assert scope_identity.is_available()
+
+    let .Err(wrong_model) = try {
+        verify_wavegen_identity("Keysight Technologies,33522A,MY50002254,1.0")?
+    } else {
+        assert false
+        return
+    }
+    assert wrong_model is .IdentityModelMismatch
+    let .Err(truncated_identity) = try {
+        parse_scpi_identity("Keysight Technologies,33521A")?
+    } else {
+        assert false
+        return
+    }
+    assert truncated_identity is .TruncatedIdentity
+    let .Err(extra_identity) = try {
+        parse_scpi_identity("Keysight Technologies,33521A,MY50002254,1.0,extra")?
+    } else {
+        assert false
+        return
+    }
+    assert extra_identity is .MalformedIdentity
+    let .Err(empty_field_identity) = try {
+        parse_scpi_identity("Keysight Technologies,,MY50002254,1.0")?
+    } else {
+        assert false
+        return
+    }
+    assert empty_field_identity is .MalformedIdentity
+    let .Err(empty_identity) = try {
+        parse_scpi_identity("   ")?
+    } else {
+        assert false
+        return
+    }
+    assert empty_identity is .EmptyResponse
+
+    assert parse_wavegen_function("SIN")? is .Sine
+    assert parse_wavegen_function("sinusoid")? is .Sine
+    assert parse_wavegen_function("SQU")? is .Square
+    assert parse_wavegen_function("ramp")? is .Ramp
+    assert parse_wavegen_function("PULSe")? is .Pulse
+    assert parse_wavegen_function("NOISe")? is .Noise
+    assert parse_wavegen_function("dc")? is .Dc
+    let .Err(bad_function) = try {
+        parse_wavegen_function("SIN,DC")?
+    } else {
+        assert false
+        return
+    }
+    assert bad_function is .MalformedFunction
+    let .Err(empty_function) = try {
+        parse_wavegen_function("")?
+    } else {
+        assert false
+        return
+    }
+    assert empty_function is .EmptyResponse
+
+    let on_value = parse_wavegen_switch(" ON ")?
+    assert on_value
+    let off_value = parse_wavegen_switch("off")?
+    assert !off_value
+    let one_value = parse_wavegen_switch("1")?
+    assert one_value
+    let zero_value = parse_wavegen_switch("0")?
+    assert !zero_value
+    let .Err(contradictory_switch) = try {
+        parse_wavegen_switch("ON,OFF")?
+    } else {
+        assert false
+        return
+    }
+    assert contradictory_switch is .ContradictorySwitch
+    let .Err(contradictory_digits) = try {
+        parse_wavegen_switch("1 0")?
+    } else {
+        assert false
+        return
+    }
+    assert contradictory_digits is .ContradictorySwitch
+    let .Err(malformed_switch) = try {
+        parse_wavegen_switch("MAYBE")?
+    } else {
+        assert false
+        return
+    }
+    assert malformed_switch is .MalformedSwitch
+    let .Err(empty_switch) = try {
+        parse_wavegen_switch("  ")?
+    } else {
+        assert false
+        return
+    }
+    assert empty_switch is .EmptyResponse
+
+    let amplitude = parse_wavegen_amplitude_vpp(" 0.36 ")?
+    assert instruments_test_close(amplitude, 0.36)
+    let max_amplitude = parse_wavegen_amplitude_vpp("10")?
+    assert instruments_test_close(max_amplitude, 10.0)
+    let .Err(amplitude_range) = try {
+        parse_wavegen_amplitude_vpp("10.01")?
+    } else {
+        assert false
+        return
+    }
+    assert amplitude_range is .RawAmplitudeOutOfRange
+    let .Err(amplitude_zero) = try {
+        parse_wavegen_amplitude_vpp("0")?
+    } else {
+        assert false
+        return
+    }
+    assert amplitude_zero is .RawAmplitudeOutOfRange
+    let .Err(amplitude_nan) = try {
+        parse_wavegen_amplitude_vpp("nan")?
+    } else {
+        assert false
+        return
+    }
+    assert amplitude_nan is .NonFiniteNumber
+    let .Err(amplitude_malformed) = try {
+        parse_wavegen_amplitude_vpp("0.36 Vpp")?
+    } else {
+        assert false
+        return
+    }
+    assert amplitude_malformed is .MalformedNumber
+    let .Err(amplitude_empty) = try {
+        parse_wavegen_amplitude_vpp("")?
+    } else {
+        assert false
+        return
+    }
+    assert amplitude_empty is .EmptyResponse
+
+    let negative_offset = parse_wavegen_offset_v("-0.18")?
+    assert instruments_test_close(negative_offset, -0.18)
+    let max_offset = parse_wavegen_offset_v("5")?
+    assert instruments_test_close(max_offset, 5.0)
+    let .Err(offset_range) = try {
+        parse_wavegen_offset_v("5.01")?
+    } else {
+        assert false
+        return
+    }
+    assert offset_range is .RawOffsetOutOfRange
+
+    let frequency = parse_wavegen_frequency_hz("0.5")?
+    assert instruments_test_close(frequency, 0.5)
+    let min_frequency = parse_wavegen_frequency_hz("0.000001")?
+    assert instruments_test_close(min_frequency, 0.000001)
+    let max_frequency = parse_wavegen_frequency_hz("30000000")?
+    assert instruments_test_close(max_frequency, 30_000_000.0)
+    let .Err(frequency_range) = try {
+        parse_wavegen_frequency_hz("30000001")?
+    } else {
+        assert false
+        return
+    }
+    assert frequency_range is .RawFrequencyOutOfRange
+    let .Err(frequency_zero) = try {
+        parse_wavegen_frequency_hz("0")?
+    } else {
+        assert false
+        return
+    }
+    assert frequency_zero is .RawFrequencyOutOfRange
+
+    let load = parse_wavegen_load_ohms(" 50.0 ")?
+    assert instruments_test_close(load, 50.0)
+    let .Err(high_impedance) = try {
+        parse_wavegen_load_ohms("INF")?
+    } else {
+        assert false
+        return
+    }
+    assert high_impedance is .LoadNotFiftyOhm
+    let .Err(high_z) = try {
+        parse_wavegen_load_ohms("HIGHZ")?
+    } else {
+        assert false
+        return
+    }
+    assert high_z is .LoadNotFiftyOhm
+    let .Err(wrong_load) = try {
+        parse_wavegen_load_ohms("5")?
+    } else {
+        assert false
+        return
+    }
+    assert wrong_load is .LoadNotFiftyOhm
+    let .Err(load_malformed) = try {
+        parse_wavegen_load_ohms("5O")?
+    } else {
+        assert false
+        return
+    }
+    assert load_malformed is .MalformedNumber
+    let .Err(load_empty) = try {
+        parse_wavegen_load_ohms("")?
+    } else {
+        assert false
+        return
+    }
+    assert load_empty is .EmptyResponse
+
+    let limit_low = parse_wavegen_voltage_limit_low("0")?
+    assert instruments_test_close(limit_low, 0.0)
+    let limit_high = parse_wavegen_voltage_limit_high("0.36")?
+    assert instruments_test_close(limit_high, 0.36)
+    let limit_state = parse_wavegen_voltage_limit_state("ON")?
+    assert limit_state
+    let limits = parse_wavegen_limit_readbacks("0", "0.36", "ON")?
+    assert instruments_test_close(limits.low_v, 0.0)
+    assert instruments_test_close(limits.high_v, 0.36)
+    assert limits.enabled
+    let disabled_limits = parse_wavegen_limit_readbacks("0", "0.36", "OFF")?
+    assert !disabled_limits.enabled
+    let .Err(contradictory_limits) = try {
+        parse_wavegen_limit_readbacks("0.4", "0.36", "ON")?
+    } else {
+        assert false
+        return
+    }
+    assert contradictory_limits is .ContradictoryVoltageLimits
+    let .Err(negative_limit) = try {
+        parse_wavegen_voltage_limit_low("-0.1")?
+    } else {
+        assert false
+        return
+    }
+    assert negative_limit is .NegativeVoltageLimit
+    let .Err(limit_out_of_range) = try {
+        parse_wavegen_voltage_limit_high("10.1")?
+    } else {
+        assert false
+        return
+    }
+    assert limit_out_of_range is .VoltageLimitOutOfRange
+    let .Err(limit_state_contradiction) = try {
+        parse_wavegen_limit_readbacks("0", "0.36", "ON,OFF")?
+    } else {
+        assert false
+        return
+    }
+    assert limit_state_contradiction is .ContradictorySwitch
+
+    let clean_queue = parse_scpi_error_queue("+0,No error")?
+    assert clean_queue.is_clean()
+    assert clean_queue.code == 0i64
+    assert clean_queue.message == "No error"
+    let quoted_queue = parse_scpi_error_queue("-222,\"Data out of range\"")?
+    assert !quoted_queue.is_clean()
+    assert quoted_queue.code == -222i64
+    assert quoted_queue.message == "Data out of range"
+    let .Err(truncated_queue) = try {
+        parse_scpi_error_queue("+0")?
+    } else {
+        assert false
+        return
+    }
+    assert truncated_queue is .MalformedErrorQueue
+    let .Err(empty_code_queue) = try {
+        parse_scpi_error_queue(",No error")?
+    } else {
+        assert false
+        return
+    }
+    assert empty_code_queue is .MalformedErrorQueue
+    let .Err(empty_message_queue) = try {
+        parse_scpi_error_queue("0,")?
+    } else {
+        assert false
+        return
+    }
+    assert empty_message_queue is .MalformedErrorQueue
+    let .Err(non_numeric_queue) = try {
+        parse_scpi_error_queue("abc,error")?
+    } else {
+        assert false
+        return
+    }
+    assert non_numeric_queue is .MalformedErrorQueue
+    let .Err(empty_queue) = try {
+        parse_scpi_error_queue("")?
+    } else {
+        assert false
+        return
+    }
+    assert empty_queue is .EmptyResponse
+}
+
+test "wavegen safety envelope accepts nominal and rejects raw mechanical electrical violations" {
+    let nominal_config = WavegenConfiguration.nominal()
+    let nominal_envelope = instruments_test_nominal_envelope()
+    validate_wavegen_configuration(nominal_config, nominal_envelope)?
+
+    let .Err(unknown_envelope) = try {
+        validate_wavegen_configuration(nominal_config, WavegenMechanicalEnvelope.Unknown)?
+    } else {
+        assert false
+        return
+    }
+    assert unknown_envelope is .MechanicalEnvelopeUnknown
+
+    let invalid_envelopes: [WavegenMechanicalEnvelope; 5] = [
+        WavegenMechanicalEnvelope.Configured { max_amplitude_vpp: 0.0, max_abs_offset_v: 0.18, max_frequency_hz: 0.5 },
+        WavegenMechanicalEnvelope.Configured { max_amplitude_vpp: 10.1, max_abs_offset_v: 0.18, max_frequency_hz: 0.5 },
+        WavegenMechanicalEnvelope.Configured { max_amplitude_vpp: 0.36, max_abs_offset_v: -0.01, max_frequency_hz: 0.5 },
+        WavegenMechanicalEnvelope.Configured { max_amplitude_vpp: 0.36, max_abs_offset_v: 0.18, max_frequency_hz: 0.0 },
+        WavegenMechanicalEnvelope.Configured { max_amplitude_vpp: instruments_test_nan(), max_abs_offset_v: 0.18, max_frequency_hz: 0.5 },
+    ]
+    for envelope in invalid_envelopes {
+        let .Err(envelope_error) = try {
+            validate_wavegen_configuration(nominal_config, envelope)?
+        } else {
+            assert false
+            return
+        }
+        assert envelope_error is .MechanicalEnvelopeInvalid
+    }
+
+    let dangerous_amplitude = instruments_test_configuration(WavegenFunction.Sine, 0.361, 0.18, 0.5)
+    let .Err(mechanical_amplitude) = try {
+        validate_wavegen_configuration(dangerous_amplitude, nominal_envelope)?
+    } else {
+        assert false
+        return
+    }
+    assert mechanical_amplitude is .MechanicalAmplitudeExceeded
+
+    let dangerous_offset = instruments_test_configuration(WavegenFunction.Sine, 0.36, 0.181, 0.5)
+    let .Err(mechanical_offset) = try {
+        validate_wavegen_configuration(dangerous_offset, nominal_envelope)?
+    } else {
+        assert false
+        return
+    }
+    assert mechanical_offset is .MechanicalOffsetExceeded
+
+    let negative_nominal_offset = instruments_test_configuration(WavegenFunction.Sine, 0.36, -0.18, 0.5)
+    validate_wavegen_configuration(negative_nominal_offset, nominal_envelope)?
+    let dangerous_negative_offset = instruments_test_configuration(WavegenFunction.Sine, 0.36, -0.181, 0.5)
+    let .Err(mechanical_negative_offset) = try {
+        validate_wavegen_configuration(dangerous_negative_offset, nominal_envelope)?
+    } else {
+        assert false
+        return
+    }
+    assert mechanical_negative_offset is .MechanicalOffsetExceeded
+
+    let dangerous_frequency = instruments_test_configuration(WavegenFunction.Sine, 0.36, 0.18, 0.501)
+    let .Err(mechanical_frequency) = try {
+        validate_wavegen_configuration(dangerous_frequency, nominal_envelope)?
+    } else {
+        assert false
+        return
+    }
+    assert mechanical_frequency is .MechanicalFrequencyExceeded
+
+    let full_envelope = instruments_test_full_envelope()
+    let raw_boundary = instruments_test_configuration(WavegenFunction.Sine, 10.0, 0.0, 30_000_000.0)
+    validate_wavegen_configuration(raw_boundary, full_envelope)?
+
+    let raw_amplitude = instruments_test_configuration(WavegenFunction.Sine, 10.001, 0.0, 0.5)
+    let .Err(raw_amplitude_error) = try {
+        validate_wavegen_configuration(raw_amplitude, full_envelope)?
+    } else {
+        assert false
+        return
+    }
+    assert raw_amplitude_error is .RawAmplitudeOutOfRange
+
+    let too_small_amplitude = instruments_test_configuration(WavegenFunction.Sine, 0.0009, 0.0, 0.5)
+    let .Err(small_amplitude_error) = try {
+        validate_wavegen_configuration(too_small_amplitude, full_envelope)?
+    } else {
+        assert false
+        return
+    }
+    assert small_amplitude_error is .RawAmplitudeOutOfRange
+
+    let raw_offset = instruments_test_configuration(WavegenFunction.Sine, 0.36, 5.01, 0.5)
+    let .Err(raw_offset_error) = try {
+        validate_wavegen_configuration(raw_offset, full_envelope)?
+    } else {
+        assert false
+        return
+    }
+    assert raw_offset_error is .RawOffsetOutOfRange
+
+    let raw_frequency = instruments_test_configuration(WavegenFunction.Sine, 0.36, 0.0, 30_000_001.0)
+    let .Err(raw_frequency_error) = try {
+        validate_wavegen_configuration(raw_frequency, full_envelope)?
+    } else {
+        assert false
+        return
+    }
+    assert raw_frequency_error is .RawFrequencyOutOfRange
+
+    let raw_peak = instruments_test_configuration(WavegenFunction.Sine, 9.8, 0.2, 0.5)
+    let .Err(raw_peak_error) = try {
+        validate_wavegen_configuration(raw_peak, full_envelope)?
+    } else {
+        assert false
+        return
+    }
+    assert raw_peak_error is .RawPeakOutOfRange
+
+    let nan_config = instruments_test_configuration(WavegenFunction.Sine, instruments_test_nan(), 0.0, 0.5)
+    let .Err(nan_config_error) = try {
+        validate_wavegen_configuration(nan_config, full_envelope)?
+    } else {
+        assert false
+        return
+    }
+    assert nan_config_error is .NonFiniteNumber
+
+    let nominal_limits = instruments_test_nominal_limits()?
+    validate_wavegen_voltage_limits(nominal_limits, nominal_config, nominal_envelope)?
+    let plan = build_wavegen_arm_plan(nominal_config, nominal_envelope, nominal_limits)?
+    assert plan.prepare.len() > 0u64
+
+    let disabled_limits = WavegenVoltageLimits.new(0.0, 0.36, false)?
+    let .Err(disabled_error) = try {
+        validate_wavegen_voltage_limits(disabled_limits, nominal_config, nominal_envelope)?
+    } else {
+        assert false
+        return
+    }
+    assert disabled_error is .VoltageLimitDisabled
+
+    let .Err(contradictory_limits) = try {
+        WavegenVoltageLimits.new(0.4, 0.36, true)?
+    } else {
+        assert false
+        return
+    }
+    assert contradictory_limits is .ContradictoryVoltageLimits
+
+    let .Err(negative_limit) = try {
+        WavegenVoltageLimits.new(-0.01, 0.36, true)?
+    } else {
+        assert false
+        return
+    }
+    assert negative_limit is .NegativeVoltageLimit
+
+    let .Err(high_limit) = try {
+        WavegenVoltageLimits.new(0.0, 10.1, true)?
+    } else {
+        assert false
+        return
+    }
+    assert high_limit is .VoltageLimitOutOfRange
+
+    let above_envelope_limit = WavegenVoltageLimits.new(0.0, 0.37, true)?
+    let .Err(envelope_limit_error) = try {
+        validate_wavegen_voltage_limits(above_envelope_limit, nominal_config, nominal_envelope)?
+    } else {
+        assert false
+        return
+    }
+    assert envelope_limit_error is .VoltageLimitInvalid
+
+    let wider_envelope = WavegenMechanicalEnvelope.Configured {
+        max_amplitude_vpp: 0.4
+        max_abs_offset_v: 0.18
+        max_frequency_hz: 0.5
+    }
+    let outside_configured_limit = WavegenVoltageLimits.new(0.37, 0.4, true)?
+    let .Err(configured_limit_error) = try {
+        validate_wavegen_voltage_limits(outside_configured_limit, nominal_config, wider_envelope)?
+    } else {
+        assert false
+        return
+    }
+    assert configured_limit_error is .VoltageLimitInvalid
+}
+
+test "wavegen arm and disarm ordering require load and voltage limit readbacks" {
+    let configuration = WavegenConfiguration.nominal()
+    let envelope = instruments_test_nominal_envelope()
+    let limits = instruments_test_nominal_limits()?
+    let plan = build_wavegen_arm_plan(configuration, envelope, limits)?
+
+    let .Some(prepare_sync_off) = instruments_test_wavegen_command_position(plan.prepare.view_of(), "OUTPut:SYNC OFF") else { assert false; return }
+    let .Some(prepare_output_off) = instruments_test_wavegen_command_position(plan.prepare.view_of(), "OUTPut OFF") else { assert false; return }
+    let .Some(load_set) = instruments_test_wavegen_command_position(plan.prepare.view_of(), "OUTPut:LOAD 50") else { assert false; return }
+    let .Some(load_query) = instruments_test_wavegen_command_position(plan.prepare.view_of(), "OUTPut:LOAD?") else { assert false; return }
+    let .Some(limit_low_set) = instruments_test_wavegen_command_position(plan.prepare.view_of(), "VOLTage:LIMit:LOW 0") else { assert false; return }
+    let .Some(limit_low_query) = instruments_test_wavegen_command_position(plan.prepare.view_of(), "VOLTage:LIMit:LOW?") else { assert false; return }
+    let .Some(limit_high_set) = instruments_test_wavegen_command_position(plan.prepare.view_of(), "VOLTage:LIMit:HIGH 0.36") else { assert false; return }
+    let .Some(limit_high_query) = instruments_test_wavegen_command_position(plan.prepare.view_of(), "VOLTage:LIMit:HIGH?") else { assert false; return }
+    let .Some(limit_state_set) = instruments_test_wavegen_command_position(plan.prepare.view_of(), "VOLTage:LIMit:STATe ON") else { assert false; return }
+    let .Some(limit_state_query) = instruments_test_wavegen_command_position(plan.prepare.view_of(), "VOLTage:LIMit:STATe?") else { assert false; return }
+    let .Some(error_queue_query) = instruments_test_wavegen_command_position(plan.prepare.view_of(), "SYSTem:ERRor?") else { assert false; return }
+    let .Some(sync_query) = instruments_test_wavegen_command_position(plan.prepare.view_of(), "OUTPut:SYNC?") else { assert false; return }
+    let .Some(output_query) = instruments_test_wavegen_command_position(plan.prepare.view_of(), "OUTPut?") else { assert false; return }
+    assert prepare_sync_off < prepare_output_off
+    assert load_set < load_query
+    assert load_query < limit_low_set
+    assert limit_low_set < limit_low_query
+    assert limit_low_query < limit_high_set
+    assert limit_high_set < limit_high_query
+    assert limit_high_query < limit_state_set
+    assert limit_state_set < limit_state_query
+    assert limit_state_query < error_queue_query
+    assert error_queue_query < sync_query
+    assert sync_query < output_query
+    let prepare_output_on = instruments_test_wavegen_command_position(plan.prepare.view_of(), "OUTPut ON")
+    assert prepare_output_on is .None
+    let prepare_sync_on = instruments_test_wavegen_command_position(plan.prepare.view_of(), "OUTPut:SYNC ON")
+    assert prepare_sync_on is .None
+
+    assert plan.energize.len() == 2u64
+    let .Some(energize_output_on) = instruments_test_wavegen_command_position(plan.energize.view_of(), "OUTPut ON") else { assert false; return }
+    let .Some(energize_sync_on) = instruments_test_wavegen_command_position(plan.energize.view_of(), "OUTPut:SYNC ON") else { assert false; return }
+    assert energize_output_on == 0u64
+    assert energize_sync_on == 1u64
+
+    assert plan.disarm.len() == 4u64
+    let .Some(disarm_sync_off) = instruments_test_wavegen_command_position(plan.disarm.view_of(), "OUTPut:SYNC OFF") else { assert false; return }
+    let .Some(disarm_output_off) = instruments_test_wavegen_command_position(plan.disarm.view_of(), "OUTPut OFF") else { assert false; return }
+    let .Some(disarm_sync_query) = instruments_test_wavegen_command_position(plan.disarm.view_of(), "OUTPut:SYNC?") else { assert false; return }
+    let .Some(disarm_output_query) = instruments_test_wavegen_command_position(plan.disarm.view_of(), "OUTPut?") else { assert false; return }
+    assert disarm_sync_off == 0u64
+    assert disarm_output_off == 1u64
+    assert disarm_sync_query == 2u64
+    assert disarm_output_query == 3u64
+    assert disarm_sync_off < disarm_output_off
+
+    let controller = WavegenSafetyController.new()
+    assert controller.output is .Unknown
+    assert controller.load is .Unknown
+    assert controller.limits is .Unknown
+    assert controller.fault is .None
+    let controller_plan = controller.begin_arm(configuration, envelope, limits)?
+    assert controller_plan.prepare.len() == plan.prepare.len()
+    assert controller.load is .Stated
+    assert controller.limits is .Stated
+    assert controller.output is .Unknown
+
+    let .Err(prearm_missing) = try {
+        controller.confirm_arm()?
+    } else {
+        assert false
+        return
+    }
+    assert prearm_missing is .PrearmOffUnconfirmed
+
+    let prearm = controller.observe_prearm_readbacks("0", "0")?
+    assert prearm is .Confirmed
+    assert controller.output is .ConfirmedOff
+
+    let .Err(load_missing) = try {
+        controller.confirm_arm()?
+    } else {
+        assert false
+        return
+    }
+    assert load_missing is .LoadUnconfirmed
+
+    let load_confirmation = controller.observe_load_readback("50")?
+    assert load_confirmation is .Confirmed
+    assert controller.load is .Confirmed
+
+    let .Err(limit_missing) = try {
+        controller.confirm_arm()?
+    } else {
+        assert false
+        return
+    }
+    assert limit_missing is .VoltageLimitUnconfirmed
+
+    let limit_confirmation = controller.observe_voltage_limit_readbacks("0", "0.36", "ON")?
+    assert limit_confirmation is .Confirmed
+    assert controller.limits is .Confirmed
+    controller.observe_error_queue("+0,No error")?
+
+    let energize_commands = controller.confirm_arm()?
+    assert energize_commands.len() == 2u64
+    let .Some(activate_output) = instruments_test_wavegen_command_position(energize_commands.view_of(), "OUTPut ON") else { assert false; return }
+    let .Some(activate_sync) = instruments_test_wavegen_command_position(energize_commands.view_of(), "OUTPut:SYNC ON") else { assert false; return }
+    assert activate_output < activate_sync
+
+    let activated = controller.observe_activation_readbacks("1", "1")?
+    assert activated is .ConfirmedOn
+    assert controller.output is .ConfirmedOn
+
+    let disarm_commands = controller.begin_disarm()
+    assert disarm_commands.len() == 4u64
+    assert controller.output is .DisarmPending
+    assert controller.load is .Unknown
+    assert controller.limits is .Unknown
+    let .Some(disarm_first) = instruments_test_wavegen_command_position(disarm_commands.view_of(), "OUTPut:SYNC OFF") else { assert false; return }
+    let .Some(disarm_second) = instruments_test_wavegen_command_position(disarm_commands.view_of(), "OUTPut OFF") else { assert false; return }
+    assert disarm_first == 0u64
+    assert disarm_second == 1u64
+
+    let disarmed = controller.observe_disarm_readbacks("OFF", "OFF")?
+    assert disarmed is .ConfirmedOff
+    assert controller.output is .ConfirmedOff
+    assert controller.fault is .None
+}
+
+test "wavegen unknown readbacks never confirm and control faults latch until verified disarm" {
+    let configuration = WavegenConfiguration.nominal()
+    let envelope = instruments_test_nominal_envelope()
+
+    let load_controller = WavegenSafetyController.new()
+    let _ = load_controller.begin_arm(configuration, envelope, instruments_test_nominal_limits()?)?
+    let _ = load_controller.observe_prearm_readbacks("OFF", "OFF")?
+    let .Err(empty_load) = try {
+        load_controller.observe_load_readback("")?
+    } else {
+        assert false
+        return
+    }
+    assert empty_load is .EmptyResponse
+    assert load_controller.load is .Failed
+    assert load_controller.output is .Faulted
+    assert instruments_test_fault_is(load_controller, WavegenSafetyFault.ReadbackMalformed)
+    let .Err(load_latched) = try {
+        load_controller.observe_load_readback("50")?
+    } else {
+        assert false
+        return
+    }
+    assert load_latched is .FaultLatched
+    assert load_controller.load is .Failed
+    assert load_controller.output is .Faulted
+
+    let high_z_controller = WavegenSafetyController.new()
+    let _ = high_z_controller.begin_arm(configuration, envelope, instruments_test_nominal_limits()?)?
+    let .Err(high_z_error) = try {
+        high_z_controller.observe_load_readback("INF")?
+    } else {
+        assert false
+        return
+    }
+    assert high_z_error is .LoadNotFiftyOhm
+    assert high_z_controller.load is .Failed
+    assert high_z_controller.output is .Faulted
+    assert instruments_test_fault_is(high_z_controller, WavegenSafetyFault.LoadNotFiftyOhm)
+
+    let prearm_controller = WavegenSafetyController.new()
+    let _ = prearm_controller.begin_arm(configuration, envelope, instruments_test_nominal_limits()?)?
+    let .Err(malformed_prearm) = try {
+        prearm_controller.observe_prearm_readbacks("?", "OFF")?
+    } else {
+        assert false
+        return
+    }
+    assert malformed_prearm is .MalformedSwitch
+    assert prearm_controller.output is .Faulted
+    assert instruments_test_fault_is(prearm_controller, WavegenSafetyFault.ReadbackMalformed)
+
+    let prearm_on_controller = WavegenSafetyController.new()
+    let _ = prearm_on_controller.begin_arm(configuration, envelope, instruments_test_nominal_limits()?)?
+    let .Err(prearm_on_error) = try {
+        prearm_on_controller.observe_prearm_readbacks("OFF", "ON")?
+    } else {
+        assert false
+        return
+    }
+    assert prearm_on_error is .PrearmOffUnconfirmed
+    assert prearm_on_controller.output is .Faulted
+    assert instruments_test_fault_is(prearm_on_controller, WavegenSafetyFault.PrearmNotConfirmedOff)
+
+    let limit_controller = WavegenSafetyController.new()
+    let _ = limit_controller.begin_arm(configuration, envelope, instruments_test_nominal_limits()?)?
+    let .Err(empty_limit) = try {
+        limit_controller.observe_voltage_limit_readbacks("", "0.36", "ON")?
+    } else {
+        assert false
+        return
+    }
+    assert empty_limit is .EmptyResponse
+    assert limit_controller.limits is .Failed
+    assert limit_controller.output is .Faulted
+    assert instruments_test_fault_is(limit_controller, WavegenSafetyFault.ReadbackMalformed)
+
+    let disabled_limit_controller = WavegenSafetyController.new()
+    let _ = disabled_limit_controller.begin_arm(configuration, envelope, instruments_test_nominal_limits()?)?
+    let .Err(disabled_limit_error) = try {
+        disabled_limit_controller.observe_voltage_limit_readbacks("0", "0.36", "OFF")?
+    } else {
+        assert false
+        return
+    }
+    assert disabled_limit_error is .VoltageLimitDisabled
+    assert disabled_limit_controller.limits is .Failed
+    assert disabled_limit_controller.output is .Faulted
+    assert instruments_test_fault_is(disabled_limit_controller, WavegenSafetyFault.LimitDisabled)
+
+    let mismatch_controller = WavegenSafetyController.new()
+    let _ = mismatch_controller.begin_arm(configuration, envelope, instruments_test_nominal_limits()?)?
+    let _ = mismatch_controller.observe_prearm_readbacks("OFF", "OFF")?
+    let _ = mismatch_controller.observe_load_readback("50")?
+    let .Err(mismatch_error) = try {
+        mismatch_controller.observe_voltage_limit_readbacks("0", "0.5", "ON")?
+    } else {
+        assert false
+        return
+    }
+    assert mismatch_error is .VoltageLimitMismatch
+    assert mismatch_controller.limits is .Failed
+    assert mismatch_controller.output is .Faulted
+    assert instruments_test_fault_is(mismatch_controller, WavegenSafetyFault.LimitMismatch)
+    let .Err(mismatch_rearm) = try {
+        mismatch_controller.begin_arm(configuration, envelope, instruments_test_nominal_limits()?)?
+    } else {
+        assert false
+        return
+    }
+    assert mismatch_rearm is .FaultLatched
+    assert instruments_test_fault_is(mismatch_controller, WavegenSafetyFault.LimitMismatch)
+    let mismatch_disarm = mismatch_controller.begin_disarm()
+    assert mismatch_disarm.len() == 4u64
+    assert mismatch_controller.output is .DisarmPending
+    let mismatch_disarmed = mismatch_controller.observe_disarm_readbacks("0", "0")?
+    assert mismatch_disarmed is .ConfirmedOff
+    assert instruments_test_fault_is(mismatch_controller, WavegenSafetyFault.LimitMismatch)
+    let .Err(not_recovered) = try {
+        mismatch_controller.confirm_arm()?
+    } else {
+        assert false
+        return
+    }
+    assert not_recovered is .FaultLatched
+    mismatch_controller.recover_after_confirmed_disarm()?
+    assert mismatch_controller.fault is .None
+    assert mismatch_controller.output is .ConfirmedOff
+    assert mismatch_controller.load is .Unknown
+    assert mismatch_controller.limits is .Unknown
+    let _ = mismatch_controller.begin_arm(configuration, envelope, instruments_test_nominal_limits()?)?
+
+    let error_queue_controller = WavegenSafetyController.new()
+    let _ = error_queue_controller.begin_arm(configuration, envelope, instruments_test_nominal_limits()?)?
+    let .Err(error_queue_error) = try {
+        error_queue_controller.observe_error_queue("-222,Data out of range")?
+    } else {
+        assert false
+        return
+    }
+    assert error_queue_error is .DeviceErrorReported
+    assert error_queue_controller.output is .Faulted
+    assert instruments_test_fault_is(error_queue_controller, WavegenSafetyFault.ErrorQueueReported)
+
+    let disarm_controller = WavegenSafetyController.new()
+    let _ = disarm_controller.begin_arm(configuration, envelope, instruments_test_nominal_limits()?)?
+    let _ = disarm_controller.observe_prearm_readbacks("OFF", "OFF")?
+    let _ = disarm_controller.observe_load_readback("50")?
+    let _ = disarm_controller.observe_voltage_limit_readbacks("0", "0.36", "ON")?
+    let _ = disarm_controller.confirm_arm()?
+    let _ = disarm_controller.observe_activation_readbacks("ON", "ON")?
+    let _ = disarm_controller.begin_disarm()
+    let .Err(disarm_mismatch) = try {
+        disarm_controller.observe_disarm_readbacks("OFF", "ON")?
+    } else {
+        assert false
+        return
+    }
+    assert disarm_mismatch is .DisarmNotConfirmed
+    assert disarm_controller.output is .Faulted
+    assert instruments_test_fault_is(disarm_controller, WavegenSafetyFault.DisarmReadbackMismatch)
+    let .Err(disarm_recovery) = try {
+        disarm_controller.recover_after_confirmed_disarm()?
+    } else {
+        assert false
+        return
+    }
+    assert disarm_recovery is .DisarmNotConfirmed
+    let _ = disarm_controller.begin_disarm()
+    let confirmed_off = disarm_controller.observe_disarm_readbacks("OFF", "OFF")?
+    assert confirmed_off is .ConfirmedOff
+    assert instruments_test_fault_is(disarm_controller, WavegenSafetyFault.DisarmReadbackMismatch)
+    disarm_controller.recover_after_confirmed_disarm()?
+    assert disarm_controller.fault is .None
+
+    let disarm_parse_controller = WavegenSafetyController.new()
+    let _ = disarm_parse_controller.begin_disarm()
+    let .Err(disarm_parse_error) = try {
+        disarm_parse_controller.observe_disarm_readbacks("?", "OFF")?
+    } else {
+        assert false
+        return
+    }
+    assert disarm_parse_error is .MalformedSwitch
+    assert disarm_parse_controller.output is .Faulted
+    assert instruments_test_fault_is(disarm_parse_controller, WavegenSafetyFault.DisarmReadbackMalformed)
+}
+
+test "scope scpi builders parsers and lvdt samples preserve units and unknown values" {
+    let scope_identity = "Keysight Technologies,DSO-X 2024A,MY51290250,2.0"
+    let verified_scope = verify_scope_identity(scope_identity)?
+    assert verified_scope.model == INSTRUMENT_SCOPE_MODEL
+
+    assert format_oscilloscope_command(OscilloscopeCommand.QueryIdentity)? == "*IDN?"
+    assert format_oscilloscope_command(OscilloscopeCommand.QueryScale(OscilloscopeChannel.Four))? == ":CHANnel4:SCALe?"
+    assert format_oscilloscope_command(OscilloscopeCommand.QueryTimebaseScale)? == ":TIMebase:SCALe?"
+    assert format_oscilloscope_command(OscilloscopeCommand.QueryCoupling(OscilloscopeChannel.Four))? == ":CHANnel4:COUPling?"
+    assert format_oscilloscope_command(OscilloscopeCommand.QueryMeanVoltage(OscilloscopeChannel.Four))? == ":MEASure:VAVerage? CHANnel4"
+    assert format_oscilloscope_command(OscilloscopeCommand.QueryPeakToPeakVoltage(OscilloscopeChannel.Four))? == ":MEASure:VPP? CHANnel4"
+
+    let config_commands = build_oscilloscope_configuration_commands(
+        OscilloscopeChannel.Four,
+        0.2,
+        0.5,
+        OscilloscopeCoupling.Dc,
+    )?
+    assert config_commands.len() == 6u64
+    let .Some(scale_set_index) = instruments_test_oscilloscope_command_position(config_commands.view_of(), ":CHANnel4:SCALe 0.2") else { assert false; return }
+    let .Some(scale_query_index) = instruments_test_oscilloscope_command_position(config_commands.view_of(), ":CHANnel4:SCALe?") else { assert false; return }
+    let .Some(timebase_set_index) = instruments_test_oscilloscope_command_position(config_commands.view_of(), ":TIMebase:SCALe 0.5") else { assert false; return }
+    let .Some(timebase_query_index) = instruments_test_oscilloscope_command_position(config_commands.view_of(), ":TIMebase:SCALe?") else { assert false; return }
+    let .Some(coupling_set_index) = instruments_test_oscilloscope_command_position(config_commands.view_of(), ":CHANnel4:COUPling DC") else { assert false; return }
+    let .Some(coupling_query_index) = instruments_test_oscilloscope_command_position(config_commands.view_of(), ":CHANnel4:COUPling?") else { assert false; return }
+    assert scale_set_index == 0u64
+    assert scale_query_index == 1u64
+    assert timebase_set_index == 2u64
+    assert timebase_query_index == 3u64
+    assert coupling_set_index == 4u64
+    assert coupling_query_index == 5u64
+
+    let measurement_commands = build_oscilloscope_lvdt_measurement_commands(OscilloscopeChannel.Four)
+    assert measurement_commands.len() == 2u64
+    let .Some(mean_index) = instruments_test_oscilloscope_command_position(measurement_commands.view_of(), ":MEASure:VAVerage? CHANnel4") else { assert false; return }
+    let .Some(peak_index) = instruments_test_oscilloscope_command_position(measurement_commands.view_of(), ":MEASure:VPP? CHANnel4") else { assert false; return }
+    assert mean_index == 0u64
+    assert peak_index == 1u64
+
+    let .Err(invalid_scale) = try {
+        build_oscilloscope_configuration_commands(OscilloscopeChannel.Four, 0.0, 0.5, OscilloscopeCoupling.Dc)?
+    } else {
+        assert false
+        return
+    }
+    assert invalid_scale is .ScaleOutOfRange
+    let .Err(large_scale) = try {
+        build_oscilloscope_configuration_commands(OscilloscopeChannel.Four, 10.1, 0.5, OscilloscopeCoupling.Dc)?
+    } else {
+        assert false
+        return
+    }
+    assert large_scale is .ScaleOutOfRange
+    let .Err(invalid_timebase) = try {
+        build_oscilloscope_configuration_commands(OscilloscopeChannel.Four, 0.2, 0.0, OscilloscopeCoupling.Dc)?
+    } else {
+        assert false
+        return
+    }
+    assert invalid_timebase is .TimebaseOutOfRange
+    let .Err(large_timebase) = try {
+        build_oscilloscope_configuration_commands(OscilloscopeChannel.Four, 0.2, 51.0, OscilloscopeCoupling.Dc)?
+    } else {
+        assert false
+        return
+    }
+    assert large_timebase is .TimebaseOutOfRange
+    let .Err(nan_scale) = try {
+        build_oscilloscope_configuration_commands(OscilloscopeChannel.Four, instruments_test_nan(), 0.5, OscilloscopeCoupling.Dc)?
+    } else {
+        assert false
+        return
+    }
+    assert nan_scale is .NonFiniteNumber
+
+    let parsed_scale = parse_oscilloscope_channel_scale(" 0.2 ")?
+    assert instruments_test_close(parsed_scale, 0.2)
+    let min_scale = parse_oscilloscope_channel_scale("0.001")?
+    assert instruments_test_close(min_scale, 0.001)
+    let max_scale = parse_oscilloscope_channel_scale("10")?
+    assert instruments_test_close(max_scale, 10.0)
+    let .Err(scale_zero) = try {
+        parse_oscilloscope_channel_scale("0")?
+    } else {
+        assert false
+        return
+    }
+    assert scale_zero is .ScaleOutOfRange
+    let .Err(scale_large) = try {
+        parse_oscilloscope_channel_scale("10.1")?
+    } else {
+        assert false
+        return
+    }
+    assert scale_large is .ScaleOutOfRange
+    let .Err(scale_nan) = try {
+        parse_oscilloscope_channel_scale("nan")?
+    } else {
+        assert false
+        return
+    }
+    assert scale_nan is .NonFiniteNumber
+    let .Err(scale_bad) = try {
+        parse_oscilloscope_channel_scale("abc")?
+    } else {
+        assert false
+        return
+    }
+    assert scale_bad is .MalformedNumber
+
+    let parsed_timebase = parse_oscilloscope_timebase("0.5")?
+    assert instruments_test_close(parsed_timebase, 0.5)
+    let min_timebase = parse_oscilloscope_timebase("0.000000002")?
+    assert instruments_test_close(min_timebase, 0.000000002)
+    let max_timebase = parse_oscilloscope_timebase("50")?
+    assert instruments_test_close(max_timebase, 50.0)
+    let .Err(timebase_zero) = try {
+        parse_oscilloscope_timebase("0")?
+    } else {
+        assert false
+        return
+    }
+    assert timebase_zero is .TimebaseOutOfRange
+    let .Err(timebase_large) = try {
+        parse_oscilloscope_timebase("51")?
+    } else {
+        assert false
+        return
+    }
+    assert timebase_large is .TimebaseOutOfRange
+    let .Err(timebase_small) = try {
+        parse_oscilloscope_timebase("0.000000001")?
+    } else {
+        assert false
+        return
+    }
+    assert timebase_small is .TimebaseOutOfRange
+
+    assert parse_oscilloscope_coupling("DC")? is .Dc
+    assert parse_oscilloscope_coupling("ac")? is .Ac
+    assert parse_oscilloscope_coupling("GND")? is .Ground
+    let .Err(coupling_bad) = try {
+        parse_oscilloscope_coupling("DC,AC")?
+    } else {
+        assert false
+        return
+    }
+    assert coupling_bad is .MalformedCoupling
+    let .Err(coupling_empty) = try {
+        parse_oscilloscope_coupling("")?
+    } else {
+        assert false
+        return
+    }
+    assert coupling_empty is .EmptyResponse
+
+    let average_voltage = parse_oscilloscope_voltage_measurement("+1.250000E+00")?
+    assert instruments_test_close(average_voltage, 1.25)
+    let negative_voltage = parse_oscilloscope_voltage_measurement("-0.5")?
+    assert instruments_test_close(negative_voltage, -0.5)
+    let .Err(overrange_measurement) = try {
+        parse_oscilloscope_voltage_measurement("+9.9E+37")?
+    } else {
+        assert false
+        return
+    }
+    assert overrange_measurement is .MeasurementUnavailable
+    let .Err(nan_measurement) = try {
+        parse_oscilloscope_voltage_measurement("nan")?
+    } else {
+        assert false
+        return
+    }
+    assert nan_measurement is .NonFiniteNumber
+    let .Err(empty_measurement) = try {
+        parse_oscilloscope_voltage_measurement("")?
+    } else {
+        assert false
+        return
+    }
+    assert empty_measurement is .EmptyResponse
+
+    let lvdt_sample = parse_lvdt_sample("+1.250000E+00", "+2.500000E-01")?
+    assert lvdt_sample.is_measured()
+    let .Some(mean_voltage) = lvdt_sample.mean_voltage() else { assert false; return }
+    let .Some(peak_voltage) = lvdt_sample.peak_to_peak_voltage() else { assert false; return }
+    assert instruments_test_close(mean_voltage, 1.25)
+    assert instruments_test_close(peak_voltage, 0.25)
+
+    let mean_only = parse_lvdt_mean_voltage("0.5")?
+    assert mean_only.is_measured()
+    match mean_only.peak_to_peak_voltage() {
+        .None => ()
+        .Some(_) => assert false
+    }
+
+    let unknown_sample = LvdtVoltageSample.Unknown
+    assert !unknown_sample.is_measured()
+    assert unknown_sample.mean_voltage() is .None
+    assert unknown_sample.peak_to_peak_voltage() is .None
+
+    let overrange_sample = parse_lvdt_mean_voltage("+9.9E+37")?
+    assert !overrange_sample.is_measured()
+    assert overrange_sample.mean_voltage() is .None
+    match overrange_sample {
+        LvdtVoltageSample.Unavailable { fault } => assert fault is .Overrange
+        _ => assert false
+    }
+
+    let overrange_peak = parse_lvdt_sample("+1.25", "+9.9E+37")?
+    assert !overrange_peak.is_measured()
+    let .Err(negative_peak) = try {
+        parse_lvdt_sample("0.5", "-0.1")?
+    } else {
+        assert false
+        return
+    }
+    assert negative_peak is .MalformedMeasurement
+    let .Err(malformed_lvdt) = try {
+        parse_lvdt_sample("abc", "0.1")?
+    } else {
+        assert false
+        return
+    }
+    assert malformed_lvdt is .MalformedNumber
+    let .Err(empty_lvdt) = try {
+        parse_lvdt_mean_voltage("")?
+    } else {
+        assert false
+        return
+    }
+    assert empty_lvdt is .EmptyResponse
+
+    let calibration = LvdtCalibration.new(0.5, 2.0)?
+    let positioned = parse_lvdt_mean_voltage("1.5")?
+    let position = positioned.position_mm(calibration)?
+    assert instruments_test_close(position, 0.5)
+    let .Err(unknown_position) = try {
+        LvdtVoltageSample.Unknown.position_mm(calibration)?
+    } else {
+        assert false
+        return
+    }
+    assert unknown_position is .MeasurementUnavailable
+    let .Err(unavailable_position) = try {
+        overrange_sample.position_mm(calibration)?
+    } else {
+        assert false
+        return
+    }
+    assert unavailable_position is .MeasurementUnavailable
+    let .Err(zero_gain) = try {
+        LvdtCalibration.new(0.0, 0.0)?
+    } else {
+        assert false
+        return
+    }
+    assert zero_gain is .LvdtCalibrationInvalid
+    let .Err(nan_calibration) = try {
+        LvdtCalibration.new(instruments_test_nan(), 2.0)?
+    } else {
+        assert false
+        return
+    }
+    assert nan_calibration is .LvdtCalibrationInvalid
+}
+
+test "lvdt limit proximity classifies interlock boundaries and fails closed" {
+    let window = LvdtLimitWindow.new(-2.0, 2.0)?
+    assert classify_lvdt_position(0.0, window) is .Safe
+    assert classify_lvdt_position(-1.199, window) is .Safe
+    assert classify_lvdt_position(1.199, window) is .Safe
+    assert classify_lvdt_position(-1.2, window) is .Approaching
+    assert classify_lvdt_position(1.2, window) is .Approaching
+    assert classify_lvdt_position(-2.0, window) is .Exceeded
+    assert classify_lvdt_position(2.0, window) is .Exceeded
+    assert classify_lvdt_position(-2.1, window) is .Exceeded
+    assert classify_lvdt_position(2.1, window) is .Exceeded
+    assert classify_lvdt_position(instruments_test_nan(), window) is .Unknown
+    assert classify_lvdt_position(instruments_test_infinity(), window) is .Unknown
+
+    let invalid_window = LvdtLimitWindow { min_mm: 2.0, max_mm: 2.0 }
+    assert classify_lvdt_position(0.0, invalid_window) is .Unknown
+    let .Err(invalid_limits) = try {
+        LvdtLimitWindow.new(1.0, 0.0)?
+    } else {
+        assert false
+        return
+    }
+    assert invalid_limits is .InvalidLvdtLimits
+
+    let calibration = LvdtCalibration.new(0.5, 2.0)?
+    let safe_sample = parse_lvdt_mean_voltage("1.5")?
+    let approaching_sample = parse_lvdt_mean_voltage("3.5")?
+    let exceeded_sample = parse_lvdt_mean_voltage("4.5")?
+    assert classify_lvdt_voltage(safe_sample, calibration, window) is .Safe
+    assert classify_lvdt_voltage(approaching_sample, calibration, window) is .Approaching
+    assert classify_lvdt_voltage(exceeded_sample, calibration, window) is .Exceeded
+    let unknown_sample = LvdtVoltageSample.Unknown
+    assert classify_lvdt_voltage(unknown_sample, calibration, window) is .Unknown
+    let unavailable_sample = parse_lvdt_mean_voltage("+9.9E+37")?
+    assert classify_lvdt_voltage(unavailable_sample, calibration, window) is .Unknown
+    let invalid_calibration = LvdtCalibration { zero_voltage_v: 0.5, volts_per_mm: 0.0 }
+    assert classify_lvdt_voltage(safe_sample, invalid_calibration, window) is .Unknown
+
+    assert LvdtLimitProximity.Unknown.blocks_arm()
+    assert LvdtLimitProximity.Exceeded.blocks_arm()
+    assert !LvdtLimitProximity.Safe.blocks_arm()
+    assert !LvdtLimitProximity.Approaching.blocks_arm()
+    assert LvdtLimitProximity.Exceeded.requires_disarm()
+    assert !LvdtLimitProximity.Approaching.requires_disarm()
+    assert !LvdtLimitProximity.Safe.requires_disarm()
+    assert !LvdtLimitProximity.Unknown.requires_disarm()
+    assert LvdtLimitProximity.Unknown.label() == "Uncalibrated"
+    assert LvdtLimitProximity.Safe.label() == "Within soft limits"
+    assert LvdtLimitProximity.Approaching.label() == "Approaching soft limit"
+    assert LvdtLimitProximity.Exceeded.label() == "Soft limit exceeded"
+}
+
+test "instrument identity provenance and labels keep unknown unavailable and measured units distinct" {
+    let unknown = InstrumentIdentity.unknown()
+    assert unknown.kind is .Unknown
+    assert unknown.provider is .Unknown
+    assert unknown.presence is .Unknown
+    assert unknown.provenance is .Unknown
+    assert unknown.manufacturer.len() == 0u64
+    assert unknown.model.len() == 0u64
+    assert unknown.serial.len() == 0u64
+    assert unknown.firmware.len() == 0u64
+    assert !unknown.is_available()
+
+    let unavailable = InstrumentIdentity.unavailable(InstrumentKind.WaveformGenerator)
+    assert unavailable.kind is .WaveformGenerator
+    assert unavailable.presence is .Unavailable
+    assert unavailable.provenance is .Unknown
+    assert unavailable.model.len() == 0u64
+    assert unavailable.serial.len() == 0u64
+    assert !unavailable.is_available()
+
+    let probed = InstrumentIdentity.from_probe(InstrumentKind.Oscilloscope, 0x0957u16, 0x1234u16, 1u8, 7u8)
+    assert probed.kind is .Oscilloscope
+    assert probed.provider is .HardwareProbe
+    assert probed.presence is .Available
+    assert probed.model.len() == 0u64
+    assert probed.serial.len() == 0u64
+    assert probed.is_available()
+    match probed.provenance {
+        InstrumentProvenance.HardwareProbe { vendor_id, product_id, bus, address } => {
+            assert vendor_id == 0x0957u16
+            assert product_id == 0x1234u16
+            assert bus == 1u8
+            assert address == 7u8
+        }
+        _ => assert false
+    }
+
+    assert InstrumentKind.Unknown.label() == "Unknown"
+    assert InstrumentKind.WaveformGenerator.label() == "Waveform generator"
+    assert InstrumentKind.Oscilloscope.label() == "Oscilloscope"
+    assert InstrumentKind.Lvdt.label() == "LVDT"
+    assert InstrumentProvider.HardwareProbe.label() == "Hardware probe"
+    assert InstrumentProvider.ScpiIdentity.label() == "SCPI identity"
+    assert InstrumentPresence.Unavailable.label() == "Unavailable"
+    assert InstrumentConfirmation.Unknown.label() == "Unknown"
+    assert InstrumentConfirmation.Stated.label() == "Stated"
+    assert InstrumentConfirmation.Confirmed.label() == "Confirmed"
+    assert InstrumentConfirmation.Failed.label() == "Failed"
+    assert WavegenOutputControlState.Unknown.label() == "Unknown"
+    assert WavegenOutputControlState.ConfirmedOff.label() == "OFF"
+    assert WavegenOutputControlState.ConfirmedOn.label() == "ON"
+    assert WavegenOutputControlState.DisarmPending.label() == "Disarm pending"
+    assert WavegenOutputControlState.Faulted.label() == "Faulted"
+
+    let parsed_amplitude = parse_wavegen_amplitude_vpp("0.360000")?
+    let amplitude_command = format_wavegen_command(WavegenCommand.SetAmplitudeVpp(parsed_amplitude))?
+    assert amplitude_command == "VOLTage 0.36"
+    let parsed_amplitude_again = parse_wavegen_amplitude_vpp("0.360000")?
+    let amplitude_command_again = format_wavegen_command(WavegenCommand.SetAmplitudeVpp(parsed_amplitude_again))?
+    assert amplitude_command == amplitude_command_again
+    let calibration = LvdtCalibration.new(0.5, 2.0)?
+    let sample = parse_lvdt_sample("1.5", "0.4")?
+    let position_mm = sample.position_mm(calibration)?
+    assert instruments_test_close(position_mm, 0.5)
+    let .Some(peak_voltage) = sample.peak_to_peak_voltage() else { assert false; return }
+    assert instruments_test_close(peak_voltage, 0.4)
+    let peak_to_peak_mm: f64 = peak_voltage / std.f64.abs(calibration.volts_per_mm)
+    assert instruments_test_close(peak_to_peak_mm, 0.2)
+    let nominal = WavegenConfiguration.nominal()
+    assert nominal.amplitude_vpp == INSTRUMENT_WAVEGEN_NOMINAL_AMPLITUDE_VPP
+    assert nominal.offset_v == INSTRUMENT_WAVEGEN_NOMINAL_OFFSET_V
+    assert nominal.frequency_hz == INSTRUMENT_WAVEGEN_NOMINAL_FREQUENCY_HZ
+}
+

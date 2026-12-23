@@ -1,0 +1,1647 @@
+namespace prophesee_capture
+
+pub const INSTRUMENT_WAVEGEN_RAW_MAX_VPP: f64 = 10.0
+pub const INSTRUMENT_WAVEGEN_RAW_MIN_VPP: f64 = 0.001
+pub const INSTRUMENT_WAVEGEN_RAW_MAX_OFFSET_V: f64 = 5.0
+pub const INSTRUMENT_WAVEGEN_RAW_MIN_FREQUENCY_HZ: f64 = 0.000001
+pub const INSTRUMENT_WAVEGEN_RAW_MAX_FREQUENCY_HZ: f64 = 30_000_000.0
+pub const INSTRUMENT_WAVEGEN_NOMINAL_AMPLITUDE_VPP: f64 = 0.36
+pub const INSTRUMENT_WAVEGEN_NOMINAL_OFFSET_V: f64 = 0.18
+pub const INSTRUMENT_WAVEGEN_NOMINAL_FREQUENCY_HZ: f64 = 0.5
+pub const INSTRUMENT_WAVEGEN_TRANSIT_AMPLITUDE_VPP: f64 = 0.01
+pub const INSTRUMENT_WAVEGEN_MODEL: str = "33521A"
+pub const INSTRUMENT_SCOPE_MODEL: str = "DSO-X 2024A"
+pub const INSTRUMENT_SCOPE_MIN_SCALE_V_PER_DIV: f64 = 0.001
+pub const INSTRUMENT_SCOPE_MAX_SCALE_V_PER_DIV: f64 = 10.0
+pub const INSTRUMENT_SCOPE_MIN_TIMEBASE_S_PER_DIV: f64 = 0.000000002
+pub const INSTRUMENT_SCOPE_MAX_TIMEBASE_S_PER_DIV: f64 = 50.0
+pub const INSTRUMENT_LVDT_APPROACH_MARGIN_FRACTION: f64 = 0.2
+priv const INSTRUMENT_TOLERANCE: f64 = 0.000000001
+priv const INSTRUMENT_MEASUREMENT_LIMIT_V: f64 = 1_000_000_000_000_000_000_000_000_000_000.0
+
+@derive(Copy, Eq)
+pub enum InstrumentError {
+    EmptyResponse
+    MalformedIdentity
+    TruncatedIdentity
+    IdentityModelMismatch
+    MalformedNumber
+    NonFiniteNumber
+    MalformedSwitch
+    ContradictorySwitch
+    MalformedFunction
+    MalformedLoad
+    LoadNotFiftyOhm
+    MalformedErrorQueue
+    DeviceErrorReported
+    MalformedCoupling
+    MalformedMeasurement
+    MeasurementUnavailable
+    ScaleOutOfRange
+    TimebaseOutOfRange
+    RawAmplitudeOutOfRange
+    RawOffsetOutOfRange
+    RawFrequencyOutOfRange
+    RawPeakOutOfRange
+    MechanicalEnvelopeUnknown
+    MechanicalEnvelopeInvalid
+    MechanicalAmplitudeExceeded
+    MechanicalOffsetExceeded
+    MechanicalFrequencyExceeded
+    ContradictoryVoltageLimits
+    NegativeVoltageLimit
+    VoltageLimitOutOfRange
+    VoltageLimitDisabled
+    VoltageLimitMismatch
+    VoltageLimitInvalid
+    LoadUnconfirmed
+    VoltageLimitUnconfirmed
+    PrearmOffUnconfirmed
+    FaultLatched
+    ArmNotReady
+    ActivationReadbackMismatch
+    DisarmNotConfirmed
+    InvalidLvdtLimits
+    LvdtCalibrationInvalid
+    InvalidChannelScale
+}
+
+@derive(Copy, Eq)
+pub enum InstrumentKind {
+    Unknown
+    WaveformGenerator
+    Oscilloscope
+    Lvdt
+}
+
+pub fn InstrumentKind.label(kind: InstrumentKind) -> str {
+    match kind {
+        InstrumentKind.Unknown => "Unknown"
+        InstrumentKind.WaveformGenerator => "Waveform generator"
+        InstrumentKind.Oscilloscope => "Oscilloscope"
+        InstrumentKind.Lvdt => "LVDT"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum InstrumentProvider {
+    Unknown
+    HardwareProbe
+    ScpiIdentity
+    OperatorDeclared
+}
+
+pub fn InstrumentProvider.label(provider: InstrumentProvider) -> str {
+    match provider {
+        InstrumentProvider.Unknown => "Unknown"
+        InstrumentProvider.HardwareProbe => "Hardware probe"
+        InstrumentProvider.ScpiIdentity => "SCPI identity"
+        InstrumentProvider.OperatorDeclared => "Operator declared"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum InstrumentPresence {
+    Unknown
+    Available
+    Unavailable
+    Ambiguous
+}
+
+pub fn InstrumentPresence.label(presence: InstrumentPresence) -> str {
+    match presence {
+        InstrumentPresence.Unknown => "Unknown"
+        InstrumentPresence.Available => "Available"
+        InstrumentPresence.Unavailable => "Unavailable"
+        InstrumentPresence.Ambiguous => "Ambiguous"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum InstrumentProvenance {
+    Unknown
+    HardwareProbe { vendor_id: u16, product_id: u16, bus: u8, address: u8 }
+    ScpiIdentity
+    OperatorDeclared
+}
+
+pub struct InstrumentIdentity {
+    pub kind: InstrumentKind
+    pub provider: InstrumentProvider
+    pub presence: InstrumentPresence
+    pub provenance: InstrumentProvenance
+    pub manufacturer: str
+    pub model: str
+    pub serial: str
+    pub firmware: str
+}
+
+pub fn InstrumentIdentity.unknown() -> InstrumentIdentity {
+    InstrumentIdentity {
+        kind: InstrumentKind.Unknown
+        provider: InstrumentProvider.Unknown
+        presence: InstrumentPresence.Unknown
+        provenance: InstrumentProvenance.Unknown
+        manufacturer: ""
+        model: ""
+        serial: ""
+        firmware: ""
+    }
+}
+
+pub fn InstrumentIdentity.unavailable(kind: InstrumentKind) -> InstrumentIdentity {
+    InstrumentIdentity {
+        kind: kind
+        provider: InstrumentProvider.Unknown
+        presence: InstrumentPresence.Unavailable
+        provenance: InstrumentProvenance.Unknown
+        manufacturer: ""
+        model: ""
+        serial: ""
+        firmware: ""
+    }
+}
+
+pub fn InstrumentIdentity.from_probe(
+    kind: InstrumentKind,
+    vendor_id: u16,
+    product_id: u16,
+    bus: u8,
+    address: u8,
+) -> InstrumentIdentity {
+    InstrumentIdentity {
+        kind: kind
+        provider: InstrumentProvider.HardwareProbe
+        presence: InstrumentPresence.Available
+        provenance: InstrumentProvenance.HardwareProbe {
+            vendor_id: vendor_id
+            product_id: product_id
+            bus: bus
+            address: address
+        }
+        manufacturer: ""
+        model: ""
+        serial: ""
+        firmware: ""
+    }
+}
+
+pub fn InstrumentIdentity.is_available(identity: InstrumentIdentity) -> bool {
+    identity.presence is .Available
+}
+
+pub fn InstrumentIdentity.serial_matches(identity: InstrumentIdentity, expected: str) -> bool {
+    identity.serial.len() > 0u64 && identity.serial == expected
+}
+
+@derive(Copy, Eq)
+pub enum InstrumentConfirmation {
+    Unknown
+    Stated
+    Confirmed
+    Failed
+}
+
+pub fn InstrumentConfirmation.label(state: InstrumentConfirmation) -> str {
+    match state {
+        InstrumentConfirmation.Unknown => "Unknown"
+        InstrumentConfirmation.Stated => "Stated"
+        InstrumentConfirmation.Confirmed => "Confirmed"
+        InstrumentConfirmation.Failed => "Failed"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum WavegenFunction {
+    Sine
+    Square
+    Ramp
+    Pulse
+    Noise
+    Dc
+}
+
+pub fn WavegenFunction.scpi_name(function: WavegenFunction) -> str {
+    match function {
+        WavegenFunction.Sine => "SINusoid"
+        WavegenFunction.Square => "SQUare"
+        WavegenFunction.Ramp => "RAMP"
+        WavegenFunction.Pulse => "PULSe"
+        WavegenFunction.Noise => "NOISe"
+        WavegenFunction.Dc => "DC"
+    }
+}
+
+pub fn WavegenFunction.label(function: WavegenFunction) -> str {
+    match function {
+        WavegenFunction.Sine => "Sine"
+        WavegenFunction.Square => "Square"
+        WavegenFunction.Ramp => "Ramp"
+        WavegenFunction.Pulse => "Pulse"
+        WavegenFunction.Noise => "Noise"
+        WavegenFunction.Dc => "DC"
+    }
+}
+
+pub fn WavegenFunction.uses_frequency(function: WavegenFunction) -> bool {
+    match function {
+        WavegenFunction.Dc => false
+        WavegenFunction.Sine
+        | WavegenFunction.Square
+        | WavegenFunction.Ramp
+        | WavegenFunction.Pulse
+        | WavegenFunction.Noise => true
+    }
+}
+
+@derive(Copy)
+pub struct WavegenConfiguration {
+    pub function: WavegenFunction
+    pub amplitude_vpp: f64
+    pub offset_v: f64
+    pub frequency_hz: f64
+}
+
+pub fn WavegenConfiguration.nominal() -> WavegenConfiguration {
+    WavegenConfiguration {
+        function: WavegenFunction.Sine
+        amplitude_vpp: INSTRUMENT_WAVEGEN_NOMINAL_AMPLITUDE_VPP
+        offset_v: INSTRUMENT_WAVEGEN_NOMINAL_OFFSET_V
+        frequency_hz: INSTRUMENT_WAVEGEN_NOMINAL_FREQUENCY_HZ
+    }
+}
+
+@derive(Copy)
+pub enum WavegenMechanicalEnvelope {
+    Unknown
+    Configured {
+        max_amplitude_vpp: f64
+        max_abs_offset_v: f64
+        max_frequency_hz: f64
+    }
+}
+
+@derive(Copy)
+pub struct WavegenVoltageLimits {
+    pub low_v: f64
+    pub high_v: f64
+    pub enabled: bool
+}
+
+pub fn WavegenVoltageLimits.new(
+    low_v: f64,
+    high_v: f64,
+    enabled: bool,
+) -> WavegenVoltageLimits fails { InstrumentError } {
+    instrument_validate_limit_values(low_v, high_v)?
+    WavegenVoltageLimits {
+        low_v: low_v
+        high_v: high_v
+        enabled: enabled
+    }
+}
+
+@derive(Copy, Eq)
+pub enum WavegenOutputControlState {
+    Unknown
+    ConfirmedOff
+    ConfirmedOn
+    DisarmPending
+    Faulted
+}
+
+pub fn WavegenOutputControlState.label(state: WavegenOutputControlState) -> str {
+    match state {
+        WavegenOutputControlState.Unknown => "Unknown"
+        WavegenOutputControlState.ConfirmedOff => "OFF"
+        WavegenOutputControlState.ConfirmedOn => "ON"
+        WavegenOutputControlState.DisarmPending => "Disarm pending"
+        WavegenOutputControlState.Faulted => "Faulted"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum WavegenSafetyFault {
+    PrearmNotConfirmedOff
+    ReadbackMalformed
+    LoadNotFiftyOhm
+    LimitDisabled
+    LimitMismatch
+    ErrorQueueReported
+    ActivationReadbackMismatch
+    DisarmReadbackMalformed
+    DisarmReadbackMismatch
+}
+
+pub fn WavegenSafetyFault.label(fault: WavegenSafetyFault) -> str {
+    match fault {
+        WavegenSafetyFault.PrearmNotConfirmedOff => "Pre-arm output not confirmed off"
+        WavegenSafetyFault.ReadbackMalformed => "Readback malformed"
+        WavegenSafetyFault.LoadNotFiftyOhm => "Output load is not 50 ohms"
+        WavegenSafetyFault.LimitDisabled => "Voltage limit disabled"
+        WavegenSafetyFault.LimitMismatch => "Voltage limit readback mismatch"
+        WavegenSafetyFault.ErrorQueueReported => "Instrument error queue reported an error"
+        WavegenSafetyFault.ActivationReadbackMismatch => "Activation readback mismatch"
+        WavegenSafetyFault.DisarmReadbackMalformed => "Disarm readback malformed"
+        WavegenSafetyFault.DisarmReadbackMismatch => "Disarm readback mismatch"
+    }
+}
+
+@derive(Copy)
+pub enum WavegenCommand {
+    ClearStatus
+    QueryIdentity
+    SetFunction(WavegenFunction)
+    QueryFunction
+    SetAmplitudeVpp(f64)
+    QueryAmplitudeVpp
+    SetOffsetV(f64)
+    QueryOffsetV
+    SetFrequencyHz(f64)
+    QueryFrequencyHz
+    OutputOn
+    OutputOff
+    QueryOutput
+    SyncOn
+    SyncOff
+    QuerySync
+    SetLoadFiftyOhm
+    QueryLoad
+    SetVoltageUnitVpp
+    SetVoltageLimitLow(f64)
+    QueryVoltageLimitLow
+    SetVoltageLimitHigh(f64)
+    QueryVoltageLimitHigh
+    SetVoltageLimitState(bool)
+    QueryVoltageLimitState
+    QueryErrorQueue
+}
+
+pub struct ScpiErrorQueueEntry {
+    pub code: i64
+    pub message: str
+}
+
+pub fn ScpiErrorQueueEntry.is_clean(entry: ScpiErrorQueueEntry) -> bool {
+    entry.code == 0i64
+}
+
+pub struct WavegenArmPlan {
+    pub prepare: Vec<WavegenCommand>
+    pub energize: Vec<WavegenCommand>
+    pub disarm: Vec<WavegenCommand>
+}
+
+pub struct WavegenSafetyController {
+    pub output: WavegenOutputControlState
+    pub load: InstrumentConfirmation
+    pub limits: InstrumentConfirmation
+    pub fault: Option<WavegenSafetyFault>
+    pub expected_configuration: Option<WavegenConfiguration>
+    pub expected_envelope: Option<WavegenMechanicalEnvelope>
+    pub expected_limits: Option<WavegenVoltageLimits>
+}
+
+pub fn WavegenSafetyController.new() -> WavegenSafetyController {
+    WavegenSafetyController {
+        output: WavegenOutputControlState.Unknown
+        load: InstrumentConfirmation.Unknown
+        limits: InstrumentConfirmation.Unknown
+        fault: .None
+        expected_configuration: .None
+        expected_envelope: .None
+        expected_limits: .None
+    }
+}
+
+priv fn instrument_tolerance_for(left: f64, right: f64) -> f64 {
+    let left_abs: f64 = std.f64.abs(left)
+    let right_abs: f64 = std.f64.abs(right)
+    let scale: f64 = if left_abs > right_abs { left_abs } else { right_abs }
+    let scaled: f64 = scale * INSTRUMENT_TOLERANCE
+    if scaled > INSTRUMENT_TOLERANCE { scaled } else { INSTRUMENT_TOLERANCE }
+}
+
+priv fn instrument_close(left: f64, right: f64) -> bool {
+    if !std.f64.is_finite(left) || !std.f64.is_finite(right) {
+        return false
+    }
+    std.f64.abs(left - right) <= instrument_tolerance_for(left, right)
+}
+
+priv fn instrument_parse_number(raw: str) -> f64 fails { InstrumentError } {
+    let text: str = raw.trim()
+    if text.len() == 0u64 {
+        fail InstrumentError.EmptyResponse
+    }
+    let value: f64 = try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => fail InstrumentError.MalformedNumber
+    }
+    if !std.f64.is_finite(value) {
+        fail InstrumentError.NonFiniteNumber
+    }
+    value
+}
+
+priv fn instrument_format_number(value: f64) -> str fails { InstrumentError } {
+    if !std.f64.is_finite(value) {
+        fail InstrumentError.NonFiniteNumber
+    }
+    let normalized: f64 = if value == 0.0 { 0.0 } else { value }
+    let out: str = ""
+    out.push_f64_shortest_compact(normalized)
+    out
+}
+
+pub fn parse_scpi_identity(raw: str) -> InstrumentIdentity fails { InstrumentError } {
+    let text: str = raw.trim()
+    if text.len() == 0u64 {
+        fail InstrumentError.EmptyResponse
+    }
+    let parts: Vec<str> = text.split(",")
+    let count: u64 = parts.len()
+    if count < 4u64 {
+        fail InstrumentError.TruncatedIdentity
+    }
+    if count > 4u64 {
+        fail InstrumentError.MalformedIdentity
+    }
+    let .Some(manufacturer_part) = parts.get_cloned(0u64) else { fail InstrumentError.TruncatedIdentity }
+    let .Some(model_part) = parts.get_cloned(1u64) else { fail InstrumentError.TruncatedIdentity }
+    let .Some(serial_part) = parts.get_cloned(2u64) else { fail InstrumentError.TruncatedIdentity }
+    let .Some(firmware_part) = parts.get_cloned(3u64) else { fail InstrumentError.TruncatedIdentity }
+    let manufacturer: str = manufacturer_part.trim()
+    let model: str = model_part.trim()
+    let serial: str = serial_part.trim()
+    let firmware: str = firmware_part.trim()
+    if manufacturer.len() == 0u64
+        || model.len() == 0u64
+        || serial.len() == 0u64
+        || firmware.len() == 0u64
+    {
+        fail InstrumentError.MalformedIdentity
+    }
+    InstrumentIdentity {
+        kind: InstrumentKind.Unknown
+        provider: InstrumentProvider.ScpiIdentity
+        presence: InstrumentPresence.Available
+        provenance: InstrumentProvenance.ScpiIdentity
+        manufacturer: manufacturer
+        model: model
+        serial: serial
+        firmware: firmware
+    }
+}
+
+pub fn verify_wavegen_identity(raw: str) -> InstrumentIdentity fails { InstrumentError } {
+    let identity = parse_scpi_identity(raw)?
+    if !std.text.eq_ignore_ascii_case(identity.model, INSTRUMENT_WAVEGEN_MODEL) {
+        fail InstrumentError.IdentityModelMismatch
+    }
+    identity.kind = InstrumentKind.WaveformGenerator
+    identity
+}
+
+pub fn verify_scope_identity(raw: str) -> InstrumentIdentity fails { InstrumentError } {
+    let identity = parse_scpi_identity(raw)?
+    if !std.text.eq_ignore_ascii_case(identity.model, INSTRUMENT_SCOPE_MODEL) {
+        fail InstrumentError.IdentityModelMismatch
+    }
+    identity.kind = InstrumentKind.Oscilloscope
+    identity
+}
+
+pub fn parse_wavegen_function(raw: str) -> WavegenFunction fails { InstrumentError } {
+    let text: str = raw.trim()
+    if text.len() == 0u64 {
+        fail InstrumentError.EmptyResponse
+    }
+    let lower: str = std.text.ascii_lower_str(text)
+    if lower == "sine" || lower == "sin" || lower == "sinusoid" {
+        return WavegenFunction.Sine
+    }
+    if lower == "square" || lower == "squ" {
+        return WavegenFunction.Square
+    }
+    if lower == "ramp" {
+        return WavegenFunction.Ramp
+    }
+    if lower == "pulse" || lower == "puls" {
+        return WavegenFunction.Pulse
+    }
+    if lower == "noise" || lower == "nois" {
+        return WavegenFunction.Noise
+    }
+    if lower == "dc" {
+        return WavegenFunction.Dc
+    }
+    fail InstrumentError.MalformedFunction
+}
+
+pub fn parse_wavegen_switch(raw: str) -> bool fails { InstrumentError } {
+    let text: str = raw.trim()
+    if text.len() == 0u64 {
+        fail InstrumentError.EmptyResponse
+    }
+    let lower: str = std.text.ascii_lower_str(text)
+    if lower == "on" || lower == "1" {
+        return true
+    }
+    if lower == "off" || lower == "0" {
+        return false
+    }
+    if lower.contains(",") || lower.contains(" ") || lower.contains("\t") {
+        fail InstrumentError.ContradictorySwitch
+    }
+    fail InstrumentError.MalformedSwitch
+}
+
+pub fn parse_wavegen_amplitude_vpp(raw: str) -> f64 fails { InstrumentError } {
+    let value = instrument_parse_number(raw)?
+    if value < INSTRUMENT_WAVEGEN_RAW_MIN_VPP || value > INSTRUMENT_WAVEGEN_RAW_MAX_VPP + INSTRUMENT_TOLERANCE {
+        fail InstrumentError.RawAmplitudeOutOfRange
+    }
+    value
+}
+
+pub fn parse_wavegen_offset_v(raw: str) -> f64 fails { InstrumentError } {
+    let value = instrument_parse_number(raw)?
+    if std.f64.abs(value) > INSTRUMENT_WAVEGEN_RAW_MAX_OFFSET_V + INSTRUMENT_TOLERANCE {
+        fail InstrumentError.RawOffsetOutOfRange
+    }
+    value
+}
+
+pub fn parse_wavegen_frequency_hz(raw: str) -> f64 fails { InstrumentError } {
+    let value = instrument_parse_number(raw)?
+    if value < INSTRUMENT_WAVEGEN_RAW_MIN_FREQUENCY_HZ
+        || value > INSTRUMENT_WAVEGEN_RAW_MAX_FREQUENCY_HZ + INSTRUMENT_TOLERANCE
+    {
+        fail InstrumentError.RawFrequencyOutOfRange
+    }
+    value
+}
+
+pub fn parse_wavegen_load_ohms(raw: str) -> f64 fails { InstrumentError } {
+    let text: str = raw.trim()
+    if text.len() == 0u64 {
+        fail InstrumentError.EmptyResponse
+    }
+    let lower: str = std.text.ascii_lower_str(text)
+    if lower == "inf" || lower == "infinite" || lower == "highz" || lower == "high_z" {
+        fail InstrumentError.LoadNotFiftyOhm
+    }
+    let value: f64 = instrument_parse_number(text)?
+    if !instrument_close(value, 50.0) {
+        fail InstrumentError.LoadNotFiftyOhm
+    }
+    50.0
+}
+
+pub fn parse_wavegen_voltage_limit_low(raw: str) -> f64 fails { InstrumentError } {
+    let value = instrument_parse_number(raw)?
+    if value < 0.0 {
+        fail InstrumentError.NegativeVoltageLimit
+    }
+    if value > INSTRUMENT_WAVEGEN_RAW_MAX_VPP + INSTRUMENT_TOLERANCE {
+        fail InstrumentError.VoltageLimitOutOfRange
+    }
+    value
+}
+
+pub fn parse_wavegen_voltage_limit_high(raw: str) -> f64 fails { InstrumentError } {
+    let value = instrument_parse_number(raw)?
+    if value < 0.0 {
+        fail InstrumentError.NegativeVoltageLimit
+    }
+    if value > INSTRUMENT_WAVEGEN_RAW_MAX_VPP + INSTRUMENT_TOLERANCE {
+        fail InstrumentError.VoltageLimitOutOfRange
+    }
+    value
+}
+
+pub fn parse_wavegen_voltage_limit_state(raw: str) -> bool fails { InstrumentError } {
+    parse_wavegen_switch(raw)
+}
+
+pub fn parse_wavegen_limit_readbacks(
+    low_raw: str,
+    high_raw: str,
+    state_raw: str,
+) -> WavegenVoltageLimits fails { InstrumentError } {
+    let low_v = parse_wavegen_voltage_limit_low(low_raw)?
+    let high_v = parse_wavegen_voltage_limit_high(high_raw)?
+    let enabled = parse_wavegen_voltage_limit_state(state_raw)?
+    WavegenVoltageLimits.new(low_v, high_v, enabled)?
+}
+
+pub fn parse_scpi_error_queue(raw: str) -> ScpiErrorQueueEntry fails { InstrumentError } {
+    let text: str = raw.trim()
+    if text.len() == 0u64 {
+        fail InstrumentError.EmptyResponse
+    }
+    let pair = try {
+        std.text.split_once(text, ",")?
+    } catch {
+        std.NotFound {} => fail InstrumentError.MalformedErrorQueue
+    }
+    let code_text: str = pair.before.trim()
+    let message_text: str = pair.after.trim()
+    let message: str = message_text.replace("\"", "")
+    if code_text.len() == 0u64 || message.len() == 0u64 {
+        fail InstrumentError.MalformedErrorQueue
+    }
+    let code: i64 = try {
+        std.num.parse_i64(code_text)?
+    } catch {
+        std.Malformed { .. } => fail InstrumentError.MalformedErrorQueue
+        std.Overflow {} => fail InstrumentError.MalformedErrorQueue
+    }
+    ScpiErrorQueueEntry {
+        code: code
+        message: message
+    }
+}
+
+pub fn format_wavegen_command(command: WavegenCommand) -> str fails { InstrumentError } {
+    match command {
+        WavegenCommand.ClearStatus => "*CLS"
+        WavegenCommand.QueryIdentity => "*IDN?"
+        WavegenCommand.SetFunction(function) => {
+            let name: str = function.scpi_name()
+            "FUNCtion ${name}"
+        }
+        WavegenCommand.QueryFunction => "FUNCtion?"
+        WavegenCommand.SetAmplitudeVpp(value) => {
+            let number: str = instrument_format_number(value)?
+            "VOLTage ${number}"
+        }
+        WavegenCommand.QueryAmplitudeVpp => "VOLTage?"
+        WavegenCommand.SetOffsetV(value) => {
+            let number: str = instrument_format_number(value)?
+            "VOLTage:OFFSet ${number}"
+        }
+        WavegenCommand.QueryOffsetV => "VOLTage:OFFSet?"
+        WavegenCommand.SetFrequencyHz(value) => {
+            let number: str = instrument_format_number(value)?
+            "FREQuency ${number}"
+        }
+        WavegenCommand.QueryFrequencyHz => "FREQuency?"
+        WavegenCommand.OutputOn => "OUTPut ON"
+        WavegenCommand.OutputOff => "OUTPut OFF"
+        WavegenCommand.QueryOutput => "OUTPut?"
+        WavegenCommand.SyncOn => "OUTPut:SYNC ON"
+        WavegenCommand.SyncOff => "OUTPut:SYNC OFF"
+        WavegenCommand.QuerySync => "OUTPut:SYNC?"
+        WavegenCommand.SetLoadFiftyOhm => "OUTPut:LOAD 50"
+        WavegenCommand.QueryLoad => "OUTPut:LOAD?"
+        WavegenCommand.SetVoltageUnitVpp => "VOLTage:UNIT VPP"
+        WavegenCommand.SetVoltageLimitLow(value) => {
+            let number: str = instrument_format_number(value)?
+            "VOLTage:LIMit:LOW ${number}"
+        }
+        WavegenCommand.QueryVoltageLimitLow => "VOLTage:LIMit:LOW?"
+        WavegenCommand.SetVoltageLimitHigh(value) => {
+            let number: str = instrument_format_number(value)?
+            "VOLTage:LIMit:HIGH ${number}"
+        }
+        WavegenCommand.QueryVoltageLimitHigh => "VOLTage:LIMit:HIGH?"
+        WavegenCommand.SetVoltageLimitState(enabled) => {
+            if enabled {
+                "VOLTage:LIMit:STATe ON"
+            } else {
+                "VOLTage:LIMit:STATe OFF"
+            }
+        }
+        WavegenCommand.QueryVoltageLimitState => "VOLTage:LIMit:STATe?"
+        WavegenCommand.QueryErrorQueue => "SYSTem:ERRor?"
+    }
+}
+
+pub fn build_wavegen_parameter_commands(
+    configuration: WavegenConfiguration,
+) -> Vec<WavegenCommand> fails { InstrumentError } {
+    instrument_validate_raw_configuration(configuration)?
+    let commands: Vec<WavegenCommand> = []
+    commands.push(WavegenCommand.ClearStatus)
+    commands.push(WavegenCommand.SyncOff)
+    commands.push(WavegenCommand.OutputOff)
+    commands.push(WavegenCommand.SetVoltageUnitVpp)
+    let transit: f64 = if configuration.function is .Dc {
+        INSTRUMENT_WAVEGEN_TRANSIT_AMPLITUDE_VPP
+    } else if configuration.amplitude_vpp < INSTRUMENT_WAVEGEN_TRANSIT_AMPLITUDE_VPP {
+        configuration.amplitude_vpp
+    } else {
+        INSTRUMENT_WAVEGEN_TRANSIT_AMPLITUDE_VPP
+    }
+    commands.push(WavegenCommand.SetAmplitudeVpp(transit))
+    commands.push(WavegenCommand.ClearStatus)
+    commands.push(WavegenCommand.SetFunction(configuration.function))
+    if configuration.function.uses_frequency() {
+        commands.push(WavegenCommand.SetFrequencyHz(configuration.frequency_hz))
+    }
+    commands.push(WavegenCommand.SetOffsetV(configuration.offset_v))
+    if configuration.function.uses_frequency() {
+        commands.push(WavegenCommand.SetAmplitudeVpp(configuration.amplitude_vpp))
+    }
+    commands
+}
+
+pub fn build_wavegen_voltage_limit_commands(
+    low_v: f64,
+    high_v: f64,
+    enabled: bool,
+) -> Vec<WavegenCommand> fails { InstrumentError } {
+    let limits = WavegenVoltageLimits.new(low_v, high_v, enabled)?
+    let commands: Vec<WavegenCommand> = []
+    commands.push(WavegenCommand.SetVoltageLimitLow(limits.low_v))
+    commands.push(WavegenCommand.QueryVoltageLimitLow)
+    commands.push(WavegenCommand.SetVoltageLimitHigh(limits.high_v))
+    commands.push(WavegenCommand.QueryVoltageLimitHigh)
+    commands.push(WavegenCommand.SetVoltageLimitState(limits.enabled))
+    commands.push(WavegenCommand.QueryVoltageLimitState)
+    commands
+}
+
+pub fn build_wavegen_energize_commands() -> Vec<WavegenCommand> {
+    let commands: Vec<WavegenCommand> = []
+    commands.push(WavegenCommand.OutputOn)
+    commands.push(WavegenCommand.SyncOn)
+    commands
+}
+
+pub fn build_wavegen_disarm_commands() -> Vec<WavegenCommand> {
+    let commands: Vec<WavegenCommand> = []
+    commands.push(WavegenCommand.SyncOff)
+    commands.push(WavegenCommand.OutputOff)
+    commands.push(WavegenCommand.QuerySync)
+    commands.push(WavegenCommand.QueryOutput)
+    commands
+}
+
+priv fn instrument_validate_raw_configuration(configuration: WavegenConfiguration) fails { InstrumentError } {
+    if !std.f64.is_finite(configuration.amplitude_vpp)
+        || !std.f64.is_finite(configuration.offset_v)
+        || !std.f64.is_finite(configuration.frequency_hz)
+    {
+        fail InstrumentError.NonFiniteNumber
+    }
+    if std.f64.abs(configuration.offset_v) > INSTRUMENT_WAVEGEN_RAW_MAX_OFFSET_V + INSTRUMENT_TOLERANCE {
+        fail InstrumentError.RawOffsetOutOfRange
+    }
+    if configuration.function is .Dc {
+        return
+    }
+    if configuration.amplitude_vpp < INSTRUMENT_WAVEGEN_RAW_MIN_VPP
+        || configuration.amplitude_vpp > INSTRUMENT_WAVEGEN_RAW_MAX_VPP + INSTRUMENT_TOLERANCE
+    {
+        fail InstrumentError.RawAmplitudeOutOfRange
+    }
+    if configuration.frequency_hz < INSTRUMENT_WAVEGEN_RAW_MIN_FREQUENCY_HZ
+        || configuration.frequency_hz > INSTRUMENT_WAVEGEN_RAW_MAX_FREQUENCY_HZ + INSTRUMENT_TOLERANCE
+    {
+        fail InstrumentError.RawFrequencyOutOfRange
+    }
+    if configuration.amplitude_vpp + 2.0 * std.f64.abs(configuration.offset_v)
+        > INSTRUMENT_WAVEGEN_RAW_MAX_VPP + INSTRUMENT_TOLERANCE
+    {
+        fail InstrumentError.RawPeakOutOfRange
+    }
+    ()
+}
+
+priv fn instrument_validate_mechanical_envelope(
+    configuration: WavegenConfiguration,
+    envelope: WavegenMechanicalEnvelope,
+) fails { InstrumentError } {
+    match envelope {
+        WavegenMechanicalEnvelope.Unknown => fail InstrumentError.MechanicalEnvelopeUnknown
+        WavegenMechanicalEnvelope.Configured {
+            max_amplitude_vpp
+            max_abs_offset_v
+            max_frequency_hz
+        } => {
+            if !std.f64.is_finite(max_amplitude_vpp)
+                || !std.f64.is_finite(max_abs_offset_v)
+                || !std.f64.is_finite(max_frequency_hz)
+                || max_amplitude_vpp <= 0.0
+                || max_abs_offset_v < 0.0
+                || max_frequency_hz <= 0.0
+            {
+                fail InstrumentError.MechanicalEnvelopeInvalid
+            }
+            if max_amplitude_vpp > INSTRUMENT_WAVEGEN_RAW_MAX_VPP + INSTRUMENT_TOLERANCE
+                || max_abs_offset_v > INSTRUMENT_WAVEGEN_RAW_MAX_OFFSET_V + INSTRUMENT_TOLERANCE
+                || max_frequency_hz > INSTRUMENT_WAVEGEN_RAW_MAX_FREQUENCY_HZ + INSTRUMENT_TOLERANCE
+            {
+                fail InstrumentError.MechanicalEnvelopeInvalid
+            }
+            if std.f64.abs(configuration.offset_v) > max_abs_offset_v + INSTRUMENT_TOLERANCE {
+                fail InstrumentError.MechanicalOffsetExceeded
+            }
+            if configuration.function is .Dc {
+                return
+            }
+            if configuration.amplitude_vpp > max_amplitude_vpp + INSTRUMENT_TOLERANCE {
+                fail InstrumentError.MechanicalAmplitudeExceeded
+            }
+            if configuration.frequency_hz > max_frequency_hz + INSTRUMENT_TOLERANCE {
+                fail InstrumentError.MechanicalFrequencyExceeded
+            }
+            ()
+        }
+    }
+}
+
+pub fn validate_wavegen_configuration(
+    configuration: WavegenConfiguration,
+    envelope: WavegenMechanicalEnvelope,
+) fails { InstrumentError } {
+    instrument_validate_raw_configuration(configuration)?
+    instrument_validate_mechanical_envelope(configuration, envelope)?
+    ()
+}
+
+priv fn instrument_validate_limit_values(low_v: f64, high_v: f64) fails { InstrumentError } {
+    if !std.f64.is_finite(low_v) || !std.f64.is_finite(high_v) {
+        fail InstrumentError.NonFiniteNumber
+    }
+    if low_v < 0.0 || high_v < 0.0 {
+        fail InstrumentError.NegativeVoltageLimit
+    }
+    if high_v > INSTRUMENT_WAVEGEN_RAW_MAX_VPP + INSTRUMENT_TOLERANCE {
+        fail InstrumentError.VoltageLimitOutOfRange
+    }
+    if low_v > high_v + INSTRUMENT_TOLERANCE {
+        fail InstrumentError.ContradictoryVoltageLimits
+    }
+    ()
+}
+
+pub fn validate_wavegen_voltage_limits(
+    limits: WavegenVoltageLimits,
+    configuration: WavegenConfiguration,
+    envelope: WavegenMechanicalEnvelope,
+) fails { InstrumentError } {
+    instrument_validate_limit_values(limits.low_v, limits.high_v)?
+    if !limits.enabled {
+        fail InstrumentError.VoltageLimitDisabled
+    }
+    match envelope {
+        WavegenMechanicalEnvelope.Unknown => fail InstrumentError.MechanicalEnvelopeUnknown
+        WavegenMechanicalEnvelope.Configured { max_amplitude_vpp, .. } => {
+            if limits.high_v > max_amplitude_vpp + INSTRUMENT_TOLERANCE {
+                fail InstrumentError.VoltageLimitInvalid
+            }
+            if !(configuration.function is .Dc) {
+                if configuration.amplitude_vpp < limits.low_v - INSTRUMENT_TOLERANCE
+                    || configuration.amplitude_vpp > limits.high_v + INSTRUMENT_TOLERANCE
+                {
+                    fail InstrumentError.VoltageLimitInvalid
+                }
+            }
+            ()
+        }
+    }
+}
+
+pub fn build_wavegen_arm_plan(
+    configuration: WavegenConfiguration,
+    envelope: WavegenMechanicalEnvelope,
+    limits: WavegenVoltageLimits,
+) -> WavegenArmPlan fails { InstrumentError } {
+    validate_wavegen_configuration(configuration, envelope)?
+    validate_wavegen_voltage_limits(limits, configuration, envelope)?
+    let prepare: Vec<WavegenCommand> = build_wavegen_parameter_commands(configuration)?
+    prepare.push(WavegenCommand.SetLoadFiftyOhm)
+    prepare.push(WavegenCommand.QueryLoad)
+    let limit_commands = build_wavegen_voltage_limit_commands(limits.low_v, limits.high_v, true)?
+    for command in limit_commands {
+        prepare.push(command)
+    }
+    prepare.push(WavegenCommand.QueryFunction)
+    if configuration.function.uses_frequency() {
+        prepare.push(WavegenCommand.QueryFrequencyHz)
+    }
+    prepare.push(WavegenCommand.QueryOffsetV)
+    if configuration.function.uses_frequency() {
+        prepare.push(WavegenCommand.QueryAmplitudeVpp)
+    }
+    prepare.push(WavegenCommand.QueryErrorQueue)
+    prepare.push(WavegenCommand.QuerySync)
+    prepare.push(WavegenCommand.QueryOutput)
+    WavegenArmPlan {
+        prepare: prepare
+        energize: build_wavegen_energize_commands()
+        disarm: build_wavegen_disarm_commands()
+    }
+}
+
+priv fn WavegenSafetyController.latch_fault(
+    mut controller: WavegenSafetyController,
+    fault: WavegenSafetyFault,
+) {
+    if controller.fault is .None {
+        controller.fault = .Some(fault)
+    }
+    controller.output = WavegenOutputControlState.Faulted
+    ()
+}
+
+pub fn WavegenSafetyController.begin_arm(
+    mut controller: WavegenSafetyController,
+    configuration: WavegenConfiguration,
+    envelope: WavegenMechanicalEnvelope,
+    limits: WavegenVoltageLimits,
+) -> WavegenArmPlan fails { InstrumentError } {
+    if controller.fault is .Some(_) {
+        fail InstrumentError.FaultLatched
+    }
+    let blocked: bool = match controller.output {
+        WavegenOutputControlState.ConfirmedOn
+        | WavegenOutputControlState.DisarmPending
+        | WavegenOutputControlState.Faulted => true
+        WavegenOutputControlState.Unknown
+        | WavegenOutputControlState.ConfirmedOff => false
+    }
+    if blocked {
+        fail InstrumentError.ArmNotReady
+    }
+    let plan = build_wavegen_arm_plan(configuration, envelope, limits)?
+    controller.expected_configuration = .Some(configuration)
+    controller.expected_envelope = .Some(envelope)
+    controller.expected_limits = .Some(limits)
+    controller.load = InstrumentConfirmation.Stated
+    controller.limits = InstrumentConfirmation.Stated
+    controller.output = WavegenOutputControlState.Unknown
+    plan
+}
+
+pub fn WavegenSafetyController.observe_prearm_readbacks(
+    mut controller: WavegenSafetyController,
+    sync_raw: str,
+    output_raw: str,
+) -> InstrumentConfirmation fails { InstrumentError } {
+    if controller.fault is .Some(_) {
+        fail InstrumentError.FaultLatched
+    }
+    let sync_on: bool = try {
+        parse_wavegen_switch(sync_raw)?
+    } catch {
+        err => {
+            controller.latch_fault(WavegenSafetyFault.ReadbackMalformed)
+            fail err
+        }
+    }
+    let output_on: bool = try {
+        parse_wavegen_switch(output_raw)?
+    } catch {
+        err => {
+            controller.latch_fault(WavegenSafetyFault.ReadbackMalformed)
+            fail err
+        }
+    }
+    if sync_on || output_on {
+        controller.latch_fault(WavegenSafetyFault.PrearmNotConfirmedOff)
+        fail InstrumentError.PrearmOffUnconfirmed
+    }
+    controller.output = WavegenOutputControlState.ConfirmedOff
+    InstrumentConfirmation.Confirmed
+}
+
+pub fn WavegenSafetyController.observe_load_readback(
+    mut controller: WavegenSafetyController,
+    raw: str,
+) -> InstrumentConfirmation fails { InstrumentError } {
+    if controller.fault is .Some(_) {
+        fail InstrumentError.FaultLatched
+    }
+    let ohms: f64 = try {
+        parse_wavegen_load_ohms(raw)?
+    } catch {
+        err => {
+            controller.load = InstrumentConfirmation.Failed
+            let fault: WavegenSafetyFault = match err {
+                InstrumentError.LoadNotFiftyOhm => WavegenSafetyFault.LoadNotFiftyOhm
+                _ => WavegenSafetyFault.ReadbackMalformed
+            }
+            controller.latch_fault(fault)
+            fail err
+        }
+    }
+    if !instrument_close(ohms, 50.0) {
+        controller.load = InstrumentConfirmation.Failed
+        controller.latch_fault(WavegenSafetyFault.LoadNotFiftyOhm)
+        fail InstrumentError.LoadNotFiftyOhm
+    }
+    controller.load = InstrumentConfirmation.Confirmed
+    InstrumentConfirmation.Confirmed
+}
+
+pub fn WavegenSafetyController.observe_voltage_limit_readbacks(
+    mut controller: WavegenSafetyController,
+    low_raw: str,
+    high_raw: str,
+    state_raw: str,
+) -> InstrumentConfirmation fails { InstrumentError } {
+    if controller.fault is .Some(_) {
+        fail InstrumentError.FaultLatched
+    }
+    let parsed: WavegenVoltageLimits = try {
+        parse_wavegen_limit_readbacks(low_raw, high_raw, state_raw)?
+    } catch {
+        err => {
+            controller.limits = InstrumentConfirmation.Failed
+            controller.latch_fault(WavegenSafetyFault.ReadbackMalformed)
+            fail err
+        }
+    }
+    if !parsed.enabled {
+        controller.limits = InstrumentConfirmation.Failed
+        controller.latch_fault(WavegenSafetyFault.LimitDisabled)
+        fail InstrumentError.VoltageLimitDisabled
+    }
+    let expected: WavegenVoltageLimits = match controller.expected_limits {
+        .Some(limits) => limits
+        .None => {
+            controller.limits = InstrumentConfirmation.Failed
+            controller.latch_fault(WavegenSafetyFault.ReadbackMalformed)
+            fail InstrumentError.ArmNotReady
+        }
+    }
+    if !instrument_close(parsed.low_v, expected.low_v)
+        || !instrument_close(parsed.high_v, expected.high_v)
+    {
+        controller.limits = InstrumentConfirmation.Failed
+        controller.latch_fault(WavegenSafetyFault.LimitMismatch)
+        fail InstrumentError.VoltageLimitMismatch
+    }
+    controller.limits = InstrumentConfirmation.Confirmed
+    InstrumentConfirmation.Confirmed
+}
+
+pub fn WavegenSafetyController.observe_error_queue(
+    mut controller: WavegenSafetyController,
+    raw: str,
+) fails { InstrumentError } {
+    if controller.fault is .Some(_) {
+        fail InstrumentError.FaultLatched
+    }
+    let entry: ScpiErrorQueueEntry = try {
+        parse_scpi_error_queue(raw)?
+    } catch {
+        err => {
+            controller.latch_fault(WavegenSafetyFault.ReadbackMalformed)
+            fail err
+        }
+    }
+    if !entry.is_clean() {
+        controller.latch_fault(WavegenSafetyFault.ErrorQueueReported)
+        fail InstrumentError.DeviceErrorReported
+    }
+    ()
+}
+
+pub fn WavegenSafetyController.confirm_arm(
+    controller: WavegenSafetyController,
+) -> Vec<WavegenCommand> fails { InstrumentError } {
+    if controller.fault is .Some(_) {
+        fail InstrumentError.FaultLatched
+    }
+    if controller.expected_configuration is .None {
+        fail InstrumentError.ArmNotReady
+    }
+    if !(controller.output is .ConfirmedOff) {
+        fail InstrumentError.PrearmOffUnconfirmed
+    }
+    if !(controller.load is .Confirmed) {
+        fail InstrumentError.LoadUnconfirmed
+    }
+    if !(controller.limits is .Confirmed) {
+        fail InstrumentError.VoltageLimitUnconfirmed
+    }
+    build_wavegen_energize_commands()
+}
+
+pub fn WavegenSafetyController.observe_activation_readbacks(
+    mut controller: WavegenSafetyController,
+    output_raw: str,
+    sync_raw: str,
+) -> WavegenOutputControlState fails { InstrumentError } {
+    if controller.fault is .Some(_) {
+        fail InstrumentError.FaultLatched
+    }
+    let output_on: bool = try {
+        parse_wavegen_switch(output_raw)?
+    } catch {
+        err => {
+            controller.latch_fault(WavegenSafetyFault.ReadbackMalformed)
+            fail err
+        }
+    }
+    let sync_on: bool = try {
+        parse_wavegen_switch(sync_raw)?
+    } catch {
+        err => {
+            controller.latch_fault(WavegenSafetyFault.ReadbackMalformed)
+            fail err
+        }
+    }
+    if !output_on || !sync_on {
+        controller.latch_fault(WavegenSafetyFault.ActivationReadbackMismatch)
+        fail InstrumentError.ActivationReadbackMismatch
+    }
+    controller.output = WavegenOutputControlState.ConfirmedOn
+    controller.output
+}
+
+pub fn WavegenSafetyController.begin_disarm(
+    mut controller: WavegenSafetyController,
+) -> Vec<WavegenCommand> {
+    controller.output = WavegenOutputControlState.DisarmPending
+    controller.load = InstrumentConfirmation.Unknown
+    controller.limits = InstrumentConfirmation.Unknown
+    controller.expected_configuration = .None
+    controller.expected_envelope = .None
+    controller.expected_limits = .None
+    build_wavegen_disarm_commands()
+}
+
+pub fn WavegenSafetyController.observe_disarm_readbacks(
+    mut controller: WavegenSafetyController,
+    sync_raw: str,
+    output_raw: str,
+) -> WavegenOutputControlState fails { InstrumentError } {
+    let sync_on: bool = try {
+        parse_wavegen_switch(sync_raw)?
+    } catch {
+        err => {
+            controller.latch_fault(WavegenSafetyFault.DisarmReadbackMalformed)
+            fail err
+        }
+    }
+    let output_on: bool = try {
+        parse_wavegen_switch(output_raw)?
+    } catch {
+        err => {
+            controller.latch_fault(WavegenSafetyFault.DisarmReadbackMalformed)
+            fail err
+        }
+    }
+    if sync_on || output_on {
+        controller.latch_fault(WavegenSafetyFault.DisarmReadbackMismatch)
+        fail InstrumentError.DisarmNotConfirmed
+    }
+    controller.output = WavegenOutputControlState.ConfirmedOff
+    controller.output
+}
+
+pub fn WavegenSafetyController.recover_after_confirmed_disarm(
+    mut controller: WavegenSafetyController,
+) fails { InstrumentError } {
+    if !(controller.output is .ConfirmedOff) {
+        fail InstrumentError.DisarmNotConfirmed
+    }
+    controller.fault = .None
+    controller.load = InstrumentConfirmation.Unknown
+    controller.limits = InstrumentConfirmation.Unknown
+    controller.expected_configuration = .None
+    controller.expected_envelope = .None
+    controller.expected_limits = .None
+    ()
+}
+
+@derive(Copy, Eq)
+pub enum OscilloscopeChannel {
+    One
+    Two
+    Three
+    Four
+}
+
+pub fn OscilloscopeChannel.number(channel: OscilloscopeChannel) -> u64 {
+    match channel {
+        OscilloscopeChannel.One => 1u64
+        OscilloscopeChannel.Two => 2u64
+        OscilloscopeChannel.Three => 3u64
+        OscilloscopeChannel.Four => 4u64
+    }
+}
+
+pub fn OscilloscopeChannel.label(channel: OscilloscopeChannel) -> str {
+    match channel {
+        OscilloscopeChannel.One => "CH1"
+        OscilloscopeChannel.Two => "CH2"
+        OscilloscopeChannel.Three => "CH3"
+        OscilloscopeChannel.Four => "CH4"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum OscilloscopeCoupling {
+    Dc
+    Ac
+    Ground
+}
+
+pub fn OscilloscopeCoupling.scpi_token(coupling: OscilloscopeCoupling) -> str {
+    match coupling {
+        OscilloscopeCoupling.Dc => "DC"
+        OscilloscopeCoupling.Ac => "AC"
+        OscilloscopeCoupling.Ground => "GND"
+    }
+}
+
+@derive(Copy)
+pub enum OscilloscopeCommand {
+    QueryIdentity
+    SetScale { channel: OscilloscopeChannel, volts_per_div: f64 }
+    QueryScale(OscilloscopeChannel)
+    SetTimebaseScale(f64)
+    QueryTimebaseScale
+    SetCoupling { channel: OscilloscopeChannel, coupling: OscilloscopeCoupling }
+    QueryCoupling(OscilloscopeChannel)
+    QueryMeanVoltage(OscilloscopeChannel)
+    QueryPeakToPeakVoltage(OscilloscopeChannel)
+}
+
+priv fn instrument_validate_scope_scale(scale_v_per_div: f64) fails { InstrumentError } {
+    if !std.f64.is_finite(scale_v_per_div) {
+        fail InstrumentError.NonFiniteNumber
+    }
+    if scale_v_per_div < INSTRUMENT_SCOPE_MIN_SCALE_V_PER_DIV
+        || scale_v_per_div > INSTRUMENT_SCOPE_MAX_SCALE_V_PER_DIV
+    {
+        fail InstrumentError.ScaleOutOfRange
+    }
+    ()
+}
+
+priv fn instrument_validate_scope_timebase(seconds_per_div: f64) fails { InstrumentError } {
+    if !std.f64.is_finite(seconds_per_div) {
+        fail InstrumentError.NonFiniteNumber
+    }
+    if seconds_per_div < INSTRUMENT_SCOPE_MIN_TIMEBASE_S_PER_DIV
+        || seconds_per_div > INSTRUMENT_SCOPE_MAX_TIMEBASE_S_PER_DIV
+    {
+        fail InstrumentError.TimebaseOutOfRange
+    }
+    ()
+}
+
+pub fn format_oscilloscope_command(command: OscilloscopeCommand) -> str fails { InstrumentError } {
+    match command {
+        OscilloscopeCommand.QueryIdentity => "*IDN?"
+        OscilloscopeCommand.SetScale { channel, volts_per_div } => {
+            instrument_validate_scope_scale(volts_per_div)?
+            let number = channel.number()
+            let value: str = instrument_format_number(volts_per_div)?
+            ":CHANnel${number}:SCALe ${value}"
+        }
+        OscilloscopeCommand.QueryScale(channel) => {
+            let number = channel.number()
+            ":CHANnel${number}:SCALe?"
+        }
+        OscilloscopeCommand.SetTimebaseScale(seconds_per_div) => {
+            instrument_validate_scope_timebase(seconds_per_div)?
+            let value: str = instrument_format_number(seconds_per_div)?
+            ":TIMebase:SCALe ${value}"
+        }
+        OscilloscopeCommand.QueryTimebaseScale => ":TIMebase:SCALe?"
+        OscilloscopeCommand.SetCoupling { channel, coupling } => {
+            let number = channel.number()
+            let token: str = coupling.scpi_token()
+            ":CHANnel${number}:COUPling ${token}"
+        }
+        OscilloscopeCommand.QueryCoupling(channel) => {
+            let number = channel.number()
+            ":CHANnel${number}:COUPling?"
+        }
+        OscilloscopeCommand.QueryMeanVoltage(channel) => {
+            let number = channel.number()
+            ":MEASure:VAVerage? CHANnel${number}"
+        }
+        OscilloscopeCommand.QueryPeakToPeakVoltage(channel) => {
+            let number = channel.number()
+            ":MEASure:VPP? CHANnel${number}"
+        }
+    }
+}
+
+pub fn build_oscilloscope_configuration_commands(
+    channel: OscilloscopeChannel,
+    scale_v_per_div: f64,
+    timebase_s_per_div: f64,
+    coupling: OscilloscopeCoupling,
+) -> Vec<OscilloscopeCommand> fails { InstrumentError } {
+    instrument_validate_scope_scale(scale_v_per_div)?
+    instrument_validate_scope_timebase(timebase_s_per_div)?
+    let commands: Vec<OscilloscopeCommand> = []
+    commands.push(OscilloscopeCommand.SetScale {
+        channel: channel
+        volts_per_div: scale_v_per_div
+    })
+    commands.push(OscilloscopeCommand.QueryScale(channel))
+    commands.push(OscilloscopeCommand.SetTimebaseScale(timebase_s_per_div))
+    commands.push(OscilloscopeCommand.QueryTimebaseScale)
+    commands.push(OscilloscopeCommand.SetCoupling {
+        channel: channel
+        coupling: coupling
+    })
+    commands.push(OscilloscopeCommand.QueryCoupling(channel))
+    commands
+}
+
+pub fn build_oscilloscope_lvdt_measurement_commands(
+    channel: OscilloscopeChannel,
+) -> Vec<OscilloscopeCommand> {
+    let commands: Vec<OscilloscopeCommand> = []
+    commands.push(OscilloscopeCommand.QueryMeanVoltage(channel))
+    commands.push(OscilloscopeCommand.QueryPeakToPeakVoltage(channel))
+    commands
+}
+
+pub fn parse_oscilloscope_channel_scale(raw: str) -> f64 fails { InstrumentError } {
+    let value = instrument_parse_number(raw)?
+    instrument_validate_scope_scale(value)?
+    value
+}
+
+pub fn parse_oscilloscope_timebase(raw: str) -> f64 fails { InstrumentError } {
+    let value = instrument_parse_number(raw)?
+    instrument_validate_scope_timebase(value)?
+    value
+}
+
+pub fn parse_oscilloscope_coupling(raw: str) -> OscilloscopeCoupling fails { InstrumentError } {
+    let text: str = raw.trim()
+    if text.len() == 0u64 {
+        fail InstrumentError.EmptyResponse
+    }
+    let lower: str = std.text.ascii_lower_str(text)
+    if lower == "dc" {
+        return OscilloscopeCoupling.Dc
+    }
+    if lower == "ac" {
+        return OscilloscopeCoupling.Ac
+    }
+    if lower == "gnd" || lower == "ground" {
+        return OscilloscopeCoupling.Ground
+    }
+    fail InstrumentError.MalformedCoupling
+}
+
+pub fn parse_oscilloscope_voltage_measurement(raw: str) -> f64 fails { InstrumentError } {
+    let value = instrument_parse_number(raw)?
+    if std.f64.abs(value) > INSTRUMENT_MEASUREMENT_LIMIT_V {
+        fail InstrumentError.MeasurementUnavailable
+    }
+    value
+}
+
+@derive(Copy, Eq)
+pub enum LvdtSampleFault {
+    Overrange
+    SensorUnavailable
+    Stale
+}
+
+pub fn LvdtSampleFault.label(fault: LvdtSampleFault) -> str {
+    match fault {
+        LvdtSampleFault.Overrange => "Overrange"
+        LvdtSampleFault.SensorUnavailable => "Sensor unavailable"
+        LvdtSampleFault.Stale => "Stale"
+    }
+}
+
+@derive(Copy)
+pub enum LvdtVoltageSample {
+    Unknown
+    Unavailable { fault: LvdtSampleFault }
+    Measured { mean_voltage_v: f64, peak_to_peak_voltage_v: Option<f64> }
+}
+
+pub fn LvdtVoltageSample.is_measured(sample: LvdtVoltageSample) -> bool {
+    match sample {
+        LvdtVoltageSample.Measured { .. } => true
+        LvdtVoltageSample.Unknown | LvdtVoltageSample.Unavailable { .. } => false
+    }
+}
+
+pub fn LvdtVoltageSample.mean_voltage(sample: LvdtVoltageSample) -> Option<f64> {
+    match sample {
+        LvdtVoltageSample.Measured { mean_voltage_v, .. } => .Some(mean_voltage_v)
+        LvdtVoltageSample.Unknown | LvdtVoltageSample.Unavailable { .. } => .None
+    }
+}
+
+pub fn LvdtVoltageSample.peak_to_peak_voltage(sample: LvdtVoltageSample) -> Option<f64> {
+    match sample {
+        LvdtVoltageSample.Measured { peak_to_peak_voltage_v, .. } => peak_to_peak_voltage_v
+        LvdtVoltageSample.Unknown | LvdtVoltageSample.Unavailable { .. } => .None
+    }
+}
+
+priv fn instrument_parse_lvdt_scalar(raw: str) -> Option<f64> fails { InstrumentError } {
+    let text: str = raw.trim()
+    if text.len() == 0u64 {
+        fail InstrumentError.EmptyResponse
+    }
+    let value = instrument_parse_number(text)?
+    if std.f64.abs(value) > INSTRUMENT_MEASUREMENT_LIMIT_V {
+        return .None
+    }
+    .Some(value)
+}
+
+pub fn parse_lvdt_mean_voltage(raw: str) -> LvdtVoltageSample fails { InstrumentError } {
+    let parsed = instrument_parse_lvdt_scalar(raw)?
+    match parsed {
+        .Some(mean_voltage_v) => LvdtVoltageSample.Measured {
+            mean_voltage_v: mean_voltage_v
+            peak_to_peak_voltage_v: .None
+        }
+        .None => LvdtVoltageSample.Unavailable { fault: LvdtSampleFault.Overrange }
+    }
+}
+
+pub fn parse_lvdt_sample(mean_raw: str, peak_raw: str) -> LvdtVoltageSample fails { InstrumentError } {
+    let mean_parsed = instrument_parse_lvdt_scalar(mean_raw)?
+    let .Some(mean_voltage_v) = mean_parsed else {
+        return LvdtVoltageSample.Unavailable { fault: LvdtSampleFault.Overrange }
+    }
+    let peak_parsed = instrument_parse_lvdt_scalar(peak_raw)?
+    let .Some(peak_voltage_v) = peak_parsed else {
+        return LvdtVoltageSample.Unavailable { fault: LvdtSampleFault.Overrange }
+    }
+    if peak_voltage_v < 0.0 {
+        fail InstrumentError.MalformedMeasurement
+    }
+    LvdtVoltageSample.Measured {
+        mean_voltage_v: mean_voltage_v
+        peak_to_peak_voltage_v: .Some(peak_voltage_v)
+    }
+}
+
+@derive(Copy)
+pub struct LvdtCalibration {
+    pub zero_voltage_v: f64
+    pub volts_per_mm: f64
+}
+
+pub fn LvdtCalibration.new(
+    zero_voltage_v: f64,
+    volts_per_mm: f64,
+) -> LvdtCalibration fails { InstrumentError } {
+    instrument_validate_lvdt_calibration(zero_voltage_v, volts_per_mm)?
+    LvdtCalibration {
+        zero_voltage_v: zero_voltage_v
+        volts_per_mm: volts_per_mm
+    }
+}
+
+priv fn instrument_validate_lvdt_calibration(
+    zero_voltage_v: f64,
+    volts_per_mm: f64,
+) fails { InstrumentError } {
+    if !std.f64.is_finite(zero_voltage_v) || !std.f64.is_finite(volts_per_mm) {
+        fail InstrumentError.LvdtCalibrationInvalid
+    }
+    if volts_per_mm == 0.0 {
+        fail InstrumentError.LvdtCalibrationInvalid
+    }
+}
+
+priv fn instrument_lvdt_position_mm(
+    mean_voltage_v: f64,
+    calibration: LvdtCalibration,
+) -> Option<f64> {
+    if !std.f64.is_finite(mean_voltage_v)
+        || !std.f64.is_finite(calibration.zero_voltage_v)
+        || !std.f64.is_finite(calibration.volts_per_mm)
+        || calibration.volts_per_mm == 0.0
+    {
+        return .None
+    }
+    let position_mm: f64 = (mean_voltage_v - calibration.zero_voltage_v) / calibration.volts_per_mm
+    if std.f64.is_finite(position_mm) {
+        .Some(position_mm)
+    } else {
+        .None
+    }
+}
+
+pub fn LvdtVoltageSample.position_mm(
+    sample: LvdtVoltageSample,
+    calibration: LvdtCalibration,
+) -> f64 fails { InstrumentError } {
+    instrument_validate_lvdt_calibration(calibration.zero_voltage_v, calibration.volts_per_mm)?
+    match sample {
+        LvdtVoltageSample.Measured { mean_voltage_v, .. } => {
+            if !std.f64.is_finite(mean_voltage_v) {
+                fail InstrumentError.MeasurementUnavailable
+            }
+            let position_mm: f64 = (mean_voltage_v - calibration.zero_voltage_v) / calibration.volts_per_mm
+            if !std.f64.is_finite(position_mm) {
+                fail InstrumentError.MeasurementUnavailable
+            }
+            position_mm
+        }
+        LvdtVoltageSample.Unknown => fail InstrumentError.MeasurementUnavailable
+        LvdtVoltageSample.Unavailable { .. } => fail InstrumentError.MeasurementUnavailable
+    }
+}
+
+@derive(Copy)
+pub struct LvdtLimitWindow {
+    pub min_mm: f64
+    pub max_mm: f64
+}
+
+pub fn LvdtLimitWindow.new(min_mm: f64, max_mm: f64) -> LvdtLimitWindow fails { InstrumentError } {
+    if !std.f64.is_finite(min_mm) || !std.f64.is_finite(max_mm) || !(min_mm < max_mm) {
+        fail InstrumentError.InvalidLvdtLimits
+    }
+    LvdtLimitWindow {
+        min_mm: min_mm
+        max_mm: max_mm
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LvdtLimitProximity {
+    Unknown
+    Safe
+    Approaching
+    Exceeded
+}
+
+pub fn LvdtLimitProximity.label(proximity: LvdtLimitProximity) -> str {
+    match proximity {
+        LvdtLimitProximity.Unknown => "Uncalibrated"
+        LvdtLimitProximity.Safe => "Within soft limits"
+        LvdtLimitProximity.Approaching => "Approaching soft limit"
+        LvdtLimitProximity.Exceeded => "Soft limit exceeded"
+    }
+}
+
+pub fn LvdtLimitProximity.blocks_arm(proximity: LvdtLimitProximity) -> bool {
+    match proximity {
+        LvdtLimitProximity.Unknown | LvdtLimitProximity.Exceeded => true
+        LvdtLimitProximity.Safe | LvdtLimitProximity.Approaching => false
+    }
+}
+
+pub fn LvdtLimitProximity.requires_disarm(proximity: LvdtLimitProximity) -> bool {
+    match proximity {
+        LvdtLimitProximity.Exceeded => true
+        LvdtLimitProximity.Unknown
+        | LvdtLimitProximity.Safe
+        | LvdtLimitProximity.Approaching => false
+    }
+}
+
+pub fn classify_lvdt_position(
+    position_mm: f64,
+    window: LvdtLimitWindow,
+) -> LvdtLimitProximity {
+    if !std.f64.is_finite(position_mm)
+        || !std.f64.is_finite(window.min_mm)
+        || !std.f64.is_finite(window.max_mm)
+        || !(window.min_mm < window.max_mm)
+    {
+        return LvdtLimitProximity.Unknown
+    }
+    let lower_margin: f64 = position_mm - window.min_mm
+    let upper_margin: f64 = window.max_mm - position_mm
+    let margin: f64 = if lower_margin < upper_margin { lower_margin } else { upper_margin }
+    if margin <= 0.0 {
+        return LvdtLimitProximity.Exceeded
+    }
+    let span: f64 = window.max_mm - window.min_mm
+    if margin <= span * INSTRUMENT_LVDT_APPROACH_MARGIN_FRACTION {
+        LvdtLimitProximity.Approaching
+    } else {
+        LvdtLimitProximity.Safe
+    }
+}
+
+pub fn classify_lvdt_voltage(
+    sample: LvdtVoltageSample,
+    calibration: LvdtCalibration,
+    window: LvdtLimitWindow,
+) -> LvdtLimitProximity {
+    match sample {
+        LvdtVoltageSample.Measured { mean_voltage_v, .. } => {
+            let position = instrument_lvdt_position_mm(mean_voltage_v, calibration)
+            match position {
+                .Some(position_mm) => classify_lvdt_position(position_mm, window)
+                .None => LvdtLimitProximity.Unknown
+            }
+        }
+        LvdtVoltageSample.Unknown => LvdtLimitProximity.Unknown
+        LvdtVoltageSample.Unavailable { .. } => LvdtLimitProximity.Unknown
+    }
+}
