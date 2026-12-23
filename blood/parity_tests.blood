@@ -1,0 +1,788 @@
+namespace prophesee_capture
+
+priv fn parity_identity(move msg: InteractiveMsg) -> InteractiveMsg {
+    msg
+}
+
+priv fn parity_consume(move effect: InteractiveEffect) {
+    match effect {
+        InteractiveEffect.None => {}
+        InteractiveEffect.Command(_) => {}
+        InteractiveEffect.Blocked(_) => {}
+    }
+}
+
+priv fn parity_on(mut s: InteractiveState, move msg: InteractiveMsg, move cmds: ui.Cmds<InteractiveMsg>) -> ui.Cmds<InteractiveMsg> {
+    parity_consume(s.apply(move msg))
+    cmds
+}
+
+priv fn parity_settings_draw(s: InteractiveState, mut v: ui.View<InteractiveMsg>) {
+    draw_settings_interactive(mut v, s, ui.Theme.dark(), 14.0, false, parity_identity)
+}
+
+priv fn parity_camera_draw(s: InteractiveState, mut v: ui.View<InteractiveMsg>) {
+    draw_camera_controls_interactive(mut v, s, ui.Theme.dark(), 14.0, false, parity_identity)
+}
+
+priv fn parity_replay_draw(s: InteractiveState, mut v: ui.View<InteractiveMsg>) {
+    draw_replay_interactive(mut v, s, ui.Theme.dark(), 14.0, false, parity_identity)
+}
+
+priv fn parity_context_draw(s: InteractiveState, mut v: ui.View<InteractiveMsg>) {
+    draw_recording_context_interactive(mut v, s, ui.Theme.dark(), 14.0, false, parity_identity)
+}
+
+priv fn parity_context_stacked_draw(s: InteractiveState, mut v: ui.View<InteractiveMsg>) {
+    draw_recording_context_interactive(mut v, s, ui.Theme.dark(), 14.0, true, parity_identity)
+}
+
+priv fn parity_provenance_draw(s: InteractiveState, mut v: ui.View<InteractiveMsg>) {
+    draw_provenance_interactive(mut v, s, ui.Theme.dark(), 14.0, false, parity_identity)
+}
+
+priv fn parity_about_draw(s: InteractiveState, mut v: ui.View<InteractiveMsg>) {
+    draw_about_interactive(mut v, s, ui.Theme.dark(), 14.0, false, parity_identity)
+}
+
+priv fn parity_replay_command(effect: InteractiveEffect) -> Option<InteractiveReplayCommand> {
+    match effect {
+        InteractiveEffect.Command(InteractiveCommand.Replay(command)) => .Some(command)
+        _ => .None
+    }
+}
+
+priv fn parity_dispatch_replay(
+    mut s: InteractiveState,
+    mut runtime: Runtime,
+    move msg: InteractiveReplayMsg,
+) -> Result<(), RuntimeError> {
+    let effect = s.apply(InteractiveMsg.Replay(move msg))
+    match parity_replay_command(effect) {
+        .Some(command) => s.apply_replay_command(mut runtime, command)
+        .None => .Err(RuntimeError.ReplayNotReady)
+    }
+}
+
+test "settings edits stay transactional and persist through typed commands" {
+    let s = InteractiveState {}
+    assert s.settings.status is .Clean
+    assert s.settings.draft.startup_source is .Unknown
+    assert s.settings.draft.voice_commands is .Unknown
+
+    match s.apply(InteractiveMsg.Settings(InteractiveSettingsMsg.SetStartupSource(InteractiveStartupSource.Replay))) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    assert s.settings.draft.startup_source is .Replay
+    assert s.settings.accepted.startup_source is .Unknown
+    assert s.settings.status is .Dirty
+
+    match s.apply(InteractiveMsg.Settings(InteractiveSettingsMsg.SetVoiceCommands(true))) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    assert s.settings.draft.voice_commands is .On
+    assert s.settings.status is .Dirty
+
+    let applying = match s.apply(InteractiveMsg.Settings(InteractiveSettingsMsg.ApplyScope(InteractiveSettingsScope.Startup))) {
+        InteractiveEffect.Command(InteractiveCommand.PersistSettings { scope, values }) => {
+            assert scope is .Startup
+            assert values.startup_source is .Replay
+            assert values.voice_commands is .On
+            true
+        }
+        _ => false
+    }
+    assert applying
+    match s.settings.status {
+        InteractiveSettingsStatus.Applying { scope } => assert scope is .Startup
+        _ => assert false
+    }
+    assert s.settings.accepted.startup_source is .Unknown
+    assert s.settings.accepted.voice_commands is .Unknown
+
+    let confirmed = InteractiveSettingsValues {
+        startup_source: InteractiveStartupSource.Replay
+        voice_commands: InteractiveToggle.On
+        destination: InteractiveDirectorySetting.Configured { path: "~/Movies/Trial" }
+    }
+    match s.apply(InteractiveMsg.Settings(InteractiveSettingsMsg.Confirmed { values: confirmed })) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    assert s.settings.status is .Clean
+    assert s.settings.accepted.startup_source is .Replay
+    assert s.settings.accepted.voice_commands is .On
+    assert s.settings.draft.startup_source is .Replay
+    assert s.settings.draft.voice_commands is .On
+
+    let rejected = InteractiveSettingsValues {
+        startup_source: InteractiveStartupSource.Synthetic
+        destination: InteractiveDirectorySetting.Configured { path: "~/Movies/Trial" }
+    }
+    match s.apply(InteractiveMsg.Settings(InteractiveSettingsMsg.Confirmed { values: rejected })) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    assert s.settings.accepted.startup_source is .Synthetic
+    match s.apply(InteractiveMsg.Settings(InteractiveSettingsMsg.SetStartupSource(InteractiveStartupSource.Camera))) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    match s.apply(InteractiveMsg.Settings(InteractiveSettingsMsg.ApplyScope(InteractiveSettingsScope.Startup))) {
+        InteractiveEffect.Command(InteractiveCommand.PersistSettings { .. }) => {}
+        _ => assert false
+    }
+    match s.apply(InteractiveMsg.Settings(InteractiveSettingsMsg.Rejected { reason: InteractiveSettingsReason.PersistenceFailed })) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    match s.settings.status {
+        InteractiveSettingsStatus.Failed { reason } => assert reason is .PersistenceFailed
+        _ => assert false
+    }
+    assert s.settings.accepted.startup_source is .Synthetic
+    assert s.settings.draft.startup_source is .Camera
+
+    match s.apply(InteractiveMsg.Settings(InteractiveSettingsMsg.Revert)) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    assert s.settings.status is .Clean
+    assert s.settings.draft.startup_source is .Synthetic
+
+    match s.apply(InteractiveMsg.Settings(InteractiveSettingsMsg.CopyDestination)) {
+        InteractiveEffect.Command(InteractiveCommand.CopyText { text }) => assert text == "~/Movies/Trial"
+        _ => assert false
+    }
+
+    let invalid = InteractiveState {}
+    match invalid.apply(InteractiveMsg.Settings(InteractiveSettingsMsg.SetDestination(InteractiveDirectorySetting.Configured { path: "   " }))) {
+        InteractiveEffect.Blocked(InteractiveBlocked.Settings(reason)) => assert reason is .ValidationFailed
+        _ => assert false
+    }
+    match invalid.settings.status {
+        InteractiveSettingsStatus.Failed { reason } => assert reason is .ValidationFailed
+        _ => assert false
+    }
+    assert invalid.settings.draft.destination.label() == "Unknown"
+    match invalid.apply(InteractiveMsg.Settings(InteractiveSettingsMsg.CopyDestination)) {
+        InteractiveEffect.Blocked(InteractiveBlocked.Settings(reason)) => assert reason is .DestinationUnknown
+        _ => assert false
+    }
+    match invalid.apply(InteractiveMsg.Settings(InteractiveSettingsMsg.SetNeedleLimits(InteractiveNeedleLimits.Limited { lower_um: 25i64, upper_um: 5i64 }))) {
+        InteractiveEffect.Blocked(InteractiveBlocked.Settings(reason)) => assert reason is .ValidationFailed
+        _ => assert false
+    }
+    match invalid.apply(InteractiveMsg.Settings(InteractiveSettingsMsg.SetNeedleLimits(InteractiveNeedleLimits.Limited { lower_um: 5i64, upper_um: 25i64 }))) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    assert invalid.settings.draft.needle_limits.label() == "5 µm to 25 µm"
+
+    let clean = InteractiveState {}
+    match clean.apply(InteractiveMsg.Settings(InteractiveSettingsMsg.ApplyScope(InteractiveSettingsScope.All))) {
+        InteractiveEffect.Blocked(InteractiveBlocked.Settings(reason)) => assert reason is .NotDirty
+        _ => assert false
+    }
+}
+
+test "semantic colors meet WCAG contrast and control geometry uses rem tokens" {
+    let dark = ui.Theme.dark()
+    assert interactive_contrast_ratio(dark.text, dark.surface) >= 4.5f64
+    assert interactive_contrast_ratio(dark.muted, dark.surface) >= 4.5f64
+    assert interactive_contrast_ratio(dark.muted, dark.bg) >= 4.5f64
+    assert interactive_contrast_ratio(interactive_border_color(dark), dark.surface) >= 3.0f64
+    assert interactive_contrast_ratio(interactive_border_color(dark), dark.bg) >= 3.0f64
+    assert interactive_contrast_ratio(interactive_brand_accent(dark), dark.surface) >= 3.0f64
+    assert interactive_contrast_ratio(dark.text, ui.Color.over_srgb(dark.surface, interactive_brand_accent(dark), INTERACTIVE_SELECTED_ALPHA)) >= 4.5f64
+    assert interactive_contrast_ratio(interactive_warning_color(dark), dark.surface) >= 4.5f64
+    assert interactive_contrast_ratio(interactive_danger_color(dark), dark.surface) >= 4.5f64
+    assert interactive_contrast_ratio(interactive_ok_color(dark), dark.surface) >= 4.5f64
+
+    let light = ui.Theme.light()
+    assert interactive_contrast_ratio(light.text, light.surface) >= 4.5f64
+    assert interactive_contrast_ratio(light.muted, light.surface) >= 4.5f64
+    assert interactive_contrast_ratio(light.muted, light.bg) >= 4.5f64
+    assert interactive_contrast_ratio(interactive_border_color(light), light.surface) >= 3.0f64
+    assert interactive_contrast_ratio(interactive_border_color(light), light.bg) >= 3.0f64
+    assert interactive_contrast_ratio(interactive_brand_accent(light), light.surface) >= 3.0f64
+    assert interactive_contrast_ratio(light.text, ui.Color.over_srgb(light.surface, interactive_brand_accent(light), INTERACTIVE_SELECTED_ALPHA)) >= 4.5f64
+    assert interactive_contrast_ratio(interactive_warning_color(light), light.surface) >= 4.5f64
+    assert interactive_contrast_ratio(interactive_danger_color(light), light.surface) >= 4.5f64
+    assert interactive_contrast_ratio(interactive_ok_color(light), light.surface) >= 4.5f64
+
+    assert interactive_control_height_pts(14.0) == 28.0f32
+    assert interactive_control_height_pts(16.0) == 32.0f32
+    assert interactive_control_height_pts(14.0) >= 24.0f32
+    assert interactive_field_height_pts(14.0) == 31.5f32
+    assert interactive_pane_pad_pts(14.0) == 8.75f32
+    assert interactive_is_light(light)
+    assert !interactive_is_light(dark)
+}
+
+test "settings pane renders heading roles focus rings selected switches and keyboard activation" {
+    let app = InteractiveState {}
+    let w = ui.Scene.open<InteractiveMsg>(1024u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(app, mut sh, text, parity_settings_draw)
+
+    let settings = ui.key("settings-surface")
+    assert w.rect_of(settings) is .Some(_)
+    let heading = settings.child("settings-header").child("title").child("title-text")
+    let .Some(heading_sem) = w.a11y.node(heading) else { assert false; return }
+    assert heading_sem.role is ui.engine.Role.Heading
+    assert heading_sem.label_len > 0u32
+
+    let toggle = settings.child("settings-scroll").child("settings-recordings").child("settings-voice-commands-toggle")
+    let .Some(toggle_rect) = w.rect_of(toggle) else { assert false; return }
+    assert toggle_rect.h >= 24.0f32
+    assert toggle_rect.h == 28.0f32
+    let .Some(toggle_sem) = w.a11y.node(toggle) else { assert false; return }
+    assert toggle_sem.role is ui.engine.Role.Switch
+    assert (toggle_sem.flags & ui.CHECKED) == 0u8
+
+    w.input_with(mut app, ui.Input.Focus { id: toggle }, parity_settings_draw, parity_on)
+    let _ = w.step_with(app, mut sh, text, parity_settings_draw)
+    assert w.focused() == toggle
+    assert w.focus_visible()
+    let .Some(toggle_ix) = w.slab.shown.find(toggle) else { assert false; return }
+    assert w.slab.shown.focus_anchor.to_u64() == toggle_ix
+
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Enter }, parity_settings_draw, parity_on)
+    let _ = w.step_with(app, mut sh, text, parity_settings_draw)
+    assert app.settings.draft.voice_commands is .On
+    assert app.settings.status is .Dirty
+
+    w.input_with(mut app, ui.Input.Activate { id: toggle }, parity_settings_draw, parity_on)
+    let _ = w.step_with(app, mut sh, text, parity_settings_draw)
+    assert app.settings.draft.voice_commands is .Off
+}
+
+test "camera controls fail closed with disabled targets and truthful unknown readbacks" {
+    let app = InteractiveState {}
+    assert app.adapter is .Unwired
+    let w = ui.Scene.open<InteractiveMsg>(1024u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(app, mut sh, text, parity_camera_draw)
+
+    let surface = ui.key("device-controls-surface")
+    let apply = surface.child("device-controls-header").child("device-controls-actions").child("device-apply")
+    let .Some(apply_sem) = w.a11y.node(apply) else { assert false; return }
+    assert (apply_sem.flags & ui.DISABLED) != 0u8
+    assert apply_sem.value_len > 0u32
+    let spoken = w.a11y.speak(apply)
+    assert spoken.contains("native supervisor adapter is not wired")
+    assert w.a11y.node(surface.child("device-controls-scroll").child("device-live").child("device-camera-state").child("value")) is .Some(_)
+    let camera_value = surface.child("device-controls-scroll").child("device-live").child("device-camera-state").child("value")
+    let .Some(camera_sem) = w.a11y.node(camera_value) else { assert false; return }
+    assert camera_sem.label_len > 0u32
+
+    w.input_with(mut app, ui.Input.Activate { id: apply }, parity_camera_draw, parity_on)
+    assert app.hardware.action is .Idle
+    assert app.hardware.camera_state is .Unknown
+
+    match app.apply(InteractiveMsg.Hardware(InteractiveHardwareMsg.Request(InteractiveHardwareRequest.RestoreBenchDisplays))) {
+        InteractiveEffect.Blocked(InteractiveBlocked.Hardware(reason)) => assert reason is .SupervisorUnavailable
+        _ => assert false
+    }
+    match app.hardware.action {
+        InteractiveHardwareAction.Blocked { reason } => assert reason is .SupervisorUnavailable
+        _ => assert false
+    }
+    app.adapter = InteractiveAdapter.Ready
+    match app.apply(InteractiveMsg.Hardware(InteractiveHardwareMsg.Request(InteractiveHardwareRequest.ReconnectCamera))) {
+        InteractiveEffect.Command(InteractiveCommand.HardwareRequest(request)) => assert request is .ReconnectCamera
+        _ => assert false
+    }
+    match app.hardware.action {
+        InteractiveHardwareAction.Requested { request } => assert request is .ReconnectCamera
+        _ => assert false
+    }
+    match app.apply(InteractiveMsg.Hardware(InteractiveHardwareMsg.Confirmed { request: InteractiveHardwareRequest.ReconnectCamera })) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    match app.hardware.action {
+        InteractiveHardwareAction.Confirmed { request } => assert request is .ReconnectCamera
+        _ => assert false
+    }
+    match app.apply(InteractiveMsg.Hardware(InteractiveHardwareMsg.Request(InteractiveHardwareRequest.ApplyCameraSettings))) {
+        InteractiveEffect.Blocked(InteractiveBlocked.Hardware(reason)) => assert reason is .CameraUnknown
+        _ => assert false
+    }
+    app.hardware.camera_state = HardwareState.Ready
+    match app.apply(InteractiveMsg.Hardware(InteractiveHardwareMsg.Request(InteractiveHardwareRequest.ApplyCameraSettings))) {
+        InteractiveEffect.Command(InteractiveCommand.HardwareRequest(request)) => assert request is .ApplyCameraSettings
+        _ => assert false
+    }
+}
+
+test "recording context declarations validate and update the pure supervisor runtime" {
+    let s = InteractiveState {}
+    assert s.recording_context.draft.intent is .Unknown
+    assert s.recording_context.status is .Clean
+
+    match s.apply(InteractiveMsg.RecordingContext(InteractiveContextMsg.Save)) {
+        InteractiveEffect.Blocked(InteractiveBlocked.RecordingContext(reason)) => assert reason is .IntentUnknown
+        _ => assert false
+    }
+    match s.recording_context.status {
+        InteractiveContextStatus.Rejected { reason } => assert reason is .IntentUnknown
+        _ => assert false
+    }
+
+    match s.apply(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetIntent(RecordingIntent.ResearchDeclared))) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    match s.apply(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetLoading(RecordingLoadingMode.Pressure))) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    match s.apply(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetCalibration(RecordingCalibrationStatus.OperatorDeclaredCalibrated))) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    match s.apply(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetNotes("operator note"))) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    assert s.recording_context.draft.intent is .ResearchDeclared
+    assert s.recording_context.draft.loading is .Pressure
+    assert s.recording_context.draft.calibration is .OperatorDeclaredCalibrated
+    assert s.recording_context.status is .Dirty
+
+    let declaration = match s.apply(InteractiveMsg.RecordingContext(InteractiveContextMsg.Save)) {
+        InteractiveEffect.Command(InteractiveCommand.UpdateRecordingDeclaration { declaration }) => {
+            assert declaration.intent is .ResearchDeclared
+            assert declaration.loading is .Pressure
+            assert declaration.calibration is .OperatorDeclaredCalibrated
+            declaration
+        }
+        _ => { assert false; return }
+    }
+    assert s.recording_context.status is .Applying
+    assert s.recording_context.saved.intent is .Unknown
+
+    let runtime = Runtime.new()
+    assert runtime.update_recording_declaration(declaration).is_ok()
+    let applied = runtime.recording.declaration()
+    assert applied.intent is .ResearchDeclared
+    assert applied.loading is .Pressure
+    assert applied.calibration is .OperatorDeclaredCalibrated
+    match s.apply(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetIntent(RecordingIntent.Bench))) {
+        InteractiveEffect.Blocked(InteractiveBlocked.RecordingContext(reason)) => assert reason is .ApplyPending
+        _ => assert false
+    }
+    match s.apply(InteractiveMsg.RecordingContext(InteractiveContextMsg.Confirmed)) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    assert s.recording_context.status is .Confirmed
+    assert s.recording_context.saved.intent is .ResearchDeclared
+    assert s.recording_context.draft.loading is .Pressure
+
+    match s.apply(InteractiveMsg.RecordingContext(InteractiveContextMsg.Revert)) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    assert s.recording_context.status is .Clean
+    match s.apply(InteractiveMsg.RecordingContext(InteractiveContextMsg.Loaded { context: RecordingContext { intent: RecordingIntent.Bench, loading: RecordingLoadingMode.NoContact } })) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    assert s.recording_context.draft.intent is .Bench
+    assert s.recording_context.saved.intent is .Bench
+    assert s.recording_context.draft.loading is .NoContact
+    assert s.recording_context.draft.calibration is .Unknown
+}
+
+test "provenance derives typed summary from MCAP scan and rejects stale data truthfully" {
+    let initial = InteractiveState {}
+    match initial.provenance.status {
+        InteractiveProvenanceStatus.Unavailable { reason } => assert reason is .NoRecordingSelected,
+        _ => assert false,
+    }
+    assert initial.provenance.summary.declared_events.label("events") == "Unknown"
+    assert initial.provenance.summary.geometry.label() == "Unknown"
+    assert interactive_state_summary(initial) == "settings=Clean context=Clean provenance=Unavailable replay=Unloaded"
+
+    let chunks: Vec<McapChunk> = Vec.with_capacity<McapChunk>(1u64)
+    chunks.push(McapChunk {
+        ordinal: 0u64
+        record_offset: 8u64
+        compressed_offset: 0u64
+        compressed_size: 128u64
+        uncompressed_size: 256u64
+        message_start_time: 1_000u64
+        message_end_time: 2_000u64
+        compression: McapCompression.None
+    })
+    let channel_ids: Vec<u16> = Vec.with_capacity<u16>(2u64)
+    channel_ids.push(1u16)
+    channel_ids.push(2u16)
+    let scan = McapScan {
+        source_bytes: 4096u64
+        summary_start: 1024u64
+        summary_stats: SummaryStats {
+            present: true
+            message_count: 7u64
+            schema_count: 2u64
+            channel_count: 2u64
+            chunk_count: 1u64
+        }
+        chunks
+        channel_ids
+        geometry: SensorGeometry { width: 1280u32, height: 720u32 }
+        event_channel_id: 1u16
+        trigger_channel_id: 2u16
+        declared_event_count: .Some(42u64)
+        declared_trigger_count: .Some(3u64)
+        schema_count: 2u64
+        channel_count: 2u64
+    }
+    let summary = interactive_provenance_summary_from_scan("trial.mcap", scan)
+    assert summary.path == "trial.mcap"
+    assert summary.format == "MCAP"
+    assert summary.summary_available is .Present
+    assert summary.source_bytes is .Declared { count: 4096u64 }
+    assert summary.declared_events is .Declared { count: 42u64 }
+    assert summary.declared_triggers is .Declared { count: 3u64 }
+    assert summary.message_count is .Declared { count: 7u64 }
+    assert summary.chunk_count is .Declared { count: 1u64 }
+    assert summary.schema_count is .Declared { count: 2u64 }
+    assert summary.channel_count is .Declared { count: 2u64 }
+    assert summary.geometry is .Known { width: 1280u32, height: 720u32 }
+    assert summary.geometry.label() == "1280×720 px"
+    assert summary.context.intent is .Unknown
+    assert summary.completion is .Unknown
+    assert summary.requested_configuration is .Unknown
+
+    let s = InteractiveState {}
+    match s.apply(InteractiveMsg.Provenance(InteractiveProvenanceMsg.Loaded { summary })) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    assert s.provenance.status is .Loaded
+    assert s.provenance.summary.declared_events.label("events") == "42 events"
+    assert s.provenance.summary.declared_triggers.label("triggers") == "3 triggers"
+    assert interactive_recording_notes_label(s.provenance.summary.context.notes) == "Unknown"
+    assert s.provenance.summary.path == "trial.mcap"
+
+    match s.apply(InteractiveMsg.Provenance(InteractiveProvenanceMsg.Rejected { reason: InteractiveProvenanceReason.InvalidMcap })) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    match s.provenance.status {
+        InteractiveProvenanceStatus.Rejected { reason } => assert reason is .InvalidMcap,
+        _ => assert false,
+    }
+    assert s.provenance.summary.declared_events.label("events") == "Unknown"
+    assert s.provenance.summary.path == ""
+
+    match s.apply(InteractiveMsg.Provenance(InteractiveProvenanceMsg.Clear)) {
+        InteractiveEffect.None => {}
+        _ => assert false
+    }
+    match s.provenance.status {
+        InteractiveProvenanceStatus.Unavailable { reason } => assert reason is .NoRecordingSelected,
+        _ => assert false,
+    }
+}
+
+test "replay controls drive the pure Blood supervisor runtime with typed errors" {
+    let state = InteractiveState {}
+    let runtime = Runtime.new()
+    assert state.replay.transport is .Unloaded
+    match state.apply(InteractiveMsg.Replay(InteractiveReplayMsg.Play)) {
+        InteractiveEffect.Blocked(InteractiveBlocked.Replay(reason)) => assert reason is .TransportNotReady,
+        _ => assert false,
+    }
+    match state.replay.failure {
+        InteractiveReplayFailure.Blocked { reason } => assert reason is .TransportNotReady,
+        _ => assert false,
+    }
+
+    assert parity_dispatch_replay(mut state, mut runtime, InteractiveReplayMsg.Load { generation: 1u64 }).is_ok()
+    assert runtime.replay is .Loading { generation: 1u64 }
+    assert state.replay.transport is .Loading { generation: 1u64 }
+    assert state.replay.pending is .None
+    assert parity_dispatch_replay(mut state, mut runtime, InteractiveReplayMsg.Ready { generation: 1u64 }).is_ok()
+    assert runtime.replay is .Ready { generation: 1u64 }
+    assert state.replay.transport is .Ready { generation: 1u64 }
+    assert interactive_replay_selection_loaded(state.replay.selection)
+    assert !interactive_replay_selection_loaded(ReplaySelection.Empty)
+
+    assert parity_dispatch_replay(mut state, mut runtime, InteractiveReplayMsg.Play).is_ok()
+    assert runtime.replay is .Playing { generation: 1u64 }
+    assert state.replay.transport is .Playing { generation: 1u64 }
+
+    match state.apply(InteractiveMsg.Replay(InteractiveReplayMsg.SetRange { start_sensor_time_us: 20u64, end_sensor_time_us_exclusive: 20u64 })) {
+        InteractiveEffect.Blocked(InteractiveBlocked.Replay(reason)) => assert reason is .InvalidRange,
+        _ => assert false,
+    }
+    assert parity_dispatch_replay(mut state, mut runtime, InteractiveReplayMsg.SetRange { start_sensor_time_us: 10u64, end_sensor_time_us_exclusive: 20u64 }).is_ok()
+    match runtime.replay_selection {
+        ReplaySelection.Loaded { range, looping, .. } => {
+            assert looping is .Off
+            match range {
+                ReplayRangeSelection.Selected { range: selected } => {
+                    assert selected.start_sensor_time_us == 10u64
+                    assert selected.end_sensor_time_us_exclusive == 20u64
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    assert state.replay.selection == runtime.replay_selection
+
+    assert parity_dispatch_replay(mut state, mut runtime, InteractiveReplayMsg.ToggleLoop).is_ok()
+    assert interactive_replay_looping(runtime.replay_selection)
+    assert interactive_replay_looping(state.replay.selection)
+
+    match state.apply(InteractiveMsg.Replay(InteractiveReplayMsg.SeekTo { sensor_time_us: 25u64 })) {
+        InteractiveEffect.Blocked(InteractiveBlocked.Replay(reason)) => assert reason is .TargetOutsideSelection,
+        _ => assert false,
+    }
+    assert runtime.replay is .Playing { generation: 1u64 }
+    assert parity_dispatch_replay(mut state, mut runtime, InteractiveReplayMsg.SeekTo { sensor_time_us: 15u64 }).is_ok()
+    match runtime.replay {
+        ReplayTransportLifecycle.Seeking { target_sensor_time_us, resume_to, .. } => {
+            assert target_sensor_time_us == 15u64
+            assert resume_to is .Playing
+        }
+        _ => assert false,
+    }
+    assert parity_dispatch_replay(mut state, mut runtime, InteractiveReplayMsg.CompleteSeek).is_ok()
+    assert runtime.replay is .Playing { generation: 1u64 }
+
+    assert parity_dispatch_replay(mut state, mut runtime, InteractiveReplayMsg.ClearRange).is_ok()
+    assert !interactive_replay_has_range(runtime.replay_selection)
+    assert interactive_replay_looping(runtime.replay_selection)
+    match state.apply(InteractiveMsg.Replay(InteractiveReplayMsg.ClearRange)) {
+        InteractiveEffect.Blocked(InteractiveBlocked.Replay(reason)) => assert reason is .NoRangeSelected,
+        _ => assert false,
+    }
+
+    assert parity_dispatch_replay(mut state, mut runtime, InteractiveReplayMsg.Pause).is_ok()
+    assert runtime.replay is .Paused { generation: 1u64 }
+    assert state.replay.transport is .Paused { generation: 1u64 }
+    match state.apply(InteractiveMsg.Replay(InteractiveReplayMsg.Pause)) {
+        InteractiveEffect.Blocked(InteractiveBlocked.Replay(reason)) => assert reason is .NotPlaying,
+        _ => assert false,
+    }
+
+    match state.apply(InteractiveMsg.Replay(InteractiveReplayMsg.SetInAt { sensor_time_us: 100u64 })) {
+        InteractiveEffect.None => {}
+        _ => assert false,
+    }
+    assert state.replay.range_in is .At { sensor_time_us: 100u64 }
+    let mark_effect = state.apply(InteractiveMsg.Replay(InteractiveReplayMsg.SetOutAt { sensor_time_us: 200u64 }))
+    let mark_command = match parity_replay_command(mark_effect) {
+        .Some(command) => command,
+        .None => { assert false; return }
+    }
+    assert state.apply_replay_command(mut runtime, mark_command).is_ok()
+    match runtime.replay_selection {
+        ReplaySelection.Loaded { range, .. } => match range {
+            ReplayRangeSelection.Selected { range: selected } => {
+                assert selected.start_sensor_time_us == 100u64
+                assert selected.end_sensor_time_us_exclusive == 200u64
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    assert state.replay.range_in is .Unknown
+    assert state.replay.range_out is .Unknown
+
+    assert parity_dispatch_replay(mut state, mut runtime, InteractiveReplayMsg.SeekTo { sensor_time_us: 150u64 }).is_ok()
+    assert parity_dispatch_replay(mut state, mut runtime, InteractiveReplayMsg.CompleteSeek).is_ok()
+    assert runtime.replay is .Paused { generation: 1u64 }
+
+    assert parity_dispatch_replay(mut state, mut runtime, InteractiveReplayMsg.Unload).is_ok()
+    assert runtime.replay is .Unloaded
+    assert runtime.replay_selection is .Empty
+    assert state.replay.transport is .Unloaded
+    assert state.replay.selection is .Empty
+    match state.apply(InteractiveMsg.Replay(InteractiveReplayMsg.Unload)) {
+        InteractiveEffect.Blocked(InteractiveBlocked.Replay(reason)) => assert reason is .AlreadyUnloaded,
+        _ => assert false,
+    }
+
+    let core = Runtime.new()
+    let invalid = interactive_apply_replay_command(mut core, InteractiveReplayCommand.Pause)
+    match invalid {
+        .Err(error) => match error {
+            RuntimeError.InvalidReplayTransition { action, .. } => assert action is .Pause,
+            _ => assert false,
+        },
+        .Ok(_) => assert false,
+    }
+    let stale = interactive_apply_replay_command(mut core, InteractiveReplayCommand.Ready { generation: 1u64 })
+    match stale {
+        .Err(error) => match error {
+            RuntimeError.InvalidReplayTransition { action, .. } => assert action is .Ready,
+            _ => assert false,
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "interactive replay pane renders selected tabs and disabled transport controls" {
+    let app = InteractiveState {}
+    let w = ui.Scene.open<InteractiveMsg>(1024u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(app, mut sh, text, parity_replay_draw)
+
+    let surface = ui.key("replay-surface")
+    let tabs = surface.child("replay-header").child("replay-tabs")
+    let controls_tab = tabs.child("replay-tab-controls")
+    let timeline_tab = tabs.child("replay-tab-timeline")
+    let .Some(control_sem) = w.a11y.node(controls_tab) else { assert false; return }
+    assert (control_sem.flags & ui.SELECTABLE) != 0u8
+    assert (control_sem.flags & ui.SELECTED) != 0u8
+    let .Some(timeline_sem) = w.a11y.node(timeline_tab) else { assert false; return }
+    assert (timeline_sem.flags & ui.SELECTABLE) != 0u8
+    assert (timeline_sem.flags & ui.SELECTED) == 0u8
+
+    let play = surface.child("replay-content").child("replay-controls-pane").child("replay-controls-actions").child("replay-play")
+    let .Some(play_sem) = w.a11y.node(play) else { assert false; return }
+    assert (play_sem.flags & ui.DISABLED) != 0u8
+
+    w.input_with(mut app, ui.Input.Activate { id: timeline_tab }, parity_replay_draw, parity_on)
+    assert app.replay.section is .Timeline
+    let _ = w.step_with(app, mut sh, text, parity_replay_draw)
+    assert w.rect_of(surface.child("replay-content").child("replay-timeline-pane")) is .Some(_)
+
+    w.input_with(mut app, ui.Input.Activate { id: tabs.child("replay-tab-piezo") }, parity_replay_draw, parity_on)
+    assert app.replay.section is .Piezo
+    let _ = w.step_with(app, mut sh, text, parity_replay_draw)
+    let clear = surface.child("replay-content").child("replay-piezo-pane").child("replay-piezo-clear")
+    let .Some(clear_sem) = w.a11y.node(clear) else { assert false; return }
+    assert (clear_sem.flags & ui.DISABLED) != 0u8
+    match app.apply(InteractiveMsg.Replay(InteractiveReplayMsg.ClearPiezoSelection)) {
+        InteractiveEffect.Blocked(InteractiveBlocked.NoPiezoSelection) => {}
+        _ => assert false,
+    }
+    match app.apply(InteractiveMsg.Replay(InteractiveReplayMsg.SyncPiezoSelection { summary: "slice 10–20 ms" })) {
+        InteractiveEffect.None => {}
+        _ => assert false,
+    }
+    match app.apply(InteractiveMsg.Replay(InteractiveReplayMsg.ClearPiezoSelection)) {
+        InteractiveEffect.None => {}
+        _ => assert false,
+    }
+    assert app.replay.piezo_selection is .Empty
+}
+
+test "context provenance about and pane geometry render truthful unknown metadata" {
+    let app = InteractiveState {}
+    let w = ui.Scene.open<InteractiveMsg>(1024u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(app, mut sh, text, parity_context_draw)
+    let context_surface = ui.key("recording-context-surface")
+    assert w.rect_of(context_surface) is .Some(_)
+    let intent_heading = context_surface.child("recording-context-scroll").child("context-declarations").child("heading").child("title-text")
+    let .Some(intent_sem) = w.a11y.node(intent_heading) else { assert false; return }
+    assert intent_sem.role is ui.engine.Role.Heading
+    let intent_value = context_surface.child("recording-context-scroll").child("context-declarations").child("context-intent").child("value")
+    assert w.a11y.speak(intent_value).contains("Unknown")
+
+    let w2 = ui.Scene.open<InteractiveMsg>(1024u64, 1100.0, 800.0)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_with(app, mut sh2, text, parity_provenance_draw)
+    assert w2.rect_of(ui.key("provenance-surface").child("provenance-scroll").child("provenance-file")) is .Some(_)
+    let path = ui.key("provenance-surface").child("provenance-scroll").child("provenance-file").child("provenance-path").child("value")
+    let .Some(path_sem) = w2.a11y.node(path) else { assert false; return }
+    assert path_sem.label_len > 0u32
+    assert w2.a11y.speak(path).contains("Unknown")
+
+    let w3 = ui.Scene.open<InteractiveMsg>(1024u64, 900.0, 700.0)
+    let sh3 = ui.FakeShell {}
+    let _ = w3.step_with(app, mut sh3, text, parity_about_draw)
+    let about_surface = ui.key("about-surface")
+    assert w3.rect_of(about_surface) is .Some(_)
+    let credits = ui.key("about-surface").child("about-scroll").child("about-credits")
+    assert w3.rect_of(credits.child("about-credit-blood")) is .Some(_)
+    assert w3.rect_of(credits.child("about-credit-pkg-ui")) is .Some(_)
+    assert w3.rect_of(credits.child("about-credit-rune")) is .None
+    let version = ui.key("about-surface").child("about-scroll").child("about-application").child("about-version").child("value")
+    assert w3.a11y.speak(version).contains("Unknown")
+    assert app.version.label() == "Unknown"
+    assert app.platform.label() == "Unknown"
+
+    app.version = InteractiveTruth.Known { text: "0.1.0" }
+    app.platform = InteractiveTruth.Known { text: "macOS 27.3 arm64" }
+    assert app.version.label() == "0.1.0"
+    assert app.platform.label() == "macOS 27.3 arm64"
+
+    let credits_data = interactive_about_credits()
+    assert credits_data.len() == 6u64
+    for entry in credits_data {
+        let (name, license) = entry
+        if name == "Blood" {
+            assert license.contains("MIT")
+        }
+        if name == "Blood pkg/ui" {
+            assert license.contains("MIT")
+        }
+        if name.contains("Rune") || license.contains("Rune") {
+            assert false
+        }
+    }
+
+    let stacked_context = ui.Scene.open<InteractiveMsg>(1024u64, 900.0, 700.0)
+    let sh4 = ui.FakeShell {}
+    let _ = stacked_context.step_with(app, mut sh4, text, parity_context_stacked_draw)
+    let .Some(context_scroll) = stacked_context.rect_of(ui.key("recording-context-surface").child("recording-context-scroll")) else { assert false; return }
+    let .Some(context_section) = stacked_context.rect_of(ui.key("recording-context-surface").child("recording-context-scroll").child("context-declarations")) else { assert false; return }
+    assert context_section.y >= context_scroll.y
+    assert context_section.h > 0.0f32
+    assert context_section.w > 0.0f32
+
+    let wavegen_unknown = interactive_wavegen_output_caption(WavegenOutputState.Unknown)
+    assert wavegen_unknown.contains("Unknown")
+    assert wavegen_unknown.contains("verify amplifier physically")
+    assert !wavegen_unknown.contains("OFF")
+    let wavegen_on = interactive_wavegen_output_caption(WavegenOutputState.ConfirmedOn)
+    assert wavegen_on.contains("ON")
+    assert wavegen_on.contains("energized")
+    assert interactive_wavegen_output_caption(WavegenOutputState.ConfirmedOff) == "Wavegen output: OFF"
+    std.test.expect(interactive_state_summary(app), "settings=Clean context=Clean provenance=Unavailable replay=Unloaded")
+}
+
+test "pane inactive hardware and replay controls never fabricate values" {
+    let state = InteractiveState {}
+    assert state.bridge_state is .Unavailable
+    assert state.hardware.camera_state is .Unknown
+    assert state.hardware.write_access is .Unavailable
+    assert state.wavegen_output is .Unknown
+    assert state.piezo_state is .Unknown
+    assert state.wavegen_state is .Unknown
+    assert state.scope_state is .Unknown
+    assert state.recording_phase is .Idle
+    assert state.replay.transport is .Unloaded
+    match state.apply(InteractiveMsg.Hardware(InteractiveHardwareMsg.Request(InteractiveHardwareRequest.CalibrateNeedle))) {
+        InteractiveEffect.Blocked(InteractiveBlocked.Hardware(reason)) => assert reason is .SupervisorUnavailable,
+        _ => assert false,
+    }
+    match state.apply(InteractiveMsg.Hardware(InteractiveHardwareMsg.Request(InteractiveHardwareRequest.ApplyHotPixelMask))) {
+        InteractiveEffect.Blocked(InteractiveBlocked.Hardware(reason)) => assert reason is .SupervisorUnavailable,
+        _ => assert false,
+    }
+    state.adapter = InteractiveAdapter.Ready
+    match state.apply(InteractiveMsg.Hardware(InteractiveHardwareMsg.Request(InteractiveHardwareRequest.CalibrateNeedle))) {
+        InteractiveEffect.Command(InteractiveCommand.HardwareRequest(request)) => assert request is .CalibrateNeedle,
+        _ => assert false,
+    }
+    assert state.settings.status is .Clean
+    assert interactive_recording_notes_label(state.recording_context.draft.notes) == "Unknown"
+}
