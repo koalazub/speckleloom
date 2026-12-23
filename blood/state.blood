@@ -29,7 +29,6 @@ pub enum ReplaySection { Controls, Timeline, Needle, Piezo }
 @derive(Copy, Eq, Show)
 pub enum ReplayDataState { Unavailable, Empty }
 
-@derive(Copy, Eq)
 pub enum Msg {
     ToggleTheme
     ToggleFocusView
@@ -43,6 +42,12 @@ pub enum Msg {
     WavegenOutputReported(WavegenDisplayState)
     SelectSurface(ShellSurface)
     SelectReplaySection(ReplaySection)
+    RequestQuit
+    RequestClose
+    SetupBench(SetupBenchMsg)
+    Interactive(InteractiveMsg)
+    ReplayUi(ReplayUiMsg)
+    Command(prophesee_capture.commands.CommandMessage)
 }
 
 pub struct AppState {
@@ -75,6 +80,13 @@ pub struct AppState {
     pub scope_state: HardwareState = HardwareState.Unknown
     pub notice: str = "This action requires the live hardware supervisor; no hardware action was taken."
     pub show_notice: bool = false
+    pub commands: prophesee_capture.commands.CommandsState = prophesee_capture.commands.CommandsState {}
+    pub settings: Settings = Settings.default()
+    pub shortcuts: prophesee_capture.commands.CommandShortcuts = prophesee_capture.commands.CommandShortcuts.new()
+    pub setup_bench: SetupBenchState = SetupBenchState {}
+    pub interactive: InteractiveState = InteractiveState {}
+    pub replay_ui: ReplayUiModel = ReplayUiModel {}
+    pub runtime: Runtime = Runtime.new()
 }
 
 pub fn ShellSurface.label(surface: ShellSurface) -> str {
@@ -173,6 +185,51 @@ pub fn WavegenDisplayState.requires_physical_verification(state: WavegenDisplayS
     }
 }
 
+pub fn WavegenDisplayState.to_safety(state: WavegenDisplayState) -> prophesee_capture.safety.WavegenOutputState {
+    match state {
+        WavegenDisplayState.Unknown => prophesee_capture.safety.WavegenOutputState.Unknown
+        WavegenDisplayState.ConfirmedOff => prophesee_capture.safety.WavegenOutputState.ConfirmedOff
+        WavegenDisplayState.ConfirmedOn => prophesee_capture.safety.WavegenOutputState.ConfirmedOn
+        WavegenDisplayState.DisarmPending => prophesee_capture.safety.WavegenOutputState.DisarmPending {
+            generation: 0u64
+            trigger: prophesee_capture.safety.DisarmTrigger.ManualDisarm
+        }
+        WavegenDisplayState.Faulted => prophesee_capture.safety.WavegenOutputState.Faulted {
+            cause: prophesee_capture.safety.DisarmFault.LinkUnavailable
+        }
+    }
+}
+
+pub fn wavegen_display_from_safety(state: prophesee_capture.safety.WavegenOutputState) -> WavegenDisplayState {
+    match state {
+        prophesee_capture.safety.WavegenOutputState.Unknown => WavegenDisplayState.Unknown
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOff => WavegenDisplayState.ConfirmedOff
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOn => WavegenDisplayState.ConfirmedOn
+        prophesee_capture.safety.WavegenOutputState.DisarmPending { .. } => WavegenDisplayState.DisarmPending
+        prophesee_capture.safety.WavegenOutputState.Faulted { .. } => WavegenDisplayState.Faulted
+    }
+}
+
+pub fn wavegen_display_from_shaker(state: prophesee_capture.commands.ShakerSafetyState) -> WavegenDisplayState {
+    match state {
+        prophesee_capture.commands.ShakerSafetyState.Unknown => WavegenDisplayState.Unknown
+        prophesee_capture.commands.ShakerSafetyState.ConfirmedOff => WavegenDisplayState.ConfirmedOff
+        prophesee_capture.commands.ShakerSafetyState.ConfirmedOn => WavegenDisplayState.ConfirmedOn
+        prophesee_capture.commands.ShakerSafetyState.DisarmPending => WavegenDisplayState.DisarmPending
+        prophesee_capture.commands.ShakerSafetyState.Faulted => WavegenDisplayState.Faulted
+    }
+}
+
+pub fn shaker_safety_from_display(state: WavegenDisplayState) -> prophesee_capture.commands.ShakerSafetyState {
+    match state {
+        WavegenDisplayState.Unknown => prophesee_capture.commands.ShakerSafetyState.Unknown
+        WavegenDisplayState.ConfirmedOff => prophesee_capture.commands.ShakerSafetyState.ConfirmedOff
+        WavegenDisplayState.ConfirmedOn => prophesee_capture.commands.ShakerSafetyState.ConfirmedOn
+        WavegenDisplayState.DisarmPending => prophesee_capture.commands.ShakerSafetyState.DisarmPending
+        WavegenDisplayState.Faulted => prophesee_capture.commands.ShakerSafetyState.Faulted
+    }
+}
+
 pub fn BenchTab.label(tab: BenchTab) -> str {
     match tab {
         BenchTab.Source => "Source"
@@ -184,16 +241,608 @@ pub fn BenchTab.label(tab: BenchTab) -> str {
 pub fn AppState.request_disarm(mut s: AppState) {
     s.disarm_generation = std.u64.saturating_add(s.disarm_generation, 1u64)
     s.wavegen_output = WavegenDisplayState.DisarmPending
+    s.commands.safety_generation = s.disarm_generation
+    s.commands.safety = prophesee_capture.commands.ShakerSafetyState.DisarmPending
+    s.interactive.wavegen_output = s.wavegen_output.to_safety()
+    let _ = s.runtime.request_disarm(prophesee_capture.safety.DisarmTrigger.ManualDisarm)
 }
 
 pub fn AppState.report_wavegen_output(mut s: AppState, state: WavegenDisplayState) {
-    s.wavegen_output = state
+    let lost_live_link = state is WavegenDisplayState.Unknown && match s.wavegen_output {
+        WavegenDisplayState.ConfirmedOn | WavegenDisplayState.DisarmPending => true
+        WavegenDisplayState.Unknown | WavegenDisplayState.ConfirmedOff | WavegenDisplayState.Faulted => false
+    }
+    let next = if lost_live_link { WavegenDisplayState.Faulted } else { state }
+    s.wavegen_output = next
+    s.commands.safety = shaker_safety_from_display(next)
+    s.interactive.wavegen_output = next.to_safety()
+    let safety = s.runtime.safety
+    safety.output = next.to_safety()
+    s.runtime.safety = safety
+    if lost_live_link {
+        s.show_message("Wavegen link lost while output was not confirmed OFF; turn off the power amplifier and the 33521A front-panel output, verify the shaker is de-energized.")
+    }
+}
+
+pub fn AppState.show_message(mut s: AppState, text: str) {
+    s.notice = text.clone()
+    s.show_notice = true
+}
+
+priv fn runtime_error_message(error: RuntimeError) -> str {
+    match error {
+        RuntimeError.InvalidGeneration { received } => "invalid generation ${received}"
+        RuntimeError.SourceClosed => "source is closed"
+        RuntimeError.CameraNotReady => "camera is not ready"
+        RuntimeError.ReplayNotReady => "replay is not ready"
+        RuntimeError.RecordingUnavailableForSource { source } => "recording is unavailable for ${source.label()}"
+        RuntimeError.SourceClosingBlockedByRecording => "source close is blocked by the active recording"
+        RuntimeError.SourceClosingBlockedBySpool => "source close is blocked by raw spooling"
+        RuntimeError.SourceClosingBlockedByReplay => "source close is blocked by replay"
+        RuntimeError.RecordingUnavailable => "recording is unavailable"
+        RuntimeError.RecordingNotRetryable => "recording failure is not retryable"
+        RuntimeError.RecordingDeadlineNotReached { deadline_ms, now_ms } => "recording deadline ${deadline_ms} ms has not been reached at ${now_ms} ms"
+        RuntimeError.InvalidSourceTransition { .. } => "invalid source transition"
+        RuntimeError.InvalidPreviewTransition { .. } => "invalid preview transition"
+        RuntimeError.InvalidRecordingTransition { .. } => "invalid recording transition"
+        RuntimeError.InvalidSpoolTransition { .. } => "invalid raw spool transition"
+        RuntimeError.InvalidDerivedOutputTransition { .. } => "invalid derived output transition"
+        RuntimeError.InvalidRerunTransition { .. } => "invalid Rerun channel transition"
+        RuntimeError.InvalidReplayTransition { action, .. } => "invalid replay transition (${interactive_replay_action_label(action)})"
+        RuntimeError.StaleGeneration { expected, received } => "stale generation ${received}; expected ${expected}"
+        RuntimeError.ReplaySelectionUnavailable => "replay selection is unavailable"
+        RuntimeError.InvalidReplayRange => "replay range is invalid"
+        RuntimeError.ReplayTargetOutsideSelection => "replay target is outside the selected range"
+        RuntimeError.PreparationFailed { .. } => "recording preparation failed"
+        RuntimeError.StaleDisarmGeneration { expected, received } => "stale disarm generation ${received}; expected ${expected}"
+        RuntimeError.InvalidSafetyTransition { .. } => "invalid safety transition"
+        RuntimeError.DisarmFault { .. } => "Wavegen disarm fault"
+        RuntimeError.SourceSwitchBlockedByDisarm { generation } => "source switch blocked by disarm generation ${generation}"
+        RuntimeError.SourceSwitchBlockedByDisarmPending { generation } => "source switch blocked by pending disarm generation ${generation}"
+        RuntimeError.SourceSwitchBlockedBySafetyFault { .. } => "source switch blocked by safety fault"
+        RuntimeError.ExitBlockedBySafety { .. } => "exit blocked by Wavegen safety state"
+    }
+}
+
+priv fn command_capability(state: HardwareState) -> prophesee_capture.commands.CapabilityAvailability {
+    match state {
+        HardwareState.Ready => prophesee_capture.commands.CapabilityAvailability.Available
+        HardwareState.Unavailable => prophesee_capture.commands.CapabilityAvailability.Unavailable
+        HardwareState.Unknown => prophesee_capture.commands.CapabilityAvailability.Unknown
+    }
+}
+
+pub fn AppState.command_context(s: AppState) -> prophesee_capture.commands.CommandContext {
+    let hardware = prophesee_capture.commands.HardwareAvailability {
+        camera: command_capability(s.camera_state)
+        piezo: command_capability(s.piezo_state)
+        wavegen: command_capability(s.wavegen_state)
+        scope: command_capability(s.scope_state)
+        bench_displays: prophesee_capture.commands.CapabilityAvailability.Unknown
+    }
+    let preview: prophesee_capture.commands.PreviewStatus = if s.preview_image.is_none() {
+        prophesee_capture.commands.PreviewStatus.Unavailable
+    } else {
+        prophesee_capture.commands.PreviewStatus.Running
+    }
+    let replay: prophesee_capture.commands.ReplayStatus = match s.replay_ui.phase {
+        ReplayUiPhase.Ready { .. }
+        | ReplayUiPhase.Playing { .. }
+        | ReplayUiPhase.Paused { .. }
+        | ReplayUiPhase.Seeking { .. } => prophesee_capture.commands.ReplayStatus.Ready
+        ReplayUiPhase.Empty => prophesee_capture.commands.ReplayStatus.Empty
+        ReplayUiPhase.Unavailable
+        | ReplayUiPhase.Loading { .. }
+        | ReplayUiPhase.Failed { .. } => prophesee_capture.commands.ReplayStatus.Unavailable
+    }
+    prophesee_capture.commands.CommandContext {
+        hardware
+        recording_phase: s.recording_phase
+        preview
+        replay
+        supervisor_online: false
+        safety: shaker_safety_from_display(s.wavegen_output)
+    }
+}
+
+pub fn AppState.interactive_snapshot(s: AppState) -> InteractiveState {
+    let snapshot = s.interactive.clone()
+    snapshot.bridge_state = s.bridge_state
+    snapshot.hardware.camera_state = s.camera_state
+    snapshot.piezo_state = s.piezo_state
+    snapshot.wavegen_state = s.wavegen_state
+    snapshot.scope_state = s.scope_state
+    snapshot.wavegen_output = s.wavegen_output.to_safety()
+    snapshot.recording_phase = s.recording_phase
+    snapshot.replay.section = replay_tab_from_section(s.replay_section)
+    snapshot
+}
+
+pub fn AppState.sync_interactive_from_app(mut s: AppState) {
+    s.interactive.bridge_state = s.bridge_state
+    s.interactive.hardware.camera_state = s.camera_state
+    s.interactive.piezo_state = s.piezo_state
+    s.interactive.wavegen_state = s.wavegen_state
+    s.interactive.scope_state = s.scope_state
+    s.interactive.wavegen_output = s.wavegen_output.to_safety()
+    s.interactive.recording_phase = s.recording_phase
+    s.interactive.replay.section = replay_tab_from_section(s.replay_section)
+}
+
+priv fn replay_tab_from_section(section: ReplaySection) -> InteractiveReplayTab {
+    match section {
+        ReplaySection.Controls => InteractiveReplayTab.Controls
+        ReplaySection.Timeline => InteractiveReplayTab.Timeline
+        ReplaySection.Needle => InteractiveReplayTab.Needle
+        ReplaySection.Piezo => InteractiveReplayTab.Piezo
+    }
+}
+
+priv fn replay_section_from_tab(tab: InteractiveReplayTab) -> ReplaySection {
+    match tab {
+        InteractiveReplayTab.Controls => ReplaySection.Controls
+        InteractiveReplayTab.Timeline => ReplaySection.Timeline
+        InteractiveReplayTab.Needle => ReplaySection.Needle
+        InteractiveReplayTab.Piezo => ReplaySection.Piezo
+    }
+}
+
+priv fn shortcut_error_message(error: prophesee_capture.commands.ShortcutBindingError) -> str {
+    match error {
+        prophesee_capture.commands.ShortcutBindingError.Settings { .. } => "settings rejected the binding"
+        prophesee_capture.commands.ShortcutBindingError.InvalidKey { key } => "invalid key ${key}"
+        prophesee_capture.commands.ShortcutBindingError.UnsupportedUiKey { key } => "unsupported key ${key}"
+        prophesee_capture.commands.ShortcutBindingError.MissingBinding { action } => "missing binding for ${action.label()}"
+        prophesee_capture.commands.ShortcutBindingError.Conflict { binding, existing, incoming } => "conflict for ${binding} between ${existing.label()} and ${incoming.label()}"
+    }
+}
+
+priv fn setup_bench_notice_message(notice: SetupBenchNotice) -> str {
+    "${notice.title()}: ${notice.detail()} ${notice.remedy()}"
+}
+
+priv fn interactive_blocked_message(blocked: InteractiveBlocked) -> str {
+    match blocked {
+        InteractiveBlocked.Settings(reason) => "Settings: ${reason.message()}"
+        InteractiveBlocked.RecordingContext(reason) => "Recording context: ${reason.message()}"
+        InteractiveBlocked.Provenance(reason) => "Provenance: ${reason.message()}"
+        InteractiveBlocked.Replay(reason) => reason.message()
+        InteractiveBlocked.Hardware(reason) => reason.message()
+        InteractiveBlocked.NoPiezoSelection => "Blocked: no piezo selection is active."
+    }
+}
+
+priv fn setup_bench_command_source(source: Source) -> SourceSelection {
+    match source {
+        Source.Camera => SourceSelection.Camera
+        Source.Synthetic => SourceSelection.Synthetic
+        Source.Replay => SourceSelection.Replay
+    }
+}
+
+priv fn apply_setup_bench_command(mut s: AppState, command: SetupBenchCommand) {
+    match command {
+        SetupBenchCommand.SelectSource(source) => {
+            s.selected_source = match source {
+                Source.Camera => 0u64
+                Source.Synthetic => 1u64
+                Source.Replay => 2u64
+            }
+            s.setup_bench.setup.source = setup_bench_command_source(source)
+        }
+        SetupBenchCommand.OpenRecordingContext => s.surface = ShellSurface.RecordingContext
+        SetupBenchCommand.OpenProvenance => s.surface = ShellSurface.Provenance
+        SetupBenchCommand.DisarmShaker => s.request_disarm()
+        SetupBenchCommand.ChooseDestinationFolder => s.show_message("Native file dialog adapter is not wired; destination folder was not changed.")
+        SetupBenchCommand.OpenDestinationFolder => s.show_message("Native file dialog adapter is not wired; destination folder was not opened.")
+        SetupBenchCommand.CheckCamera
+        | SetupBenchCommand.ReconnectPiezo
+        | SetupBenchCommand.ConfigureWavegen(_)
+        | SetupBenchCommand.ArmWavegenShaker(_)
+        | SetupBenchCommand.ConfigureScope(_)
+        | SetupBenchCommand.CalibrateNeedle
+        | SetupBenchCommand.ApplyNeedleSoftLimits(_)
+        | SetupBenchCommand.RestoreBenchDisplays
+        | SetupBenchCommand.ApplyStartupRequirements(_) => {
+            s.show_message("Hardware action unavailable: native supervisor adapter is not wired; no hardware command was issued.")
+        }
+    }
+}
+
+priv fn apply_setup_bench_message(mut s: AppState, move message: SetupBenchMsg) {
+    let effect = s.setup_bench.on(move message)
+    match effect {
+        SetupBenchEffect.None => {}
+        SetupBenchEffect.Rejected(notice) => {
+            let text = setup_bench_notice_message(notice)
+            s.show_message(text)
+        }
+        SetupBenchEffect.Command(command) => apply_setup_bench_command(mut s, command)
+    }
+}
+
+priv fn open_shortcut_overlay(mut s: AppState) {
+    let commands = s.commands.clone()
+    commands.overlay = prophesee_capture.commands.CommandOverlay.ShortcutMenu
+    commands.palette = prophesee_capture.commands.PaletteState {}
+    s.commands = commands
+}
+
+priv fn apply_interactive_command(mut s: AppState, command: InteractiveCommand) {
+    match command {
+        InteractiveCommand.PersistSettings { scope: _, values: _ } => {
+            let settings = s.interactive.settings.clone()
+            let _ = settings.update(InteractiveSettingsMsg.Rejected { reason: InteractiveSettingsReason.StoreNotWired })
+            s.interactive.settings = settings
+            s.show_message("Settings store adapter is not wired; no settings were persisted.")
+        }
+        InteractiveCommand.ResetSettings { scope: _ } => {
+            let settings = s.interactive.settings.clone()
+            let _ = settings.update(InteractiveSettingsMsg.Rejected { reason: InteractiveSettingsReason.StoreNotWired })
+            s.interactive.settings = settings
+            s.show_message("Settings store adapter is not wired; playback shortcuts were not reset.")
+        }
+        InteractiveCommand.CopyText { text } => {
+            s.show_message("Native clipboard adapter is not wired; copy unavailable for: ${text}")
+        }
+        InteractiveCommand.ChooseDestinationFolder => {
+            s.show_message("Native file dialog adapter is not wired; destination folder remains Unknown.")
+        }
+        InteractiveCommand.OpenPlaybackShortcuts => open_shortcut_overlay(mut s),
+        InteractiveCommand.OpenBenchConfiguration(domain) => {
+            s.surface = ShellSurface.Capture
+            s.bench_tab = match domain {
+                HardwareDomain.Camera => BenchTab.Setup
+                _ => BenchTab.Bench
+            }
+        }
+        InteractiveCommand.UpdateRecordingDeclaration { declaration } => {
+            let runtime = s.runtime
+            match runtime.update_recording_declaration(declaration) {
+                .Ok(()) => {
+                    s.runtime = runtime
+                    let context = s.interactive.recording_context.clone()
+                    let _ = context.update(InteractiveContextMsg.Confirmed)
+                    s.interactive.recording_context = context
+                    s.recording_phase = interactive_recording_phase_from_lifecycle(runtime.recording)
+                }
+                .Err(error) => {
+                    let context = s.interactive.recording_context.clone()
+                    let _ = context.update(InteractiveContextMsg.Rejected { reason: InteractiveContextReason.ApplyPending })
+                    s.interactive.recording_context = context
+                    s.show_message("Recording declaration rejected by supervisor: ${runtime_error_message(error)}")
+                }
+            }
+        }
+        InteractiveCommand.LoadRecordingContext => {
+            s.show_message("Native file dialog adapter is not wired; recording context file was not loaded.")
+        }
+        InteractiveCommand.Replay(replay_command) => {
+            let interactive = s.interactive.clone()
+            let runtime = s.runtime
+            match interactive.apply_replay_command(mut runtime, replay_command) {
+                .Ok(()) => {
+                    s.interactive = interactive
+                    s.runtime = runtime
+                    s.recording_phase = interactive_recording_phase_from_lifecycle(runtime.recording)
+                }
+                .Err(error) => {
+                    s.interactive = interactive
+                    s.runtime = runtime
+                    s.show_message("Replay command rejected by supervisor: ${runtime_error_message(error)}")
+                }
+            }
+        }
+        InteractiveCommand.OpenReplayRecording => {
+            s.surface = ShellSurface.Replay
+            s.show_message("Native file dialog adapter is not wired; no replay recording was opened.")
+        }
+        InteractiveCommand.OpenProvenanceRecording => {
+            s.surface = ShellSurface.Provenance
+            s.show_message("Native file dialog adapter is not wired; no recording was selected for provenance.")
+        }
+        InteractiveCommand.InspectProvenanceFile => {
+            s.surface = ShellSurface.Provenance
+            s.show_message("Provenance inspection requires a selected recording from the native file dialog adapter.")
+        }
+        InteractiveCommand.HardwareRequest(request) => {
+            let interactive = s.interactive.clone()
+            let _ = interactive.apply(InteractiveMsg.Hardware(InteractiveHardwareMsg.Rejected { reason: InteractiveHardwareReason.SupervisorUnavailable }))
+            interactive.adapter = InteractiveAdapter.Unwired
+            s.interactive = interactive
+            s.show_message("${request.label()} blocked: ${InteractiveHardwareReason.SupervisorUnavailable.message()}")
+        }
+    }
+}
+
+priv fn apply_interactive_message(mut s: AppState, move message: InteractiveMsg) {
+    s.sync_interactive_from_app()
+    let interactive = s.interactive.clone()
+    let effect = interactive.apply(move message)
+    s.interactive = interactive
+    s.replay_section = replay_section_from_tab(s.interactive.replay.section)
+    match effect {
+        InteractiveEffect.None => {}
+        InteractiveEffect.Blocked(blocked) => {
+            let text = interactive_blocked_message(blocked)
+            s.show_message(text)
+        }
+        InteractiveEffect.Command(command) => apply_interactive_command(mut s, command)
+    }
+}
+
+priv fn replay_ui_command_failure(mut s: AppState, detail: str) {
+    s.show_message("Replay transport unavailable: ${detail}")
+}
+
+priv fn apply_replay_ui_command(mut s: AppState, command: ReplayUiCommand) {
+    match command {
+        ReplayUiCommand.Play | ReplayUiCommand.PlayAgain => {
+            let runtime = s.runtime
+            match runtime.play_replay() {
+                .Ok(()) => {
+                    s.runtime = runtime
+                    let model = s.replay_ui.clone()
+                    match replay_ui_confirm_playback(mut model, true) {
+                        .Ok(()) => s.replay_ui = model,
+                        .Err(error) => replay_ui_command_failure(mut s, error.message()),
+                    }
+                }
+                .Err(_) => replay_ui_command_failure(mut s, "replay source is not ready."),
+            }
+        }
+        ReplayUiCommand.Pause => {
+            let runtime = s.runtime
+            match runtime.pause_replay() {
+                .Ok(()) => {
+                    s.runtime = runtime
+                    let model = s.replay_ui.clone()
+                    match replay_ui_confirm_playback(mut model, false) {
+                        .Ok(()) => s.replay_ui = model,
+                        .Err(error) => replay_ui_command_failure(mut s, error.message()),
+                    }
+                }
+                .Err(_) => replay_ui_command_failure(mut s, "replay is not playing."),
+            }
+        }
+        ReplayUiCommand.StepForward => replay_ui_command_failure(mut s, "step requires a loaded replay decoder."),
+        ReplayUiCommand.Seek { .. } => replay_ui_command_failure(mut s, "seek requires a loaded replay decoder."),
+        ReplayUiCommand.SetIn { .. } | ReplayUiCommand.SetOut { .. } => replay_ui_command_failure(mut s, "range selection requires a loaded replay decoder."),
+        ReplayUiCommand.ClearRange => {
+            let runtime = s.runtime
+            match runtime.clear_replay_range() {
+                .Ok(()) => {
+                    s.runtime = runtime
+                    let model = s.replay_ui.clone()
+                    if replay_ui_confirm_range(mut model, ReplayUiRangeSelection.None) {
+                        s.replay_ui = model
+                    } else {
+                        replay_ui_command_failure(mut s, "range state could not be confirmed.")
+                    }
+                }
+                .Err(_) => replay_ui_command_failure(mut s, "no replay range is active."),
+            }
+        }
+        ReplayUiCommand.SetLoop { enabled, .. } => {
+            let runtime = s.runtime
+            let loop_state = if enabled { ReplayLoop.On } else { ReplayLoop.Off }
+            match runtime.set_replay_looping(loop_state) {
+                .Ok(()) => {
+                    s.runtime = runtime
+                    let model = s.replay_ui.clone()
+                    if replay_ui_confirm_loop(mut model, enabled) {
+                        s.replay_ui = model
+                    } else {
+                        replay_ui_command_failure(mut s, "loop state could not be confirmed.")
+                    }
+                }
+                .Err(_) => replay_ui_command_failure(mut s, "replay loop requires a loaded replay selection."),
+            }
+        }
+        ReplayUiCommand.SetRate { rate } => {
+            let model = s.replay_ui.clone()
+            if replay_ui_confirm_rate(mut model, rate) {
+                s.replay_ui = model
+            }
+        }
+        ReplayUiCommand.ToggleFilter { index, enabled } => {
+            let model = s.replay_ui.clone()
+            if replay_ui_confirm_filter(mut model, index, enabled) {
+                s.replay_ui = model
+            }
+        }
+        ReplayUiCommand.SetFiltersBypassed { bypassed } => {
+            let model = s.replay_ui.clone()
+            if replay_ui_confirm_bypass(mut model, bypassed) {
+                s.replay_ui = model
+            }
+        }
+        ReplayUiCommand.Export { .. } => replay_ui_command_failure(mut s, "clip export requires a loaded replay decoder."),
+        ReplayUiCommand.CancelExport => {
+            let model = s.replay_ui.clone()
+            if replay_ui_confirm_export(mut model, ReplayUiExportState.Cancelling) {
+                s.replay_ui = model
+            }
+        }
+    }
+}
+
+priv fn apply_replay_ui_message(mut s: AppState, move message: ReplayUiMsg) {
+    let model = s.replay_ui.clone()
+    let update = replay_ui_update(mut model, move message)
+    s.replay_ui = model
+    for command in update.commands {
+        apply_replay_ui_command(mut s, command)
+    }
+}
+
+priv fn apply_command_effect(mut s: AppState, effect: prophesee_capture.commands.CommandEffect) {
+    match effect {
+        prophesee_capture.commands.CommandEffect.SelectSource(source) => {
+            s.selected_source = match source {
+                prophesee_capture.commands.CommandSource.Camera => 0u64
+                prophesee_capture.commands.CommandSource.Synthetic => 1u64
+                prophesee_capture.commands.CommandSource.Replay => 2u64
+            }
+        }
+        prophesee_capture.commands.CommandEffect.OpenRecording => {
+            s.show_message("Native file dialog adapter is not wired; no recording was opened.")
+        }
+        prophesee_capture.commands.CommandEffect.StartRecording => {
+            s.show_message("Recording start unavailable: live hardware supervisor is not connected; no MCAP was created.")
+        }
+        prophesee_capture.commands.CommandEffect.StopRecording => {
+            s.show_message("No recording is active to stop.")
+        }
+        prophesee_capture.commands.CommandEffect.PausePreview => {
+            s.show_message("Preview pause requires the live preview transport; no acquisition state changed.")
+        }
+        prophesee_capture.commands.CommandEffect.ResumePreview => {
+            s.show_message("Preview resume requires the live preview transport; no acquisition state changed.")
+        }
+        prophesee_capture.commands.CommandEffect.FitPreview => {
+            s.show_message("Preview already fits the available viewport; no acquisition state changed.")
+        }
+        prophesee_capture.commands.CommandEffect.Playback(action) => {
+            match action {
+                prophesee_capture.PlaybackAction.TogglePlayback => {
+                    let toggle = if s.replay_ui.phase is ReplayUiPhase.Playing {
+                        ReplayUiMsg.Transport(ReplayUiTransportAction.Pause)
+                    } else {
+                        ReplayUiMsg.Transport(ReplayUiTransportAction.Play)
+                    }
+                    apply_replay_ui_message(mut s, toggle)
+                }
+                _ => replay_ui_command_failure(mut s, "playback shortcut requires a loaded replay transport."),
+            }
+        }
+        prophesee_capture.commands.CommandEffect.OpenSettings => s.surface = ShellSurface.Settings,
+        prophesee_capture.commands.CommandEffect.ToggleTheme => s.theme_light = !s.theme_light,
+        prophesee_capture.commands.CommandEffect.EditShortcuts => open_shortcut_overlay(mut s),
+        prophesee_capture.commands.CommandEffect.OpenShortcutMenu => open_shortcut_overlay(mut s),
+        prophesee_capture.commands.CommandEffect.OpenCommandPalette => {}
+        prophesee_capture.commands.CommandEffect.ToggleFocusView => {
+            let context = s.command_context()
+            let commands = s.commands.clone()
+            let _ = prophesee_capture.commands.apply_command_message(
+                mut commands,
+                prophesee_capture.commands.CommandMessage.ToggleFocusView { source: prophesee_capture.commands.FocusControlSource.CommandPalette },
+                context,
+                s.settings.clone(),
+                s.shortcuts.clone(),
+            )
+            s.commands = commands
+            s.focus_view = s.commands.focus is prophesee_capture.commands.FocusViewMode.Focus
+        }
+        prophesee_capture.commands.CommandEffect.OpenAbout => s.surface = ShellSurface.About,
+        prophesee_capture.commands.CommandEffect.ReconnectAll => {
+            s.show_message("Reconnect All unavailable: native hardware supervisor is not connected; no devices were probed.")
+        }
+        prophesee_capture.commands.CommandEffect.RestoreBenchDisplays => {
+            s.show_message("Restore Bench Displays unavailable: native supervisor is not connected; verify instrument front panels manually.")
+        }
+        prophesee_capture.commands.CommandEffect.ApplyBenchPreset => {
+            s.show_message("Bench preset unavailable: native supervisor is not connected; no instrument settings were written.")
+        }
+        prophesee_capture.commands.CommandEffect.RequestDisarm => s.request_disarm(),
+        prophesee_capture.commands.CommandEffect.ShowSafetyStatus => {
+            let caption = s.wavegen_output.amplifier_caption()
+            s.show_message(caption)
+        }
+        prophesee_capture.commands.CommandEffect.CopyDiagnostics => {
+            s.show_message("Native clipboard adapter is not wired; diagnostics were not copied.")
+        }
+        prophesee_capture.commands.CommandEffect.OpenDiagnostics => {
+            s.show_message("Diagnostics require the native supervisor; no live hardware diagnostics are available.")
+        }
+    }
+}
+
+priv fn apply_command_outcome(mut s: AppState, outcome: prophesee_capture.commands.CommandOutcome) {
+    match outcome {
+        prophesee_capture.commands.CommandOutcome.Noop => {}
+        prophesee_capture.commands.CommandOutcome.PaletteOpened => {}
+        prophesee_capture.commands.CommandOutcome.PaletteClosed => {}
+        prophesee_capture.commands.CommandOutcome.PaletteQueryUpdated { .. } => {}
+        prophesee_capture.commands.CommandOutcome.PaletteQueryRejected { .. } => {}
+        prophesee_capture.commands.CommandOutcome.SelectionMoved { .. } => {}
+        prophesee_capture.commands.CommandOutcome.NoMatches => {}
+        prophesee_capture.commands.CommandOutcome.ShortcutMenuOpened => {}
+        prophesee_capture.commands.CommandOutcome.ShortcutMenuClosed => {}
+        prophesee_capture.commands.CommandOutcome.FocusEntered { .. }
+        | prophesee_capture.commands.CommandOutcome.FocusExited { .. } => {
+            s.focus_view = s.commands.focus is prophesee_capture.commands.FocusViewMode.Focus
+        }
+        prophesee_capture.commands.CommandOutcome.FocusTransitionRejected { .. } => {}
+        prophesee_capture.commands.CommandOutcome.CommandDisabled { command, reason } => {
+            let text = "${command.title()} is unavailable: ${reason.label()}"
+            s.show_message(text)
+        }
+        prophesee_capture.commands.CommandOutcome.CommandDispatched { command: _, effect } => {
+            apply_command_effect(mut s, effect)
+        }
+        prophesee_capture.commands.CommandOutcome.ShortcutRejected { error } => {
+            let text = "Shortcut rejected: ${shortcut_error_message(error)}"
+            s.show_message(text)
+        }
+        prophesee_capture.commands.CommandOutcome.SafetyDisarmRequested { generation, .. } => {
+            s.disarm_generation = generation
+            s.wavegen_output = WavegenDisplayState.DisarmPending
+            s.interactive.wavegen_output = s.wavegen_output.to_safety()
+            let _ = s.runtime.request_disarm(prophesee_capture.safety.DisarmTrigger.ManualDisarm)
+        }
+        prophesee_capture.commands.CommandOutcome.SafetyDisarmConfirmed { generation } => {
+            if generation == s.disarm_generation {
+                s.wavegen_output = WavegenDisplayState.ConfirmedOff
+                s.interactive.wavegen_output = s.wavegen_output.to_safety()
+            }
+        }
+        prophesee_capture.commands.CommandOutcome.SafetyDisarmFailed { generation } => {
+            if generation == s.disarm_generation {
+                s.wavegen_output = WavegenDisplayState.Faulted
+                s.interactive.wavegen_output = s.wavegen_output.to_safety()
+            }
+        }
+        prophesee_capture.commands.CommandOutcome.SafetyCompletionRejected { .. } => {}
+        prophesee_capture.commands.CommandOutcome.SafetyLinkLost { current, .. } => {
+            s.wavegen_output = wavegen_display_from_shaker(current)
+            s.interactive.wavegen_output = s.wavegen_output.to_safety()
+        }
+    }
+}
+
+priv fn apply_shell_command_message(mut s: AppState, move message: prophesee_capture.commands.CommandMessage) {
+    let context = s.command_context()
+    let commands = s.commands.clone()
+    let outcome = prophesee_capture.commands.apply_command_message(
+        mut commands,
+        move message,
+        context,
+        s.settings.clone(),
+        s.shortcuts.clone(),
+    )
+    s.commands = commands
+    apply_command_outcome(mut s, outcome)
+}
+
+priv fn toggle_focus_view(mut s: AppState) {
+    let context = s.command_context()
+    let commands = s.commands.clone()
+    let outcome = prophesee_capture.commands.apply_command_message(
+        mut commands,
+        prophesee_capture.commands.CommandMessage.ToggleFocusView { source: prophesee_capture.commands.FocusControlSource.Shortcut },
+        context,
+        s.settings.clone(),
+        s.shortcuts.clone(),
+    )
+    s.commands = commands
+    apply_command_outcome(mut s, outcome)
 }
 
 pub fn AppState.on(mut s: AppState, move msg: Msg) {
-    match msg {
+    match move msg {
         Msg.ToggleTheme => s.theme_light = !s.theme_light
-        Msg.ToggleFocusView => s.focus_view = !s.focus_view
+        Msg.ToggleFocusView => toggle_focus_view(mut s)
         Msg.SetReduceMotion(enabled) => s.reduce_motion = enabled
         Msg.SetIncreaseContrast(enabled) => s.increase_contrast = enabled
         Msg.SelectSource(index) => {
@@ -206,11 +855,22 @@ pub fn AppState.on(mut s: AppState, move msg: Msg) {
                 _ => BenchTab.Source
             }
         }
-        Msg.DismissNotification => s.show_notice = false
+        Msg.DismissNotification => {
+            s.show_notice = false
+            s.setup_bench.notice = Option.None
+        }
         Msg.BridgeRequired => s.show_notice = true
         Msg.DisarmShaker => s.request_disarm()
         Msg.WavegenOutputReported(state) => s.report_wavegen_output(state)
         Msg.SelectSurface(surface) => s.surface = surface
-        Msg.SelectReplaySection(section) => s.replay_section = section
+        Msg.SelectReplaySection(section) => {
+            s.replay_section = section
+            s.interactive.replay.section = replay_tab_from_section(section)
+        }
+        Msg.RequestQuit | Msg.RequestClose => {}
+        Msg.SetupBench(message) => apply_setup_bench_message(mut s, move message)
+        Msg.Interactive(message) => apply_interactive_message(mut s, move message)
+        Msg.ReplayUi(message) => apply_replay_ui_message(mut s, move message)
+        Msg.Command(message) => apply_shell_command_message(mut s, move message)
     }
 }
