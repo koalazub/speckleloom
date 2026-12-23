@@ -103,19 +103,20 @@ rune-pin-check:
 blood-pin-check:
     nu --no-config-file tools/blood-pin-check.nu
 
-blood-backend-build:
-    cargo build -p blood-backend --locked
-    mkdir blood/generated
-    cp target/debug/libblood_backend.a blood/generated/libblood_backend.a
-
-blood-check: blood-pin-check blood-backend-build
+blood-check:
     cd blood; nix run 'path:{{justfile_directory()}}#blood' -- check
 
-blood-test: blood-pin-check blood-backend-build
+blood-test:
     cd blood; nix run 'path:{{justfile_directory()}}#blood' -- test
 
-blood-build: blood-pin-check blood-backend-build
+blood-build:
     cd blood; nix run 'path:{{justfile_directory()}}#blood' -- build prophesee_capture.main -o ../target/blood-prophesee-capture
+
+blood-run args="":
+    cd blood; nix run 'path:{{justfile_directory()}}#blood' -- run prophesee_capture.main -- {{args}}
+
+blood-app:
+    nix build 'path:{{justfile_directory()}}#prophesee-capture-blood'
 
 rune-headless:
     cargo nextest run -p prophesee-capture --lib --locked --no-fail-fast -E 'test(rune_app::headless) | test(rune_app::entry)'

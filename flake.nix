@@ -89,6 +89,152 @@
           mainProgram = "blood";
         };
       };
+      bloodUrl = "https://github.com/anomalyco/blood.git";
+      bloodSource = pkgs.fetchurl {
+        name = "blood-${bloodPin.version}-source.tar.gz";
+        url = "https://github.com/anomalyco/blood/archive/${bloodPin.commit}.tar.gz";
+        hash = "sha256-qsPwCVj8aIVIueembN+iH07uM5sEiReV3VyWDY5kmz0=";
+      };
+      bloodPackages = [
+        {
+          name = "abi";
+          path = "pkg/abi";
+          hash = "blake3:822d120dcbceec703ec52f949cf866719ab88d403ab1f4047490e943cce72209";
+        }
+        {
+          name = "ui";
+          path = "pkg/ui";
+          hash = "blake3:84fe0229f1c499e7d82c6bcb2eace217255bcaef76dc6e74a8d611dbf3e2dd1f";
+          tagRef = "refs/tags/v${bloodPin.version}";
+        }
+        {
+          name = "ui.authority";
+          path = "pkg/ui/authority";
+          hash = "blake3:1a0e489c9c76f159493e8be3a3b6ae64473d6d726adfe9a51a862c1f5b7ffb60";
+        }
+        {
+          name = "ui.doc";
+          path = "pkg/ui/doc";
+          hash = "blake3:fab43faff6aaff0b179bf067e577221aa7106fbc11c813096468216738021ee1";
+        }
+        {
+          name = "ui.handoff";
+          path = "pkg/ui/handoff";
+          hash = "blake3:0273c0c0795cc48e6eaf71da30a9bee37d21a2835ca9a01e35f1a883de5f0167";
+        }
+        {
+          name = "ui.render_plan";
+          path = "pkg/ui/render_plan";
+          hash = "blake3:21916f81819272dc1c5e6d8104d188da6145db6fe1bf7ae41e3cde6afbac4f9b";
+        }
+        {
+          name = "ui.tokens";
+          path = "pkg/ui/tokens";
+          hash = "blake3:db5ea6549ef6ee23afd65321f0324c072e05348af920ddf2c9ce1329601d0f77";
+        }
+      ];
+      bloodPackageTreeSetup = lib.concatMapStringsSep "\n" (dep: ''
+        package_dir="$out/${lib.removePrefix "blake3:" dep.hash}"
+        cp -R "$TMPDIR/blood-source/${dep.path}" "$package_dir"
+        find "$package_dir" -depth -mindepth 1 -type d -exec sh -c 'for dir do if [ -f "$dir/package.blood" ]; then rm -rf "$dir"; fi; done' _ {} +
+        find "$package_dir" -type d -exec chmod 0755 {} +
+        find "$package_dir" -type f -exec sh -c 'for file do if [ -x "$file" ]; then chmod 0555 "$file"; else chmod 0444 "$file"; fi; done' _ {} +
+      '') bloodPackages;
+      bloodPackageReceiptSetup = lib.concatMapStringsSep "\n" (dep: ''
+        git_id=$(receipt_id "blood.pkg.git.v1" "${bloodUrl}" "${bloodPin.commit}" "${dep.path}" "${dep.hash}")
+        printf '%s' "$git_id" > "$out/.git-$git_id"
+        ws_id=$(receipt_id "blood.pkg.ws-member.v1" "${bloodUrl}" "${bloodPin.commit}" "${dep.name}")
+        printf '%s\\n%s\\n' "$ws_id" "${dep.path}" > "$out/.ws-$ws_id"
+        ${lib.optionalString (dep ? tagRef) ''
+          tag_id=$(receipt_id "blood.pkg.tag.v1" "${bloodUrl}" "${dep.tagRef}" "${bloodPin.commit}")
+          printf '%s' "$tag_id" > "$out/.tag-$tag_id"
+        ''}
+      '') bloodPackages;
+      bloodPackageCache =
+        pkgs.runCommand "prophesee-blood-package-cache-${bloodPin.version}"
+          {
+            nativeBuildInputs = [
+              pkgs.b3sum
+              pkgs.coreutils
+              pkgs.findutils
+              pkgs.gnutar
+              pkgs.gzip
+            ];
+          }
+          ''
+            mkdir -p "$out" "$TMPDIR/blood-source"
+            tar -xzf ${bloodSource} -C "$TMPDIR/blood-source" --strip-components=1
+            receipt_id() {
+              context="$1"
+              shift
+              {
+                printf "\\\\$(printf '%03o' "$#")"
+                for part in "$@"; do
+                  printf "\\\\$(printf '%03o' "''${#part}")"
+                  printf '%s' "$part"
+                done
+              } | b3sum --derive-key "$context" --no-names | tr -d '\\n'
+            }
+            ${bloodPackageTreeSetup}
+            ${bloodPackageReceiptSetup}
+          '';
+      bloodSourceTree = lib.cleanSourceWith {
+        name = "prophesee-blood-source";
+        src = source + "/blood";
+        filter =
+          path: type:
+          !(
+            type == "directory"
+            && builtins.elem (builtins.baseNameOf (toString path)) [
+              ".blood"
+              "generated"
+            ]
+          );
+      };
+      bloodApplication = pkgs.stdenvNoCC.mkDerivation {
+        pname = "prophesee-capture-blood";
+        inherit (cargoProject) version;
+        src = bloodSourceTree;
+        dontConfigure = true;
+        nativeBuildInputs = [ blood ];
+        buildPhase = ''
+          runHook preBuild
+          chmod -R u+w .
+          work="$TMPDIR/prophesee-capture-blood"
+          mkdir -p "$work/home"
+          cp -R ${bloodPackageCache} "$work/blood-cache"
+          chmod -R u+w "$work/blood-cache"
+          export HOME="$work/home"
+          export BLOOD_DB="$work/blood-db"
+          export BLOOD_PKG_CACHE="$work/blood-cache"
+          export BLOOD_OFFLINE=1
+          unset BLOOD_PKG_OFFICIAL_REPO BLOOD_TOOLCHAIN_REPO
+          blood build prophesee_capture.main -o "$work/prophesee-capture-blood"
+          runHook postBuild
+        '';
+        doCheck = true;
+        checkPhase = ''
+          runHook preCheck
+          work="$TMPDIR/prophesee-capture-blood"
+          export HOME="$work/home"
+          export BLOOD_DB="$work/blood-db"
+          export BLOOD_PKG_CACHE="$work/blood-cache"
+          export BLOOD_OFFLINE=1
+          unset BLOOD_PKG_OFFICIAL_REPO BLOOD_TOOLCHAIN_REPO
+          blood check
+          blood test
+          runHook postCheck
+        '';
+        installPhase = ''
+          runHook preInstall
+          install -Dm755 "$TMPDIR/prophesee-capture-blood/prophesee-capture-blood" "$out/bin/prophesee-capture-blood"
+          runHook postInstall
+        '';
+        meta = {
+          description = "Prophesee Capture built with the pinned pure Blood compiler";
+          mainProgram = "prophesee-capture-blood";
+        };
+      };
       rerunArchive = pkgs.fetchurl {
         name = "rerun-cli-0.43.2-aarch64-apple-darwin";
         url = "https://github.com/rerun-io/rerun/releases/download/0.43.2/rerun-cli-0.43.2-aarch64-apple-darwin";
@@ -383,6 +529,7 @@
         appkit-bridge = appkitBridge;
         rerun-viewer = rerunApplication;
         blood = blood;
+        prophesee-capture-blood = bloodApplication;
       };
       apps.${system} = {
         default = {
@@ -403,6 +550,7 @@
         rune-pin = runePinCheck;
         rune-smoke = runeSmokeCheck;
         blood-pin = bloodPinCheck;
+        blood-app = bloodApplication;
       };
     };
 }

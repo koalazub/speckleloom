@@ -23,7 +23,6 @@ members = [
     "crates/native-recording",
     "crates/native-raw-evt3",
     "crates/native-replay",
-    "crates/blood-backend",
     "crates/prophesee-events",
     "crates/event-filters",
     "crates/neuromorphic-drivers",
