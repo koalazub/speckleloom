@@ -1,0 +1,739 @@
+namespace prophesee_capture
+
+pub const MAX_RECORDING_BATCH_RECORDS: u64 = 65_536u64
+pub const RECORDING_EVENT_HEADER_BYTES: u64 = 16u64
+pub const RECORDING_EVENT_RECORD_BYTES: u64 = 10u64
+pub const RECORDING_TRIGGER_HEADER_BYTES: u64 = 8u64
+pub const RECORDING_TRIGGER_RECORD_BYTES: u64 = 10u64
+pub const RECORDING_EVENT_CHANNEL_ID: u16 = 1u16
+pub const RECORDING_TRIGGER_CHANNEL_ID: u16 = 2u16
+pub const RECORDING_EVENT_SCHEMA_ID: u16 = 1u16
+pub const RECORDING_TRIGGER_SCHEMA_ID: u16 = 2u16
+
+priv const EVB1_MAGIC: [u8; 4] = b"EVB1"
+priv const TRG1_MAGIC: [u8; 4] = b"TRG1"
+priv const EVB1_MAGIC_U32: u32 = 0x31425645u32
+priv const TRG1_MAGIC_U32: u32 = 0x31475254u32
+priv const MCAP_MAGIC: [u8; 8] = [137u8, 77u8, 67u8, 65u8, 80u8, 48u8, 13u8, 10u8]
+priv const MCAP_OP_HEADER: u8 = 1u8
+priv const MCAP_OP_FOOTER: u8 = 2u8
+priv const MCAP_OP_SCHEMA: u8 = 3u8
+priv const MCAP_OP_CHANNEL: u8 = 4u8
+priv const MCAP_OP_MESSAGE: u8 = 5u8
+priv const MCAP_OP_STATISTICS: u8 = 11u8
+priv const MCAP_OP_SUMMARY_OFFSET: u8 = 14u8
+priv const MCAP_OP_DATA_END: u8 = 15u8
+
+@derive(Copy, Eq)
+pub enum RecordingError {
+    EmptyBatch
+    BatchTooLarge { count: u64 }
+    InvalidRecordCount { count: u64 }
+    InvalidGeometry { width: u32, height: u32 }
+    GeometryEdgeExceeded { width: u32, height: u32 }
+    GeometryPixelsExceeded { width: u32, height: u32 }
+    EventCoordinateOutsideGeometry { x: u16, y: u16 }
+    EventTimestampsRegress
+    EventDeltaOutOfRange { delta_us: u64 }
+    BaseDeltaNotZero { delta_us: u64 }
+    TriggerTimestampsRegress
+    InvalidMagic
+    InvalidPolarity { value: u8 }
+    InvalidPadding { value: u8 }
+    InvalidRising { value: u8 }
+    PayloadLengthMismatch { expected: u64, actual: u64 }
+    TruncatedPayload
+    TimestampOverflow
+    MessageSequenceOverflow
+}
+
+@derive(Copy, Eq)
+pub struct RecordingEvent {
+    pub t_us: u64
+    pub x: u16
+    pub y: u16
+    pub on: bool
+}
+
+@derive(Copy, Eq)
+pub struct RecordingTrigger {
+    pub t_us: u64
+    pub id: u8
+    pub rising: bool
+}
+
+@derive(Copy, Eq)
+pub struct RecordingGeometry {
+    pub width: u32
+    pub height: u32
+}
+
+pub fn RecordingGeometry.evk4() -> RecordingGeometry {
+    RecordingGeometry { width: 1280u32, height: 720u32 }
+}
+
+pub fn RecordingGeometry.new(width: u32, height: u32) -> RecordingGeometry fails { RecordingError } {
+    let geometry = RecordingGeometry { width: width, height: height }
+    validate_recording_geometry(geometry)?
+    geometry
+}
+
+pub fn RecordingGeometry.contains(geometry: RecordingGeometry, x: u16, y: u16) -> bool {
+    x.to_u32() < geometry.width && y.to_u32() < geometry.height
+}
+
+priv fn validate_recording_geometry(geometry: RecordingGeometry) fails { RecordingError } {
+    if geometry.width == 0u32 || geometry.height == 0u32 {
+        fail RecordingError.InvalidGeometry { width: geometry.width, height: geometry.height }
+    }
+    if geometry.width > 65_536u32 || geometry.height > 65_536u32 {
+        fail RecordingError.GeometryEdgeExceeded { width: geometry.width, height: geometry.height }
+    }
+    let pixels: u64 = geometry.width.to_u64() * geometry.height.to_u64()
+    if pixels > 64_000_000u64 {
+        fail RecordingError.GeometryPixelsExceeded { width: geometry.width, height: geometry.height }
+    }
+}
+
+pub fn encode_recording_events(events: [RecordingEvent], geometry: RecordingGeometry) -> std.bytes.Bytes fails { RecordingError } {
+    validate_recording_geometry(geometry)?
+    let count: u64 = events.len()
+    if count == 0u64 {
+        fail RecordingError.EmptyBatch
+    }
+    if count > MAX_RECORDING_BATCH_RECORDS {
+        fail RecordingError.BatchTooLarge { count: count }
+    }
+    let capacity: u64 = RECORDING_EVENT_HEADER_BYTES + count * RECORDING_EVENT_RECORD_BYTES
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(capacity)
+    out.push_bytes(EVB1_MAGIC)
+    out.push_u32_le(count.to_u32())
+    out.push_u64_le(0u64)
+    let base_us: u64 = 0u64
+    let previous_delta: u64 = 0u64
+    let has_base: bool = false
+    for event in events {
+        if !geometry.contains(event.x, event.y) {
+            fail RecordingError.EventCoordinateOutsideGeometry { x: event.x, y: event.y }
+        }
+        let delta: u64 = 0u64
+        if !has_base {
+            base_us = event.t_us
+            has_base = true
+            out.put_u64_le(8u64, base_us)
+        } else {
+            if event.t_us < base_us {
+                fail RecordingError.EventTimestampsRegress
+            }
+            let candidate_delta: u64 = event.t_us - base_us
+            if candidate_delta < previous_delta {
+                fail RecordingError.EventTimestampsRegress
+            }
+            if candidate_delta > std.u32.MAX.to_u64() {
+                fail RecordingError.EventDeltaOutOfRange { delta_us: candidate_delta }
+            }
+            delta = candidate_delta
+            previous_delta = candidate_delta
+        }
+        out.push_u32_le(delta.to_u32())
+        out.push_u16_le(event.x)
+        out.push_u16_le(event.y)
+        out.push_byte(if event.on { 1u8 } else { 0u8 })
+        out.push_byte(0u8)
+    }
+    out
+}
+
+pub fn encode_recording_triggers(triggers: [RecordingTrigger]) -> std.bytes.Bytes fails { RecordingError } {
+    let count: u64 = triggers.len()
+    if count == 0u64 {
+        fail RecordingError.EmptyBatch
+    }
+    if count > MAX_RECORDING_BATCH_RECORDS {
+        fail RecordingError.BatchTooLarge { count: count }
+    }
+    let capacity: u64 = RECORDING_TRIGGER_HEADER_BYTES + count * RECORDING_TRIGGER_RECORD_BYTES
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(capacity)
+    out.push_bytes(TRG1_MAGIC)
+    out.push_u32_le(count.to_u32())
+    let has_previous: bool = false
+    let previous_t_us: u64 = 0u64
+    for trigger in triggers {
+        if has_previous && trigger.t_us < previous_t_us {
+            fail RecordingError.TriggerTimestampsRegress
+        }
+        out.push_u64_le(trigger.t_us)
+        out.push_byte(trigger.id)
+        out.push_byte(if trigger.rising { 1u8 } else { 0u8 })
+        previous_t_us = trigger.t_us
+        has_previous = true
+    }
+    out
+}
+
+priv fn reader_u8(mut r: std.bytes.Reader) -> u8 fails { RecordingError } {
+    match r.u8() {
+        .Some(value) => value,
+        .None => fail RecordingError.TruncatedPayload,
+    }
+}
+
+priv fn reader_u16(mut r: std.bytes.Reader) -> u16 fails { RecordingError } {
+    match r.u16_le() {
+        .Some(value) => value,
+        .None => fail RecordingError.TruncatedPayload,
+    }
+}
+
+priv fn reader_u32(mut r: std.bytes.Reader) -> u32 fails { RecordingError } {
+    match r.u32_le() {
+        .Some(value) => value,
+        .None => fail RecordingError.TruncatedPayload,
+    }
+}
+
+priv fn reader_u64(mut r: std.bytes.Reader) -> u64 fails { RecordingError } {
+    match r.u64_le() {
+        .Some(value) => value,
+        .None => fail RecordingError.TruncatedPayload,
+    }
+}
+
+priv fn add_recording_timestamp(base_us: u64, delta_us: u64) -> u64 fails { RecordingError } {
+    if base_us > std.u64.MAX - delta_us {
+        fail RecordingError.TimestampOverflow
+    }
+    base_us + delta_us
+}
+
+pub fn decode_recording_events(payload: [u8], geometry: RecordingGeometry) -> Vec<RecordingEvent> fails { RecordingError } {
+    validate_recording_geometry(geometry)?
+    let r = std.bytes.Reader.new(payload)
+    let magic: u32 = reader_u32(mut r)?
+    if magic != EVB1_MAGIC_U32 {
+        fail RecordingError.InvalidMagic
+    }
+    let count_u32: u32 = reader_u32(mut r)?
+    let base_us: u64 = reader_u64(mut r)?
+    let count: u64 = count_u32.to_u64()
+    if count == 0u64 {
+        fail RecordingError.InvalidRecordCount { count: count }
+    }
+    if count > MAX_RECORDING_BATCH_RECORDS {
+        fail RecordingError.BatchTooLarge { count: count }
+    }
+    let expected_len: u64 = RECORDING_EVENT_HEADER_BYTES + count * RECORDING_EVENT_RECORD_BYTES
+    if payload.len() != expected_len {
+        fail RecordingError.PayloadLengthMismatch { expected: expected_len, actual: payload.len() }
+    }
+    let events: Vec<RecordingEvent> = Vec.with_capacity(count)
+    let previous_delta: u64 = 0u64
+    let first: bool = true
+    for _ in 0u64..count {
+        let delta: u64 = reader_u32(mut r)?.to_u64()
+        let x: u16 = reader_u16(mut r)?
+        let y: u16 = reader_u16(mut r)?
+        let polarity: u8 = reader_u8(mut r)?
+        let pad: u8 = reader_u8(mut r)?
+        if polarity > 1u8 {
+            fail RecordingError.InvalidPolarity { value: polarity }
+        }
+        if pad != 0u8 {
+            fail RecordingError.InvalidPadding { value: pad }
+        }
+        if !geometry.contains(x, y) {
+            fail RecordingError.EventCoordinateOutsideGeometry { x: x, y: y }
+        }
+        if first {
+            if delta != 0u64 {
+                fail RecordingError.BaseDeltaNotZero { delta_us: delta }
+            }
+            first = false
+        } else if delta < previous_delta {
+            fail RecordingError.EventTimestampsRegress
+        }
+        previous_delta = delta
+        let t_us: u64 = add_recording_timestamp(base_us, delta)?
+        events.push(RecordingEvent { t_us: t_us, x: x, y: y, on: polarity == 1u8 })
+    }
+    if r.remaining() != 0u64 {
+        fail RecordingError.PayloadLengthMismatch { expected: expected_len, actual: payload.len() }
+    }
+    events
+}
+
+pub fn decode_recording_triggers(payload: [u8]) -> Vec<RecordingTrigger> fails { RecordingError } {
+    let r = std.bytes.Reader.new(payload)
+    let magic: u32 = reader_u32(mut r)?
+    if magic != TRG1_MAGIC_U32 {
+        fail RecordingError.InvalidMagic
+    }
+    let count_u32: u32 = reader_u32(mut r)?
+    let count: u64 = count_u32.to_u64()
+    if count == 0u64 {
+        fail RecordingError.InvalidRecordCount { count: count }
+    }
+    if count > MAX_RECORDING_BATCH_RECORDS {
+        fail RecordingError.BatchTooLarge { count: count }
+    }
+    let expected_len: u64 = RECORDING_TRIGGER_HEADER_BYTES + count * RECORDING_TRIGGER_RECORD_BYTES
+    if payload.len() != expected_len {
+        fail RecordingError.PayloadLengthMismatch { expected: expected_len, actual: payload.len() }
+    }
+    let triggers: Vec<RecordingTrigger> = Vec.with_capacity(count)
+    let has_previous: bool = false
+    let previous_t_us: u64 = 0u64
+    for _ in 0u64..count {
+        let t_us: u64 = reader_u64(mut r)?
+        let id: u8 = reader_u8(mut r)?
+        let rising_value: u8 = reader_u8(mut r)?
+        if rising_value > 1u8 {
+            fail RecordingError.InvalidRising { value: rising_value }
+        }
+        if has_previous && t_us < previous_t_us {
+            fail RecordingError.TriggerTimestampsRegress
+        }
+        triggers.push(RecordingTrigger { t_us: t_us, id: id, rising: rising_value == 1u8 })
+        previous_t_us = t_us
+        has_previous = true
+    }
+    if r.remaining() != 0u64 {
+        fail RecordingError.PayloadLengthMismatch { expected: expected_len, actual: payload.len() }
+    }
+    triggers
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordingTopic {
+    Event
+    Trigger
+    Rate
+    Frame
+    Piezo
+    Lvdt
+    ClockAnchor
+}
+
+pub fn recording_message_encoding() -> str {
+    "speckle-bin-v1"
+}
+
+pub fn recording_topics() -> [RecordingTopic; 7] {
+    [
+        RecordingTopic.Event,
+        RecordingTopic.Trigger,
+        RecordingTopic.Rate,
+        RecordingTopic.Frame,
+        RecordingTopic.Piezo,
+        RecordingTopic.Lvdt,
+        RecordingTopic.ClockAnchor,
+    ]
+}
+
+pub fn RecordingTopic.topic(topic: RecordingTopic) -> str {
+    match topic {
+        RecordingTopic.Event => "/events"
+        RecordingTopic.Trigger => "/triggers"
+        RecordingTopic.Rate => "/dsp/rates"
+        RecordingTopic.Frame => "/dsp/frames"
+        RecordingTopic.Piezo => "/piezo/samples"
+        RecordingTopic.Lvdt => "/lvdt/samples"
+        RecordingTopic.ClockAnchor => "/clock/anchors"
+    }
+}
+
+pub fn RecordingTopic.schema_name(topic: RecordingTopic) -> str {
+    match topic {
+        RecordingTopic.Event => "speckle.events.v1"
+        RecordingTopic.Trigger => "speckle.triggers.v1"
+        RecordingTopic.Rate => "speckle.rates.v1"
+        RecordingTopic.Frame => "speckle.frames.v1"
+        RecordingTopic.Piezo => "speckle.piezo.v1"
+        RecordingTopic.Lvdt => "speckle.lvdt.v1"
+        RecordingTopic.ClockAnchor => "speckle.clock.v1"
+    }
+}
+
+pub fn RecordingTopic.schema_text(topic: RecordingTopic) -> str {
+    match topic {
+        RecordingTopic.Event => "EVB1:dt_us:u32,x:u16,y:u16,polarity:u8,pad:u8;t_start_us:u64"
+        RecordingTopic.Trigger => "TRG1:t_us:u64,id:u8,rising:u8"
+        RecordingTopic.Rate => "RTE1:center_us:u64,total_hz:f32,on_hz:f32,off_hz:f32,trig_rising_hz:f32"
+        RecordingTopic.Frame => "FRM1:frame_center_us:u64,width:u16,height:u16,rgb8"
+        RecordingTopic.Piezo => "PZO1:count:u32,t_start_device_us:u64,host_start_mono_ns:u64;dt_us:u32,raw:u16,pad:u16,host_dt_us:u32"
+        RecordingTopic.Lvdt => "LVD1:channel:u8,reserved:u8[3],count:u32;host_mono_ns:u64,voltage_v:f64"
+        RecordingTopic.ClockAnchor => "CLK1:source_domain:u8,method:u8,reserved:u16,source_us:u64,host_monotonic_ns:u64,host_wall_unix_ns:u64"
+    }
+}
+
+pub fn RecordingTopic.encoding(_topic: RecordingTopic) -> str {
+    "speckle-bin-v1"
+}
+
+pub fn RecordingTopic.from_topic(topic: str) -> Option<RecordingTopic> {
+    if topic == "/events" {
+        return .Some(RecordingTopic.Event)
+    }
+    if topic == "/triggers" {
+        return .Some(RecordingTopic.Trigger)
+    }
+    if topic == "/dsp/rates" {
+        return .Some(RecordingTopic.Rate)
+    }
+    if topic == "/dsp/frames" {
+        return .Some(RecordingTopic.Frame)
+    }
+    if topic == "/piezo/samples" {
+        return .Some(RecordingTopic.Piezo)
+    }
+    if topic == "/lvdt/samples" {
+        return .Some(RecordingTopic.Lvdt)
+    }
+    if topic == "/clock/anchors" {
+        return .Some(RecordingTopic.ClockAnchor)
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordingIntent {
+    Unknown
+    Bench
+    ResearchDeclared
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordingLoadingMode {
+    Unknown
+    NotApplicable
+    NoContact
+    Pressure
+    Shear
+    Combined
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordingCalibrationStatus {
+    Unknown
+    NotApplicable
+    Uncalibrated
+    OperatorDeclaredCalibrated
+}
+
+pub enum RecordingContextText {
+    Unknown
+    NotApplicable
+    Known(str)
+}
+
+pub struct RecordingContext {
+    pub intent: RecordingIntent = RecordingIntent.Unknown
+    pub loading: RecordingLoadingMode = RecordingLoadingMode.Unknown
+    pub calibration: RecordingCalibrationStatus = RecordingCalibrationStatus.Unknown
+    pub notes: RecordingContextText = RecordingContextText.Unknown
+}
+
+pub struct RecordingMcapWriter {
+    priv bytes: std.bytes.Bytes
+    priv sequence: u32 = 0u32
+    priv message_count: u64 = 0u64
+    priv message_start_time: u64 = 0u64
+    priv message_end_time: u64 = 0u64
+    priv has_messages: bool = false
+    priv event_messages: u64 = 0u64
+    priv trigger_messages: u64 = 0u64
+    priv event_records: u64 = 0u64
+    priv trigger_records: u64 = 0u64
+}
+
+priv fn append_record_header(mut out: std.bytes.Bytes, opcode: u8, body_len: u64) {
+    out.push_byte(opcode)
+    out.push_u64_le(body_len)
+}
+
+priv fn append_mcap_string(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+priv fn append_mcap_empty_map(mut out: std.bytes.Bytes) {
+    out.push_u32_le(0u32)
+}
+
+priv fn append_header_record(mut out: std.bytes.Bytes) {
+    let profile: str = ""
+    let library: str = "Prophesee Capture"
+    let body_len: u64 = 4u64 + profile.len() + 4u64 + library.len()
+    append_record_header(mut out, MCAP_OP_HEADER, body_len)
+    append_mcap_string(mut out, profile)
+    append_mcap_string(mut out, library)
+}
+
+priv fn append_schema_record(
+    mut out: std.bytes.Bytes,
+    schema_id: u16,
+    name: str,
+    encoding: str,
+    schema: str,
+) {
+    let body_len: u64 = 2u64 + 4u64 + name.len() + 4u64 + encoding.len() + 4u64 + schema.len()
+    append_record_header(mut out, MCAP_OP_SCHEMA, body_len)
+    out.push_u16_le(schema_id)
+    append_mcap_string(mut out, name)
+    append_mcap_string(mut out, encoding)
+    out.push_u32_le(schema.len().to_u32())
+    out.push_str(schema)
+}
+
+priv fn append_channel_record(
+    mut out: std.bytes.Bytes,
+    channel_id: u16,
+    schema_id: u16,
+    topic: str,
+    encoding: str,
+) {
+    let body_len: u64 = 2u64 + 2u64 + 4u64 + topic.len() + 4u64 + encoding.len() + 4u64
+    append_record_header(mut out, MCAP_OP_CHANNEL, body_len)
+    out.push_u16_le(channel_id)
+    out.push_u16_le(schema_id)
+    append_mcap_string(mut out, topic)
+    append_mcap_string(mut out, encoding)
+    append_mcap_empty_map(mut out)
+}
+
+priv fn append_event_schema(mut out: std.bytes.Bytes) {
+    append_schema_record(
+        mut out,
+        RECORDING_EVENT_SCHEMA_ID,
+        RecordingTopic.Event.schema_name(),
+        RecordingTopic.Event.encoding(),
+        RecordingTopic.Event.schema_text(),
+    )
+}
+
+priv fn append_trigger_schema(mut out: std.bytes.Bytes) {
+    append_schema_record(
+        mut out,
+        RECORDING_TRIGGER_SCHEMA_ID,
+        RecordingTopic.Trigger.schema_name(),
+        RecordingTopic.Trigger.encoding(),
+        RecordingTopic.Trigger.schema_text(),
+    )
+}
+
+priv fn append_event_channel(mut out: std.bytes.Bytes) {
+    append_channel_record(
+        mut out,
+        RECORDING_EVENT_CHANNEL_ID,
+        RECORDING_EVENT_SCHEMA_ID,
+        RecordingTopic.Event.topic(),
+        RecordingTopic.Event.encoding(),
+    )
+}
+
+priv fn append_trigger_channel(mut out: std.bytes.Bytes) {
+    append_channel_record(
+        mut out,
+        RECORDING_TRIGGER_CHANNEL_ID,
+        RECORDING_TRIGGER_SCHEMA_ID,
+        RecordingTopic.Trigger.topic(),
+        RecordingTopic.Trigger.encoding(),
+    )
+}
+
+priv fn append_message_record(
+    mut out: std.bytes.Bytes,
+    channel_id: u16,
+    sequence: u32,
+    log_time_ns: u64,
+    publish_time_ns: u64,
+    payload: [u8],
+) {
+    let body_len: u64 = 22u64 + payload.len()
+    append_record_header(mut out, MCAP_OP_MESSAGE, body_len)
+    out.push_u16_le(channel_id)
+    out.push_u32_le(sequence)
+    out.push_u64_le(log_time_ns)
+    out.push_u64_le(publish_time_ns)
+    out.push_bytes(payload)
+}
+
+priv fn append_statistics_record(
+    mut out: std.bytes.Bytes,
+    message_count: u64,
+    message_start_time: u64,
+    message_end_time: u64,
+    event_messages: u64,
+    trigger_messages: u64,
+) {
+    let map_bytes: u32 = 20u32
+    let body_len: u64 = 66u64
+    append_record_header(mut out, MCAP_OP_STATISTICS, body_len)
+    out.push_u64_le(message_count)
+    out.push_u16_le(2u16)
+    out.push_u32_le(2u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u64_le(message_start_time)
+    out.push_u64_le(message_end_time)
+    out.push_u32_le(map_bytes)
+    out.push_u16_le(RECORDING_EVENT_CHANNEL_ID)
+    out.push_u64_le(event_messages)
+    out.push_u16_le(RECORDING_TRIGGER_CHANNEL_ID)
+    out.push_u64_le(trigger_messages)
+}
+
+priv fn append_summary_offset_record(
+    mut out: std.bytes.Bytes,
+    group_opcode: u8,
+    group_start: u64,
+    group_length: u64,
+) {
+    append_record_header(mut out, MCAP_OP_SUMMARY_OFFSET, 17u64)
+    out.push_byte(group_opcode)
+    out.push_u64_le(group_start)
+    out.push_u64_le(group_length)
+}
+
+priv fn append_data_end_record(mut out: std.bytes.Bytes) {
+    append_record_header(mut out, MCAP_OP_DATA_END, 4u64)
+    out.push_u32_le(0u32)
+}
+
+priv fn append_footer_record(mut out: std.bytes.Bytes, summary_start: u64, summary_offset_start: u64) {
+    append_record_header(mut out, MCAP_OP_FOOTER, 20u64)
+    out.push_u64_le(summary_start)
+    out.push_u64_le(summary_offset_start)
+    out.push_u32_le(0u32)
+}
+
+priv fn update_message_bounds(mut w: RecordingMcapWriter, log_time_ns: u64) {
+    if !w.has_messages {
+        w.has_messages = true
+        w.message_start_time = log_time_ns
+        w.message_end_time = log_time_ns
+    } else {
+        if log_time_ns < w.message_start_time {
+            w.message_start_time = log_time_ns
+        }
+        if log_time_ns > w.message_end_time {
+            w.message_end_time = log_time_ns
+        }
+    }
+}
+
+pub fn RecordingMcapWriter.new() -> RecordingMcapWriter {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_bytes(MCAP_MAGIC)
+    append_header_record(mut out)
+    append_event_schema(mut out)
+    append_trigger_schema(mut out)
+    append_event_channel(mut out)
+    append_trigger_channel(mut out)
+    RecordingMcapWriter { bytes: out }
+}
+
+pub fn RecordingMcapWriter.write_events(
+    mut w: RecordingMcapWriter,
+    events: [RecordingEvent],
+    geometry: RecordingGeometry,
+    log_time_ns: u64,
+) fails { RecordingError } {
+    let payload: std.bytes.Bytes = encode_recording_events(events, geometry)?
+    let record_count: u64 = events.len()
+    if w.sequence == std.u32.MAX {
+        fail RecordingError.MessageSequenceOverflow
+    }
+    let sequence: u32 = w.sequence
+    w.sequence += 1u32
+    append_message_record(
+        mut w.bytes,
+        RECORDING_EVENT_CHANNEL_ID,
+        sequence,
+        log_time_ns,
+        log_time_ns,
+        payload.view_of(),
+    )
+    w.message_count += 1u64
+    w.event_messages += 1u64
+    w.event_records += record_count
+    update_message_bounds(mut w, log_time_ns)
+}
+
+pub fn RecordingMcapWriter.write_triggers(
+    mut w: RecordingMcapWriter,
+    triggers: [RecordingTrigger],
+    log_time_ns: u64,
+) fails { RecordingError } {
+    let payload: std.bytes.Bytes = encode_recording_triggers(triggers)?
+    let record_count: u64 = triggers.len()
+    if w.sequence == std.u32.MAX {
+        fail RecordingError.MessageSequenceOverflow
+    }
+    let sequence: u32 = w.sequence
+    w.sequence += 1u32
+    append_message_record(
+        mut w.bytes,
+        RECORDING_TRIGGER_CHANNEL_ID,
+        sequence,
+        log_time_ns,
+        log_time_ns,
+        payload.view_of(),
+    )
+    w.message_count += 1u64
+    w.trigger_messages += 1u64
+    w.trigger_records += record_count
+    update_message_bounds(mut w, log_time_ns)
+}
+
+pub fn RecordingMcapWriter.message_record_count(w: RecordingMcapWriter) -> u64 {
+    w.message_count
+}
+
+pub fn RecordingMcapWriter.event_record_count(w: RecordingMcapWriter) -> u64 {
+    w.event_records
+}
+
+pub fn RecordingMcapWriter.trigger_record_count(w: RecordingMcapWriter) -> u64 {
+    w.trigger_records
+}
+
+pub fn RecordingMcapWriter.finish(move w: RecordingMcapWriter) -> std.bytes.Bytes {
+    let message_count: u64 = w.message_count
+    let message_start_time: u64 = w.message_start_time
+    let message_end_time: u64 = w.message_end_time
+    let event_messages: u64 = w.event_messages
+    let trigger_messages: u64 = w.trigger_messages
+    let out = move w.bytes
+    append_data_end_record(mut out)
+    let summary_start: u64 = out.len()
+    let schemas_start: u64 = out.len()
+    append_event_schema(mut out)
+    append_trigger_schema(mut out)
+    let schemas_end: u64 = out.len()
+    let schema_length: u64 = schemas_end - schemas_start
+    let channels_start: u64 = schemas_end
+    append_event_channel(mut out)
+    append_trigger_channel(mut out)
+    let channels_end: u64 = out.len()
+    let channel_length: u64 = channels_end - channels_start
+    let statistics_start: u64 = channels_end
+    append_statistics_record(
+        mut out,
+        message_count,
+        message_start_time,
+        message_end_time,
+        event_messages,
+        trigger_messages,
+    )
+    let statistics_end: u64 = out.len()
+    let statistics_length: u64 = statistics_end - statistics_start
+    let summary_offset_start: u64 = statistics_end
+    append_summary_offset_record(mut out, MCAP_OP_SCHEMA, schemas_start, schema_length)
+    append_summary_offset_record(mut out, MCAP_OP_CHANNEL, channels_start, channel_length)
+    append_summary_offset_record(mut out, MCAP_OP_STATISTICS, statistics_start, statistics_length)
+    append_footer_record(mut out, summary_start, summary_offset_start)
+    out.push_bytes(MCAP_MAGIC)
+    out
+}

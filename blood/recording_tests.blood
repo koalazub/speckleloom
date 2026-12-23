@@ -1,0 +1,580 @@
+namespace prophesee_capture
+
+priv struct McapScan {
+    headers: u64 = 0u64
+    schemas: u64 = 0u64
+    channels: u64 = 0u64
+    event_messages: u64 = 0u64
+    trigger_messages: u64 = 0u64
+    total_messages_seen: u64 = 0u64
+    statistics_records: u64 = 0u64
+    data_end_records: u64 = 0u64
+    summary_offsets: u64 = 0u64
+    footer_records: u64 = 0u64
+    stat_message_count: u64 = 0u64
+    stat_schema_count: u16 = 0u16
+    stat_channel_count: u32 = 0u32
+    stat_attachment_count: u32 = 0u32
+    stat_metadata_count: u32 = 0u32
+    stat_chunk_count: u32 = 0u32
+    stat_message_start_time: u64 = 0u64
+    stat_message_end_time: u64 = 0u64
+    stat_event_messages: u64 = 0u64
+    stat_trigger_messages: u64 = 0u64
+    first_message_channel: u16 = 0u16
+    first_message_sequence: u32 = 0u32
+    first_message_log_time: u64 = 0u64
+    first_message_publish_time: u64 = 0u64
+    second_message_channel: u16 = 0u16
+    second_message_sequence: u32 = 0u32
+    footer_summary_start: u64 = 0u64
+    footer_summary_offset_start: u64 = 0u64
+    trailing_bytes: u64 = 0u64
+}
+
+priv fn require_u8(mut r: std.bytes.Reader) -> u8 fails { std.NotFound } {
+    match r.u8() {
+        .Some(value) => value,
+        .None => fail std.NotFound {},
+    }
+}
+
+priv fn require_u16(mut r: std.bytes.Reader) -> u16 fails { std.NotFound } {
+    match r.u16_le() {
+        .Some(value) => value,
+        .None => fail std.NotFound {},
+    }
+}
+
+priv fn require_u32(mut r: std.bytes.Reader) -> u32 fails { std.NotFound } {
+    match r.u32_le() {
+        .Some(value) => value,
+        .None => fail std.NotFound {},
+    }
+}
+
+priv fn require_u64(mut r: std.bytes.Reader) -> u64 fails { std.NotFound } {
+    match r.u64_le() {
+        .Some(value) => value,
+        .None => fail std.NotFound {},
+    }
+}
+
+priv fn require_skip(mut r: std.bytes.Reader, count: u64) fails { std.NotFound } {
+    if r.skip(count) is .None {
+        fail std.NotFound {}
+    }
+}
+
+priv fn scan_mcap(data: [u8]) -> McapScan fails { std.NotFound } {
+    let r = std.bytes.Reader.new(data)
+    require_skip(mut r, 8u64)?
+    let scan = McapScan {}
+    let done: bool = false
+    while !done {
+        if r.remaining() <= 8u64 {
+            fail std.NotFound {}
+        }
+        let opcode: u8 = require_u8(mut r)?
+        let length: u64 = require_u64(mut r)?
+        if opcode == 1u8 {
+            require_skip(mut r, length)?
+            scan.headers += 1u64
+        } else if opcode == 3u8 {
+            require_skip(mut r, length)?
+            scan.schemas += 1u64
+        } else if opcode == 4u8 {
+            require_skip(mut r, length)?
+            scan.channels += 1u64
+        } else if opcode == 5u8 {
+            if length < 22u64 {
+                fail std.NotFound {}
+            }
+            let channel_id: u16 = require_u16(mut r)?
+            let sequence: u32 = require_u32(mut r)?
+            let log_time: u64 = require_u64(mut r)?
+            let publish_time: u64 = require_u64(mut r)?
+            require_skip(mut r, length - 22u64)?
+            if scan.total_messages_seen == 0u64 {
+                scan.first_message_channel = channel_id
+                scan.first_message_sequence = sequence
+                scan.first_message_log_time = log_time
+                scan.first_message_publish_time = publish_time
+            } else if scan.total_messages_seen == 1u64 {
+                scan.second_message_channel = channel_id
+                scan.second_message_sequence = sequence
+            }
+            scan.total_messages_seen += 1u64
+            if channel_id == RECORDING_EVENT_CHANNEL_ID {
+                scan.event_messages += 1u64
+            } else if channel_id == RECORDING_TRIGGER_CHANNEL_ID {
+                scan.trigger_messages += 1u64
+            }
+        } else if opcode == 11u8 {
+            if length != 66u64 {
+                fail std.NotFound {}
+            }
+            let message_count: u64 = require_u64(mut r)?
+            let schema_count: u16 = require_u16(mut r)?
+            let channel_count: u32 = require_u32(mut r)?
+            let attachment_count: u32 = require_u32(mut r)?
+            let metadata_count: u32 = require_u32(mut r)?
+            let chunk_count: u32 = require_u32(mut r)?
+            let message_start: u64 = require_u64(mut r)?
+            let message_end: u64 = require_u64(mut r)?
+            let map_bytes: u32 = require_u32(mut r)?
+            if map_bytes != 20u32 {
+                fail std.NotFound {}
+            }
+            for _ in 0u64..2u64 {
+                let id: u16 = require_u16(mut r)?
+                let count: u64 = require_u64(mut r)?
+                if id == RECORDING_EVENT_CHANNEL_ID {
+                    scan.stat_event_messages = count
+                } else if id == RECORDING_TRIGGER_CHANNEL_ID {
+                    scan.stat_trigger_messages = count
+                }
+            }
+            scan.stat_message_count = message_count
+            scan.stat_schema_count = schema_count
+            scan.stat_channel_count = channel_count
+            scan.stat_attachment_count = attachment_count
+            scan.stat_metadata_count = metadata_count
+            scan.stat_chunk_count = chunk_count
+            scan.stat_message_start_time = message_start
+            scan.stat_message_end_time = message_end
+            scan.statistics_records += 1u64
+        } else if opcode == 14u8 {
+            require_skip(mut r, length)?
+            scan.summary_offsets += 1u64
+        } else if opcode == 15u8 {
+            require_skip(mut r, length)?
+            scan.data_end_records += 1u64
+        } else if opcode == 2u8 {
+            if length != 20u64 {
+                fail std.NotFound {}
+            }
+            let summary_start: u64 = require_u64(mut r)?
+            let summary_offset_start: u64 = require_u64(mut r)?
+            let _ = require_u32(mut r)?
+            scan.footer_summary_start = summary_start
+            scan.footer_summary_offset_start = summary_offset_start
+            scan.footer_records += 1u64
+            done = true
+        } else {
+            require_skip(mut r, length)?
+        }
+    }
+    scan.trailing_bytes = r.remaining()
+    scan
+}
+
+priv fn event_payload(
+    count: u32,
+    base_us: u64,
+    delta_us: u32,
+    x: u16,
+    y: u16,
+    polarity: u8,
+    pad: u8,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(26u64)
+    out.push_bytes(b"EVB1")
+    out.push_u32_le(count)
+    out.push_u64_le(base_us)
+    out.push_u32_le(delta_us)
+    out.push_u16_le(x)
+    out.push_u16_le(y)
+    out.push_byte(polarity)
+    out.push_byte(pad)
+    out
+}
+
+priv fn trigger_payload(count: u32, t_us: u64, id: u8, rising: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(18u64)
+    out.push_bytes(b"TRG1")
+    out.push_u32_le(count)
+    out.push_u64_le(t_us)
+    out.push_byte(id)
+    out.push_byte(rising)
+    out
+}
+
+test "recording payload codecs round trip exact EVB1 and TRG1 bytes" {
+    let geometry: RecordingGeometry = RecordingGeometry.evk4()
+    let events: Vec<RecordingEvent> = [
+        RecordingEvent { t_us: 1_000_000u64, x: 10u16, y: 20u16, on: true },
+        RecordingEvent { t_us: 1_000_250u64, x: 1279u16, y: 719u16, on: false },
+    ]
+    let event_bytes = encode_recording_events(events.view_of(), geometry)?
+    let event_view = event_bytes.view_of()
+    assert event_view.len() == 36u64
+    assert std.bytes.starts_with(event_view, b"EVB1")
+    assert std.bytes.load_u32_le(event_view, 4u64) == 2u32
+    assert std.bytes.load_u64_le(event_view, 8u64) == 1_000_000u64
+    assert std.bytes.load_u32_le(event_view, 16u64) == 0u32
+    assert std.bytes.load_u16_le(event_view, 20u64) == 10u16
+    assert std.bytes.load_u16_le(event_view, 22u64) == 20u16
+    assert event_view[24u64] == 1u8 && event_view[25u64] == 0u8
+    assert std.bytes.load_u32_le(event_view, 26u64) == 250u32
+    assert std.bytes.load_u16_le(event_view, 30u64) == 1279u16
+    assert std.bytes.load_u16_le(event_view, 32u64) == 719u16
+    assert event_view[34u64] == 0u8 && event_view[35u64] == 0u8
+    let decoded_events = decode_recording_events(event_view, geometry)?
+    assert decoded_events.len() == 2u64
+    assert decoded_events[0u64] == events[0u64]
+    assert decoded_events[1u64] == events[1u64]
+
+    let triggers: Vec<RecordingTrigger> = [
+        RecordingTrigger { t_us: 2_000_000u64, id: 3u8, rising: true },
+        RecordingTrigger { t_us: 2_000_050u64, id: 3u8, rising: false },
+    ]
+    let trigger_bytes = encode_recording_triggers(triggers.view_of())?
+    let trigger_view = trigger_bytes.view_of()
+    assert trigger_view.len() == 28u64
+    assert std.bytes.starts_with(trigger_view, b"TRG1")
+    assert std.bytes.load_u32_le(trigger_view, 4u64) == 2u32
+    assert std.bytes.load_u64_le(trigger_view, 8u64) == 2_000_000u64
+    assert trigger_view[16u64] == 3u8 && trigger_view[17u64] == 1u8
+    assert std.bytes.load_u64_le(trigger_view, 18u64) == 2_000_050u64
+    assert trigger_view[26u64] == 3u8 && trigger_view[27u64] == 0u8
+    let decoded_triggers = decode_recording_triggers(trigger_view)?
+    assert decoded_triggers.len() == 2u64
+    assert decoded_triggers[0u64] == triggers[0u64]
+    assert decoded_triggers[1u64] == triggers[1u64]
+}
+
+test "recording payload decoders reject invalid polarity padding rising magic count and length" {
+    let geometry: RecordingGeometry = RecordingGeometry.evk4()
+    let bad_polarity = event_payload(1u32, 100u64, 0u32, 1u16, 2u16, 2u8, 0u8)
+    let polarity_rejected = try {
+        decode_recording_events(bad_polarity.view_of(), geometry)?;
+        false
+    } catch {
+        RecordingError.InvalidPolarity { value } => value == 2u8,
+        _ => false,
+    }
+    assert polarity_rejected
+
+    let bad_padding = event_payload(1u32, 100u64, 0u32, 1u16, 2u16, 1u8, 7u8)
+    let padding_rejected = try {
+        decode_recording_events(bad_padding.view_of(), geometry)?;
+        false
+    } catch {
+        RecordingError.InvalidPadding { value } => value == 7u8,
+        _ => false,
+    }
+    assert padding_rejected
+
+    let bad_base = event_payload(1u32, 100u64, 5u32, 1u16, 2u16, 1u8, 0u8)
+    let base_rejected = try {
+        decode_recording_events(bad_base.view_of(), geometry)?;
+        false
+    } catch {
+        RecordingError.BaseDeltaNotZero { delta_us } => delta_us == 5u64,
+        _ => false,
+    }
+    assert base_rejected
+
+    let zero_count = event_payload(0u32, 100u64, 0u32, 1u16, 2u16, 1u8, 0u8)
+    let zero_rejected = try {
+        decode_recording_events(zero_count.view_of(), geometry)?;
+        false
+    } catch {
+        RecordingError.InvalidRecordCount { count } => count == 0u64,
+        _ => false,
+    }
+    assert zero_rejected
+
+    let huge_count = event_payload(65_537u32, 100u64, 0u32, 1u16, 2u16, 1u8, 0u8)
+    let huge_rejected = try {
+        decode_recording_events(huge_count.view_of(), geometry)?;
+        false
+    } catch {
+        RecordingError.BatchTooLarge { count } => count == 65_537u64,
+        _ => false,
+    }
+    assert huge_rejected
+
+    let short_events = event_payload(2u32, 100u64, 0u32, 1u16, 2u16, 1u8, 0u8)
+    let short_rejected = try {
+        decode_recording_events(short_events.view_of(), geometry)?;
+        false
+    } catch {
+        RecordingError.PayloadLengthMismatch { expected, actual } => expected == 36u64 && actual == 26u64,
+        _ => false,
+    }
+    assert short_rejected
+
+    let event_magic_payload = trigger_payload(1u32, 100u64, 1u8, 0u8)
+    let magic_rejected = try {
+        decode_recording_events(event_magic_payload.view_of(), geometry)?;
+        false
+    } catch {
+        RecordingError.InvalidMagic => true,
+        _ => false,
+    }
+    assert magic_rejected
+
+    let bad_rising = trigger_payload(1u32, 100u64, 1u8, 2u8)
+    let rising_rejected = try {
+        decode_recording_triggers(bad_rising.view_of())?;
+        false
+    } catch {
+        RecordingError.InvalidRising { value } => value == 2u8,
+        _ => false,
+    }
+    assert rising_rejected
+
+    let short_triggers = trigger_payload(2u32, 100u64, 1u8, 0u8)
+    let triggers_rejected = try {
+        decode_recording_triggers(short_triggers.view_of())?;
+        false
+    } catch {
+        RecordingError.PayloadLengthMismatch { expected, actual } => expected == 28u64 && actual == 18u64,
+        _ => false,
+    }
+    assert triggers_rejected
+}
+
+test "recording encoders reject regressions geometry overflow empty and oversized batches" {
+    let geometry: RecordingGeometry = RecordingGeometry.evk4()
+    let invalid_zero = try {
+        let _ = RecordingGeometry.new(0u32, 720u32)?;
+        false
+    } catch {
+        RecordingError.InvalidGeometry { width, height } => width == 0u32 && height == 720u32,
+        _ => false,
+    }
+    assert invalid_zero
+
+    let invalid_edge = try {
+        let _ = RecordingGeometry.new(65_537u32, 1u32)?;
+        false
+    } catch {
+        RecordingError.GeometryEdgeExceeded { width, height } => width == 65_537u32 && height == 1u32,
+        _ => false,
+    }
+    assert invalid_edge
+
+    let invalid_pixels = try {
+        let _ = RecordingGeometry.new(8001u32, 8000u32)?;
+        false
+    } catch {
+        RecordingError.GeometryPixelsExceeded { width, height } => width == 8001u32 && height == 8000u32,
+        _ => false,
+    }
+    assert invalid_pixels
+
+    let outside = try {
+        let rejected_events: Vec<RecordingEvent> = [
+            RecordingEvent { t_us: 100u64, x: 1280u16, y: 0u16, on: true },
+        ]
+        let _ = encode_recording_events(rejected_events.view_of(), geometry)?;
+        false
+    } catch {
+        RecordingError.EventCoordinateOutsideGeometry { x, y } => x == 1280u16 && y == 0u16,
+        _ => false,
+    }
+    assert outside
+
+    let regressing_events = try {
+        let rejected_events: Vec<RecordingEvent> = [
+            RecordingEvent { t_us: 100u64, x: 1u16, y: 1u16, on: true },
+            RecordingEvent { t_us: 99u64, x: 1u16, y: 1u16, on: false },
+        ]
+        let _ = encode_recording_events(rejected_events.view_of(), geometry)?;
+        false
+    } catch {
+        RecordingError.EventTimestampsRegress => true,
+        _ => false,
+    }
+    assert regressing_events
+
+    let out_of_range_delta = try {
+        let rejected_events: Vec<RecordingEvent> = [
+            RecordingEvent { t_us: 0u64, x: 1u16, y: 1u16, on: true },
+            RecordingEvent { t_us: 4_294_967_296u64, x: 1u16, y: 1u16, on: false },
+        ]
+        let _ = encode_recording_events(rejected_events.view_of(), geometry)?;
+        false
+    } catch {
+        RecordingError.EventDeltaOutOfRange { delta_us } => delta_us == 4_294_967_296u64,
+        _ => false,
+    }
+    assert out_of_range_delta
+
+    let regressing_triggers = try {
+        let rejected_triggers: Vec<RecordingTrigger> = [
+            RecordingTrigger { t_us: 100u64, id: 1u8, rising: true },
+            RecordingTrigger { t_us: 99u64, id: 1u8, rising: false },
+        ]
+        let _ = encode_recording_triggers(rejected_triggers.view_of())?;
+        false
+    } catch {
+        RecordingError.TriggerTimestampsRegress => true,
+        _ => false,
+    }
+    assert regressing_triggers
+
+    let empty_events: Vec<RecordingEvent> = []
+    let empty_event_rejected = try {
+        let _ = encode_recording_events(empty_events.view_of(), geometry)?;
+        false
+    } catch {
+        RecordingError.EmptyBatch => true,
+        _ => false,
+    }
+    assert empty_event_rejected
+
+    let empty_triggers: Vec<RecordingTrigger> = []
+    let empty_trigger_rejected = try {
+        let _ = encode_recording_triggers(empty_triggers.view_of())?;
+        false
+    } catch {
+        RecordingError.EmptyBatch => true,
+        _ => false,
+    }
+    assert empty_trigger_rejected
+
+    let overflow_payload = event_payload(1u32, std.u64.MAX, 1u32, 0u16, 0u16, 1u8, 0u8)
+    let overflow_rejected = try {
+        decode_recording_events(overflow_payload.view_of(), geometry)?;
+        false
+    } catch {
+        RecordingError.TimestampOverflow => true,
+        _ => false,
+    }
+    assert overflow_rejected
+
+    let invalid_decode_geometry = try {
+        let invalid_geometry = RecordingGeometry { width: 0u32, height: 720u32 }
+        let payload = event_payload(1u32, 100u64, 0u32, 0u16, 0u16, 1u8, 0u8)
+        let _ = decode_recording_events(payload.view_of(), invalid_geometry)?;
+        false
+    } catch {
+        RecordingError.InvalidGeometry { width, height } => width == 0u32 && height == 720u32,
+        _ => false,
+    }
+    assert invalid_decode_geometry
+}
+
+test "recording MCAP writer emits valid records and summary statistics counts" {
+    let geometry: RecordingGeometry = RecordingGeometry.evk4()
+    let writer = RecordingMcapWriter.new()
+    let first_events: Vec<RecordingEvent> = [
+        RecordingEvent { t_us: 1_000u64, x: 10u16, y: 20u16, on: true },
+        RecordingEvent { t_us: 1_250u64, x: 11u16, y: 21u16, on: false },
+    ]
+    writer.write_events(first_events.view_of(), geometry, 5_000_000_000u64)?
+    let triggers: Vec<RecordingTrigger> = [
+        RecordingTrigger { t_us: 1_500u64, id: 2u8, rising: true },
+    ]
+    writer.write_triggers(triggers.view_of(), 6_000_000_000u64)?
+    let later_events: Vec<RecordingEvent> = [
+        RecordingEvent { t_us: 2_000u64, x: 12u16, y: 22u16, on: true },
+    ]
+    writer.write_events(later_events.view_of(), geometry, 4_000_000_000u64)?
+    assert writer.message_record_count() == 3u64
+    assert writer.event_record_count() == 3u64
+    assert writer.trigger_record_count() == 1u64
+    let bytes = writer.finish()
+    let data = bytes.view_of()
+    assert std.bytes.starts_with(data, b"\x89MCAP0\r\n")
+    assert std.bytes.ends_with(data, b"\x89MCAP0\r\n")
+    assert std.bytes.rfind(data, b"speckle.events.v1") is .Some(_)
+    assert std.bytes.rfind(data, b"speckle.triggers.v1") is .Some(_)
+    assert std.bytes.rfind(data, b"EVB1:dt_us:u32,x:u16,y:u16,polarity:u8,pad:u8;t_start_us:u64") is .Some(_)
+    assert std.bytes.rfind(data, b"TRG1:t_us:u64,id:u8,rising:u8") is .Some(_)
+    assert std.bytes.rfind(data, b"/events") is .Some(_)
+    assert std.bytes.rfind(data, b"/triggers") is .Some(_)
+    assert std.bytes.rfind(data, b"speckle-bin-v1") is .Some(_)
+    let scan = scan_mcap(data)?
+    assert scan.trailing_bytes == 8u64
+    assert scan.headers == 1u64
+    assert scan.schemas == 4u64
+    assert scan.channels == 4u64
+    assert scan.event_messages == 2u64
+    assert scan.trigger_messages == 1u64
+    assert scan.total_messages_seen == 3u64
+    assert scan.first_message_channel == RECORDING_EVENT_CHANNEL_ID
+    assert scan.first_message_sequence == 0u32
+    assert scan.first_message_log_time == 5_000_000_000u64
+    assert scan.first_message_publish_time == 5_000_000_000u64
+    assert scan.second_message_channel == RECORDING_TRIGGER_CHANNEL_ID
+    assert scan.second_message_sequence == 1u32
+    assert scan.data_end_records == 1u64
+    assert scan.statistics_records == 1u64
+    assert scan.summary_offsets == 3u64
+    assert scan.footer_records == 1u64
+    assert scan.stat_message_count == 3u64
+    assert scan.stat_schema_count == 2u16
+    assert scan.stat_channel_count == 2u32
+    assert scan.stat_attachment_count == 0u32
+    assert scan.stat_metadata_count == 0u32
+    assert scan.stat_chunk_count == 0u32
+    assert scan.stat_message_start_time == 4_000_000_000u64
+    assert scan.stat_message_end_time == 6_000_000_000u64
+    assert scan.stat_event_messages == 2u64
+    assert scan.stat_trigger_messages == 1u64
+    assert scan.footer_summary_start > 0u64
+    assert scan.footer_summary_offset_start > scan.footer_summary_start
+}
+
+test "recording topic registry preserves exact speckle-bin-v1 topics and schemas" {
+    let topics = recording_topics()
+    assert topics.len() == 7u64
+    assert RecordingTopic.Event.topic() == "/events"
+    assert RecordingTopic.Trigger.topic() == "/triggers"
+    assert RecordingTopic.Rate.topic() == "/dsp/rates"
+    assert RecordingTopic.Frame.topic() == "/dsp/frames"
+    assert RecordingTopic.Piezo.topic() == "/piezo/samples"
+    assert RecordingTopic.Lvdt.topic() == "/lvdt/samples"
+    assert RecordingTopic.ClockAnchor.topic() == "/clock/anchors"
+    assert RecordingTopic.Event.schema_name() == "speckle.events.v1"
+    assert RecordingTopic.Trigger.schema_name() == "speckle.triggers.v1"
+    assert RecordingTopic.Rate.schema_name() == "speckle.rates.v1"
+    assert RecordingTopic.Frame.schema_name() == "speckle.frames.v1"
+    assert RecordingTopic.Piezo.schema_name() == "speckle.piezo.v1"
+    assert RecordingTopic.Lvdt.schema_name() == "speckle.lvdt.v1"
+    assert RecordingTopic.ClockAnchor.schema_name() == "speckle.clock.v1"
+    assert RecordingTopic.Event.schema_text() == "EVB1:dt_us:u32,x:u16,y:u16,polarity:u8,pad:u8;t_start_us:u64"
+    assert RecordingTopic.Trigger.schema_text() == "TRG1:t_us:u64,id:u8,rising:u8"
+    assert RecordingTopic.Rate.schema_text() == "RTE1:center_us:u64,total_hz:f32,on_hz:f32,off_hz:f32,trig_rising_hz:f32"
+    assert RecordingTopic.Frame.schema_text() == "FRM1:frame_center_us:u64,width:u16,height:u16,rgb8"
+    assert RecordingTopic.Piezo.schema_text() == "PZO1:count:u32,t_start_device_us:u64,host_start_mono_ns:u64;dt_us:u32,raw:u16,pad:u16,host_dt_us:u32"
+    assert RecordingTopic.Lvdt.schema_text() == "LVD1:channel:u8,reserved:u8[3],count:u32;host_mono_ns:u64,voltage_v:f64"
+    assert RecordingTopic.ClockAnchor.schema_text() == "CLK1:source_domain:u8,method:u8,reserved:u16,source_us:u64,host_monotonic_ns:u64,host_wall_unix_ns:u64"
+    assert RecordingTopic.Event.encoding() == "speckle-bin-v1"
+    assert recording_message_encoding() == "speckle-bin-v1"
+    let maybe_event = RecordingTopic.from_topic("/events")
+    let .Some(found_event) = maybe_event else { assert false; return }
+    assert found_event == RecordingTopic.Event
+    let maybe_clock = RecordingTopic.from_topic("/clock/anchors")
+    let .Some(found_clock) = maybe_clock else { assert false; return }
+    assert found_clock == RecordingTopic.ClockAnchor
+    assert RecordingTopic.from_topic("/not-a-topic") is .None
+}
+
+test "recording context defaults keep intent loading calibration and notes unknown" {
+    let context = RecordingContext {}
+    assert context.intent is .Unknown
+    assert context.loading is .Unknown
+    assert context.calibration is .Unknown
+    assert context.notes is .Unknown
+    let explicit = RecordingContext {
+        intent: RecordingIntent.ResearchDeclared
+        loading: RecordingLoadingMode.NoContact
+        calibration: RecordingCalibrationStatus.Uncalibrated
+        notes: RecordingContextText.Unknown
+    }
+    assert explicit.intent is .ResearchDeclared
+    assert explicit.loading is .NoContact
+    assert explicit.calibration is .Uncalibrated
+    assert explicit.notes is .Unknown
+    let note_value: RecordingContextText = .Known("operator note")
+    let .Known(note) = note_value else { assert false; return }
+    assert note == "operator note"
+    let not_applicable: RecordingContextText = .NotApplicable
+    assert not_applicable is .NotApplicable
+}

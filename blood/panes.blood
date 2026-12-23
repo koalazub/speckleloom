@@ -1,11 +1,12 @@
 namespace prophesee_capture
 
+@inline
 priv fn surface_header_pane(
     mut v: ui.View<Msg>,
     key: str,
     title: str,
     detail: str,
-    bridge: HardwareState,
+    supervisor_state: HardwareState,
     theme: ui.Theme,
     rem: f32,
     body: |mut ui.View<Msg>| -> (),
@@ -15,7 +16,7 @@ priv fn surface_header_pane(
         v.row("title-row", ui.Box { w: .Fill, h: .Hug, gap: rem * PANE_GAP_REM, align: .Center }, |mut v| {
             v.text("title", title, heading_style(mut v, theme, rem))
             v.space()
-            v.text("bridge", "Supervisor bridge: ${bridge.label()}", body_style(mut v, theme, rem))
+            v.text("supervisor", "Native supervisor: ${supervisor_state.label()}", body_style(mut v, theme, rem))
         })
         v.text("scope", detail, body_style(mut v, theme, rem))
         body(mut v)
@@ -30,6 +31,7 @@ priv fn value_row(mut v: ui.View<Msg>, key: str, label: str, value: str, theme: 
     })
 }
 
+@inline
 priv fn pane_section(
     mut v: ui.View<Msg>,
     key: str,
@@ -57,31 +59,56 @@ priv fn unavailable() -> str {
     HardwareState.Unavailable.label()
 }
 
+priv fn surface_height(stacked: bool) -> ui.Sizing {
+    if stacked { .Hug } else { .Fill }
+}
+
+@inline
+priv fn surface_content_scroll(
+    mut v: ui.View<Msg>,
+    key: str,
+    stacked: bool,
+    rem: f32,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let g: ui.Group = if stacked {
+        v.open_col(key, ui.Box { w: .Fill, h: .Hug, gap: rem * PANE_GAP_REM })
+    } else {
+        v.open_scroll(key, ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM })
+    }
+    defer v.end(move g)
+    body(mut v)
+}
+
 pub fn draw_surface_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
+    let width: f32 = v.width()
+    let height: f32 = v.height()
+    let decision: ShellLayoutDecision = resolve_shell_layout(width, height, RAIL_DEFAULT_WIDTH_REM, false, RAIL_DEFAULT_WIDTH_REM, false)
+    let stacked: bool = !decision.docks_rails()
     match s.surface {
-        ShellSurface.Settings => draw_settings_pane(mut v, s, theme, rem)
-        ShellSurface.DeviceControls => draw_device_controls_pane(mut v, s, theme, rem)
-        ShellSurface.RecordingContext => draw_recording_context_pane(mut v, s, theme, rem)
-        ShellSurface.Provenance => draw_provenance_pane(mut v, s, theme, rem)
-        ShellSurface.About => draw_about_pane(mut v, s, theme, rem)
-        ShellSurface.Replay => draw_replay_pane(mut v, s, theme, rem)
+        ShellSurface.Settings => draw_settings_pane(mut v, s, theme, rem, stacked)
+        ShellSurface.DeviceControls => draw_device_controls_pane(mut v, s, theme, rem, stacked)
+        ShellSurface.RecordingContext => draw_recording_context_pane(mut v, s, theme, rem, stacked)
+        ShellSurface.Provenance => draw_provenance_pane(mut v, s, theme, rem, stacked)
+        ShellSurface.About => draw_about_pane(mut v, s, theme, rem, stacked)
+        ShellSurface.Replay => draw_replay_pane(mut v, s, theme, rem, stacked)
         ShellSurface.Capture => ()
     }
 }
 
-priv fn draw_settings_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
-    v.col("settings-surface", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+priv fn draw_settings_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, stacked: bool) {
+    v.col("settings-surface", ui.Box { w: .Fill, h: surface_height(stacked), gap: rem * PANE_GAP_REM }, |mut v| {
         surface_header_pane(
             mut v,
             "settings-header",
             "Settings",
-            "Preferences require the Rust supervisor bridge; no setting was changed.",
+            "Preferences require the native supervisor; no setting was changed.",
             s.bridge_state,
             theme,
             rem,
             |mut _v| {},
         )
-        v.scroll("settings-scroll", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+        surface_content_scroll(mut v, "settings-scroll", stacked, rem, |mut v| {
             pane_section(mut v, "settings-startup", "Startup", "", theme, rem, |mut v| {
                 value_row(mut v, "settings-startup-source", "Startup source", unknown(), theme, rem)
                 value_row(mut v, "settings-startup-window", "Window size on launch", unknown(), theme, rem)
@@ -118,20 +145,20 @@ priv fn draw_settings_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, re
             })
             pane_section(mut v, "settings-developer", "Developer", "", theme, rem, |mut v| {
                 value_row(mut v, "settings-development-metrics", "Development metrics", unknown(), theme, rem)
-                v.text("settings-developer-note", "Telemetry and raw counters appear only when enabled through the supervisor.", body_style(mut v, theme, rem))
+                v.text("settings-developer-note", "Telemetry and raw counters appear only when enabled through the native supervisor.", body_style(mut v, theme, rem))
             })
             value_row(mut v, "settings-status", "Settings status", unavailable(), theme, rem)
         })
     })
 }
 
-priv fn draw_device_controls_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
-    v.col("device-controls-surface", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+priv fn draw_device_controls_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, stacked: bool) {
+    v.col("device-controls-surface", ui.Box { w: .Fill, h: surface_height(stacked), gap: rem * PANE_GAP_REM }, |mut v| {
         surface_header_pane(
             mut v,
             "device-controls-header",
             "Camera Controls",
-            "Sensor, display and hot-pixel controls require the Rust supervisor bridge.",
+            "Sensor, display and hot-pixel controls require the native supervisor.",
             s.bridge_state,
             theme,
             rem,
@@ -143,8 +170,8 @@ priv fn draw_device_controls_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Th
                 })
             },
         )
-        v.scroll("device-controls-scroll", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
-            pane_section(mut v, "device-live", "Live sensor settings", "Live sensor writes are locked until the supervisor bridge confirms device state.", theme, rem, |mut v| {
+        surface_content_scroll(mut v, "device-controls-scroll", stacked, rem, |mut v| {
+            pane_section(mut v, "device-live", "Live sensor settings", "Live sensor writes are locked until the native supervisor confirms device state.", theme, rem, |mut v| {
                 value_row(mut v, "device-camera-state", "Camera state", s.camera_state.label(), theme, rem)
                 value_row(mut v, "device-write-access", "Write access", unavailable(), theme, rem)
                 value_row(mut v, "device-requested", "Requested configuration", unknown(), theme, rem)
@@ -191,13 +218,13 @@ priv fn draw_device_controls_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Th
     })
 }
 
-priv fn draw_recording_context_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
-    v.col("recording-context-surface", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+priv fn draw_recording_context_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, stacked: bool) {
+    v.col("recording-context-surface", ui.Box { w: .Fill, h: surface_height(stacked), gap: rem * PANE_GAP_REM }, |mut v| {
         surface_header_pane(
             mut v,
             "recording-context-header",
             "Recording Context",
-            "Declarations apply to the next recording; the Rust supervisor bridge is not connected.",
+            "Declarations apply to the next recording; the native supervisor is not connected.",
             s.bridge_state,
             theme,
             rem,
@@ -208,7 +235,7 @@ priv fn draw_recording_context_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.
                 })
             },
         )
-        v.scroll("recording-context-scroll", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+        surface_content_scroll(mut v, "recording-context-scroll", stacked, rem, |mut v| {
             pane_section(mut v, "context-declarations", "Declarations", "Values distinguish unknown from not-applicable; quantities carry units.", theme, rem, |mut v| {
                 value_row(mut v, "context-intent", "Recording intent", unknown(), theme, rem)
                 value_row(mut v, "context-loading", "Loading mode", unknown(), theme, rem)
@@ -216,7 +243,7 @@ priv fn draw_recording_context_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.
                 value_row(mut v, "context-notes", "Operator notes", unknown(), theme, rem)
             })
             pane_section(mut v, "context-status", "Context status", "", theme, rem, |mut v| {
-                value_row(mut v, "context-bridge", "Context editor", unavailable(), theme, rem)
+                value_row(mut v, "context-supervisor", "Context editor", unavailable(), theme, rem)
                 value_row(mut v, "context-phase", "Recording phase", s.recording_label(), theme, rem)
                 value_row(mut v, "context-frozen", "Saved context", unknown(), theme, rem)
             })
@@ -224,8 +251,8 @@ priv fn draw_recording_context_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.
     })
 }
 
-priv fn draw_provenance_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
-    v.col("provenance-surface", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+priv fn draw_provenance_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, stacked: bool) {
+    v.col("provenance-surface", ui.Box { w: .Fill, h: surface_height(stacked), gap: rem * PANE_GAP_REM }, |mut v| {
         surface_header_pane(
             mut v,
             "provenance-header",
@@ -241,7 +268,7 @@ priv fn draw_provenance_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, 
                 })
             },
         )
-        v.scroll("provenance-scroll", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+        surface_content_scroll(mut v, "provenance-scroll", stacked, rem, |mut v| {
             pane_section(mut v, "provenance-file", "File", "", theme, rem, |mut v| {
                 value_row(mut v, "provenance-path", "Path", unknown(), theme, rem)
                 value_row(mut v, "provenance-format", "Format", unknown(), theme, rem)
@@ -275,8 +302,8 @@ priv fn draw_provenance_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, 
     })
 }
 
-priv fn draw_about_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
-    v.col("about-surface", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+priv fn draw_about_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, stacked: bool) {
+    v.col("about-surface", ui.Box { w: .Fill, h: surface_height(stacked), gap: rem * PANE_GAP_REM }, |mut v| {
         surface_header_pane(
             mut v,
             "about-header",
@@ -287,7 +314,7 @@ priv fn draw_about_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: 
             rem,
             |mut _v| {},
         )
-        v.scroll("about-scroll", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+        surface_content_scroll(mut v, "about-scroll", stacked, rem, |mut v| {
             pane_section(mut v, "about-application", "Application", "", theme, rem, |mut v| {
                 value_row(mut v, "about-name", "Application", "Prophesee Capture", theme, rem)
                 value_row(mut v, "about-version", "Version", unknown(), theme, rem)
@@ -305,13 +332,13 @@ priv fn draw_about_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: 
     })
 }
 
-priv fn draw_replay_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
-    v.col("replay-surface", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+priv fn draw_replay_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, stacked: bool) {
+    v.col("replay-surface", ui.Box { w: .Fill, h: surface_height(stacked), gap: rem * PANE_GAP_REM }, |mut v| {
         surface_header_pane(
             mut v,
             "replay-header",
             "Replay",
-            "Replay data, needle and piezo views require real replay input through the Rust supervisor bridge.",
+            "Replay data, needle and piezo views require real replay input through the native supervisor.",
             s.bridge_state,
             theme,
             rem,
@@ -324,7 +351,7 @@ priv fn draw_replay_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem:
                 })
             },
         )
-        v.scroll("replay-content", ui.Box { w: .Fill, h: .Fill, gap: rem * PANE_GAP_REM }, |mut v| {
+        surface_content_scroll(mut v, "replay-content", stacked, rem, |mut v| {
             match s.replay_section {
                 ReplaySection.Controls => draw_replay_controls_section(mut v, s, theme, rem)
                 ReplaySection.Timeline => draw_replay_timeline_section(mut v, s, theme, rem)
@@ -340,7 +367,7 @@ priv fn draw_replay_controls_section(mut v: ui.View<Msg>, s: AppState, theme: ui
         mut v,
         "replay-controls-pane",
         "Replay controls",
-        "Transport controls require the Rust supervisor bridge and a loaded replay recording.",
+        "Transport controls require the native supervisor and a loaded replay recording.",
         theme,
         rem,
         |mut v| {
