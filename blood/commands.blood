@@ -2158,7 +2158,7 @@ priv fn commands_pane_style(mut v: ui.View<CommandMessage>, palette: prophesee_c
 priv fn commands_overlay_layer_style(mut v: ui.View<CommandMessage>, palette: prophesee_capture.Palette) -> ui.StyleId {
     v.style(ui.Style {
         overlay: true
-        blocks_input: false
+        blocks_input: true
         bg: .Some(palette.ui_color(prophesee_capture.PaletteToken.Bg).with_alpha(0.72))
     })
 }
