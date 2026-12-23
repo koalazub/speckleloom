@@ -1,0 +1,662 @@
+namespace prophesee_capture
+
+@derive(Eq, Copy, Show)
+struct LayoutAudit {
+    zero_size: u64 = 0u64
+    outside_viewport: u64 = 0u64
+    clipped_control: u64 = 0u64
+    horizontal_clip: u64 = 0u64
+    nested_scroll: u64 = 0u64
+    tiny_buttons: u64 = 0u64
+    scroll_views: u64 = 0u64
+}
+
+priv fn open_scene(st: AppState, width: f32, height: f32) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(512u64, width, height)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    w
+}
+
+priv fn pack_a11y(w: ui.Scene<Msg>) -> (Vec<ui.engine.A11yNode>, Vec<u8>) {
+    let nodes = Vec.with_capacity<ui.engine.A11yNode>(512u64)
+    let removed: Vec<u64> = []
+    let bytes = Vec.with_capacity<u8>(8192u64)
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    (move nodes, move bytes)
+}
+
+priv fn node_label(n: ui.engine.A11yNode, bytes: Vec<u8>) -> str {
+    let from = n.label_at.to_u64()
+    let end = from + n.label_len.to_u64()
+    if n.label_len == 0u32 || end > bytes.len() { return "" }
+    std.text.from_utf8_slice(bytes.view_of()[from..end]) ?? ""
+}
+
+priv fn node_value(n: ui.engine.A11yNode, bytes: Vec<u8>) -> str {
+    let from = n.value_at.to_u64()
+    let end = from + n.value_len.to_u64()
+    if n.value_len == 0u32 || end > bytes.len() { return "" }
+    std.text.from_utf8_slice(bytes.view_of()[from..end]) ?? ""
+}
+
+priv fn find_node_by_id(nodes: Vec<ui.engine.A11yNode>, id: u64) -> Option<ui.engine.A11yNode> {
+    for n in nodes {
+        if n.id == id { return .Some(n) }
+    }
+    .None
+}
+
+priv fn find_node_by_label(nodes: Vec<ui.engine.A11yNode>, bytes: Vec<u8>, want: str) -> Option<ui.engine.A11yNode> {
+    for n in nodes {
+        if node_label(n, bytes) == want { return .Some(n) }
+    }
+    .None
+}
+
+priv fn find_control_by_label(nodes: Vec<ui.engine.A11yNode>, bytes: Vec<u8>, want: str) -> Option<ui.engine.A11yNode> {
+    let button_role = ui.engine.Role.Button.raw()
+    let switch_role = ui.engine.Role.Switch.raw()
+    let field_role = ui.engine.Role.TextField.raw()
+    for n in nodes {
+        if (n.role == button_role || n.role == switch_role || n.role == field_role) && node_label(n, bytes) == want {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn node_text_contains(n: ui.engine.A11yNode, bytes: Vec<u8>, needle: str) -> bool {
+    node_label(n, bytes).contains(needle) || node_value(n, bytes).contains(needle)
+}
+
+priv fn any_text_contains(nodes: Vec<ui.engine.A11yNode>, bytes: Vec<u8>, needle: str) -> bool {
+    for n in nodes {
+        if node_text_contains(n, bytes, needle) { return true }
+    }
+    false
+}
+
+priv fn any_text_contains_ci(nodes: Vec<ui.engine.A11yNode>, bytes: Vec<u8>, needle_lower: str) -> bool {
+    for n in nodes {
+        if std.text.lower(node_label(n, bytes)).contains(needle_lower) || std.text.lower(node_value(n, bytes)).contains(needle_lower) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn node_with_both(nodes: Vec<ui.engine.A11yNode>, bytes: Vec<u8>, first: str, second: str) -> bool {
+    for n in nodes {
+        if node_text_contains(n, bytes, first) && node_text_contains(n, bytes, second) { return true }
+    }
+    false
+}
+
+priv fn count_exact_label(nodes: Vec<ui.engine.A11yNode>, bytes: Vec<u8>, want: str) -> u64 {
+    let count = 0u64
+    for n in nodes {
+        if node_label(n, bytes) == want { count += 1u64 }
+    }
+    count
+}
+
+priv fn count_lower_label(nodes: Vec<ui.engine.A11yNode>, bytes: Vec<u8>, want_lower: str) -> u64 {
+    let count = 0u64
+    for n in nodes {
+        if std.text.lower(node_label(n, bytes)) == want_lower { count += 1u64 }
+    }
+    count
+}
+
+priv fn abs_a11y_rect(nodes: Vec<ui.engine.A11yNode>, n: ui.engine.A11yNode) -> ui.Rect {
+    let x = n.x
+    let y = n.y
+    let parent = n.parent
+    let steps = 0u64
+    while parent != 0u64 && steps < 64u64 {
+        match find_node_by_id(nodes, parent) {
+            .Some(p) => {
+                x += p.x
+                y += p.y
+                parent = p.parent
+                steps += 1u64
+            }
+            .None => { parent = 0u64 }
+        }
+    }
+    ui.Rect.new(x, y, n.w, n.h)
+}
+
+priv fn is_container_kind(k: ui.engine.Kind) -> bool {
+    match k {
+        ui.engine.Kind.Row { align: _ } => true
+        ui.engine.Kind.Col { align: _ } => true
+        ui.engine.Kind.Stack => true
+        ui.engine.Kind.Scroll => true
+        ui.engine.Kind.Grid { at: _, cols: _ } => true
+        ui.engine.Kind.List { at: _ } => true
+        ui.engine.Kind.Text => false
+        ui.engine.Kind.Button => false
+        ui.engine.Kind.Spacer => false
+        ui.engine.Kind.Icon => false
+        ui.engine.Kind.Surface { slot: _ } => false
+    }
+}
+
+priv fn scroll_ancestor_count(d: ui.engine.Decl, index: u64) -> u64 {
+    let count = 0u64
+    let cur = d.parent[index]
+    let steps = 0u64
+    while cur != ui.NO_NODE && steps < 256u64 {
+        if d.kind[cur.to_u64()] is ui.engine.Kind.Scroll { count += 1u64 }
+        cur = d.parent[cur.to_u64()]
+        steps += 1u64
+    }
+    count
+}
+
+priv fn has_scroll_ancestor(d: ui.engine.Decl, index: u64) -> bool {
+    scroll_ancestor_count(d, index) > 0u64
+}
+
+priv fn rect_intersection(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let x0 = if a.x > b.x { a.x } else { b.x }
+    let y0 = if a.y > b.y { a.y } else { b.y }
+    let ar = a.x + a.w
+    let ab = a.y + a.h
+    let br = b.x + b.w
+    let bb = b.y + b.h
+    let x1 = if ar < br { ar } else { br }
+    let y1 = if ab < bb { ab } else { bb }
+    ui.Rect.new(x0, y0, if x1 > x0 { x1 - x0 } else { 0.0 }, if y1 > y0 { y1 - y0 } else { 0.0 })
+}
+
+priv fn audit_layout(w: ui.Scene<Msg>, width: f32, height: f32) -> LayoutAudit {
+    let audit = LayoutAudit {
+        zero_size: 0u64
+        outside_viewport: 0u64
+        clipped_control: 0u64
+        horizontal_clip: 0u64
+        nested_scroll: 0u64
+        tiny_buttons: 0u64
+        scroll_views: 0u64
+    }
+    let d = w.slab.v.decl
+    let s = w.slab.shown
+    let n = d.len()
+    for i in 0..n {
+        let k = d.kind[i]
+        let depth = scroll_ancestor_count(d, i)
+        if depth > 1u64 { audit.nested_scroll += 1u64 }
+        if k is ui.engine.Kind.Scroll && s.alpha[i] > 0.02 { audit.scroll_views += 1u64 }
+        let is_text = k is ui.engine.Kind.Text
+        let is_button = k is ui.engine.Kind.Button
+        if !(is_text || is_button) { continue }
+        if s.alpha[i] <= 0.02 { continue }
+        let r = s.presented[i]
+        let clip = s.clip[i]
+        let has_clip = !ui.engine.is_no_clip(clip) && clip.w > 0.0 && clip.h > 0.0
+        let vis = if has_clip { rect_intersection(r, clip) } else { r }
+        let in_scroll = has_scroll_ancestor(d, i)
+        if r.w <= 0.0 || r.h <= 0.0 { audit.zero_size += 1u64 }
+        if is_button && r.h + 0.01 < MIN_CONTROL_HEIGHT_PT { audit.tiny_buttons += 1u64 }
+        if in_scroll {
+            if r.x < -1.0 || r.x + r.w > width + 1.0 { audit.horizontal_clip += 1u64 }
+            if has_clip && vis.w + 1.0 < r.w { audit.horizontal_clip += 1u64 }
+        } else {
+            if r.x < -1.0 || r.y < -1.0 || r.x + r.w > width + 1.0 || r.y + r.h > height + 1.0 {
+                audit.outside_viewport += 1u64
+            }
+            if has_clip && (vis.w + 1.0 < r.w || vis.h + 1.0 < r.h) {
+                audit.clipped_control += 1u64
+            }
+        }
+    }
+    audit
+}
+
+priv fn low_contrast_findings(w: ui.Scene<Msg>, mode: VisualThemeMode) -> u64 {
+    let out: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(w, ui.ContrastConfig { theme: mode.theme(), min_text: WCAG_AA_TEXT_MIN, min_ui: WCAG_AA_UI_MIN }, mut out)
+    let count = 0u64
+    for f in out {
+        if f.rule is .LowContrast { count += 1u64 }
+    }
+    count
+}
+
+priv fn has_cross_theme_container(w: ui.Scene<Msg>, mode: VisualThemeMode) -> bool {
+    let d = w.slab.v.decl
+    let s = w.slab.shown
+    let n = d.len()
+    let base_bg = match mode {
+        VisualThemeMode.Dark => ui.Theme.dark().bg
+        VisualThemeMode.Light => ui.Theme.light().bg
+    }
+    for i in 0..n {
+        if s.alpha[i] <= 0.02 { continue }
+        if !is_container_kind(d.kind[i]) { continue }
+        let st = s.style[i]
+        if st.overlay { continue }
+        match st.bg {
+            .Some(bg) => {
+                if bg.a <= 0.02 { continue }
+                let eff = if bg.a >= 0.99 { bg } else { color_over(base_bg, bg) }
+                let lum = color_luminance(eff)
+                if mode is VisualThemeMode.Light {
+                    if lum < 0.35 { return true }
+                } else {
+                    if lum > 0.45 { return true }
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn disabled_reason_ok(n: ui.engine.A11yNode, bytes: Vec<u8>) -> bool {
+    if n.value_len > 0u32 { return true }
+    let label = std.text.lower(node_label(n, bytes))
+    label.contains("unavailable") || label.contains("disabled") || label.contains("no preview") || label.contains("not available") || label.contains("connect") || label.contains("requires")
+}
+
+priv fn stale_copy_in_text(text: str) -> bool {
+    sources_contain_stale_ui_copy(text)
+}
+
+priv fn unlabeled_diagnostic_count(nodes: Vec<ui.engine.A11yNode>, bytes: Vec<u8>) -> u64 {
+    let bad = 0u64
+    let label_role = ui.engine.Role.Label.raw()
+    for n in nodes {
+        let label = node_label(n, bytes)
+        if label == "Unknown" || label == "Unavailable" || label == "ON" || label == "OFF" {
+            let siblings = 0u64
+            for m in nodes {
+                if m.parent == n.parent && m.role == label_role && node_label(m, bytes).len() > 0u64 {
+                    siblings += 1u64
+                }
+            }
+            if siblings < 2u64 { bad += 1u64 }
+        }
+    }
+    bad
+}
+
+test "visual contract models cover WCAG contrast sRGB capture titlebar clearance and plot metadata" {
+    let dark = VisualPalette.canonical(VisualThemeMode.Dark)
+    let light = VisualPalette.canonical(VisualThemeMode.Light)
+    assert dark.compliant()
+    assert light.compliant()
+    assert dark.text_aa() && dark.ui_aa() && dark.polarity_ok()
+    assert light.text_aa() && light.ui_aa() && light.polarity_ok()
+
+    assert ui.tokens.contrast_ratio(0xffffffu32, 0x000000u32) >= 20.99
+    assert ui.tokens.meets_aa(0x767676u32, 0xffffffu32)
+    assert !ui.tokens.meets_aa(0x777777u32, 0xffffffu32)
+    assert !ui.tokens.meets_aa_large(0xe4e4e7u32, 0xf4f4f5u32)
+
+    let bad_text = VisualPalette { text: 0xffffffu32, bg: 0xffffffu32, ..light }
+    assert !bad_text.text_aa()
+    let bad_ui = VisualPalette { border: 0xe4e4e7u32, surface: 0xf4f4f5u32, ..light }
+    assert !bad_ui.ui_aa()
+    let mixed = VisualPalette { bg: 0x111113u32, surface: 0x18181bu32, ..light }
+    assert !mixed.polarity_ok()
+    assert !mixed.compliant()
+
+    let clean = clean_capture_format()
+    assert clean.clean()
+    assert CaptureEncoding.Srgb8Bit.bit_depth() == 8u16
+    assert !CaptureEncoding.Hdr16Bit.clean_capture()
+    let hdr = CaptureFormat { encoding: .Hdr16Bit, ..clean }
+    assert !hdr.clean()
+    let ringing = CaptureFormat { double_outline: true, ..clean }
+    assert !ringing.clean()
+    let linear = CaptureFormat { nearest_filter: false, ..clean }
+    assert !linear.clean()
+    for i in 0..256u64 {
+        let byte = i.to_u8()
+        assert ui.linear_to_srgb_u8(ui.srgb_u8_to_linear(byte)) == byte
+    }
+    assert PREVIEW_BACKGROUND_RGBA[3] == 255u8
+    assert PREVIEW_POSITIVE_RGBA[3] == 255u8
+    assert PREVIEW_NEGATIVE_RGBA[3] == 255u8
+
+    assert titlebar_clearance_ok(ui.Rect.new(titlebar_inset_pt(MIN_REM), 8.0, 160.0, 20.0), MIN_REM)
+    assert titlebar_inset_pt(MIN_REM) >= MACOS_TRAFFIC_LIGHT_CLEARANCE_PT
+    assert !titlebar_clearance_ok(ui.Rect.new(12.0, 8.0, 160.0, 20.0), MIN_REM)
+    assert titlebar_clearance_ok(ui.Rect.new(12.0, MACOS_TRAFFIC_LIGHT_HEIGHT_PT, 160.0, 20.0), MIN_REM)
+
+    let image = ui.Rect.new(10.0, 10.0, 160.0, 90.0)
+    let vp = ui.Rect.new(0.0, 0.0, 200.0, 120.0)
+    assert preview_fits_viewport(image, vp)
+    assert preview_aspect_ok(image)
+    assert !preview_fits_viewport(ui.Rect.new(10.0, 10.0, 160.0, 120.0), vp)
+    assert !preview_aspect_ok(ui.Rect.new(10.0, 10.0, 100.0, 100.0))
+
+    assert preview_badge_label(.Camera, true) == "Live"
+    assert preview_badge_label(.Synthetic, true) == "Synthetic"
+    assert preview_badge_label(.Replay, true) == "Replay"
+    assert preview_badge_label(.Synthetic, false) == "No preview frame yet"
+
+    for kind in [PlotKind.NeedlePosition, PlotKind.LvdtVoltage, PlotKind.PiezoContact, PlotKind.ShakerWaveform, PlotKind.EventRate] {
+        let c = PlotContract.required(kind, PlotProvenance.Live)
+        assert c.complete()
+        assert kind.axis_label().len() > 0u64
+        assert kind.unit_label().len() > 0u64
+        assert kind.legend_label().len() > 0u64
+        let no_axes = PlotContract { has_axes: false, ..c }
+        assert !no_axes.complete()
+        let no_units = PlotContract { has_units: false, ..c }
+        assert !no_units.complete()
+        let no_legend = PlotContract { has_legend: false, ..c }
+        assert !no_legend.complete()
+        let no_badge = PlotContract { has_badge: false, ..c }
+        assert !no_badge.complete()
+        let synthetic = PlotContract.required(kind, PlotProvenance.Synthetic)
+        assert synthetic.complete()
+        assert synthetic.provenance.badge() == "Synthetic"
+        assert synthetic.provenance.badge() != PlotProvenance.Live.badge()
+    }
+
+    assert diagnostic_row_labeled("Requested values", "Unknown")
+    assert !diagnostic_row_labeled("", "Unknown")
+    assert !diagnostic_row_labeled("Requested values", "")
+    assert control_contract_ok("Pause preview", ui.key("pause"), 24.0, false, "")
+    assert !control_contract_ok("", ui.key("pause"), 24.0, false, "")
+    assert !control_contract_ok("Pause preview", ui.NO_KEY, 24.0, false, "")
+    assert !control_contract_ok("Pause preview", ui.key("pause"), 23.0, false, "")
+    assert control_contract_ok("Pause preview", ui.key("pause"), 24.0, true, "Preview unavailable")
+    assert !control_contract_ok("Pause preview", ui.key("pause"), 24.0, true, "")
+    assert source_has_hardcoded_style_literal("let pad = rem * 0.75")
+    assert !source_has_hardcoded_style_literal("let pad = rem * PANE_PAD_REM")
+    assert sources_contain_stale_ui_copy("Rune forks")
+    assert !sources_contain_stale_ui_copy("Native supervisor ready")
+    assert ui_theme_matches_mode(ui.Theme.dark(), VisualThemeMode.Dark)
+    assert ui_theme_matches_mode(ui.Theme.light(), VisualThemeMode.Light)
+    assert color_meets_text_aa(ui.Theme.dark().text, ui.Theme.dark().bg)
+    assert color_meets_text_aa(ui.Theme.light().text, ui.Theme.light().bg)
+    assert color_meets_text_aa(ui.Theme.dark().muted, ui.Theme.dark().surface)
+    assert color_meets_text_aa(ui.Theme.light().muted, ui.Theme.light().surface)
+    assert color_meets_ui_aa(ui.Theme.dark().accent, ui.Theme.dark().bg)
+    assert color_meets_ui_aa(ui.Theme.light().accent, ui.Theme.light().bg)
+
+    std.test.expect(
+        visual_contract_summary(),
+        "titlebar_safe=true\ntitlebar_collision_rejected=true\ncapture=srgb8|bits=8|clean=true\ndark=dark:text_bg=true,muted_surface=true,border_surface=true,accent_ink=true,polarity=true\nlight=light:text_bg=true,muted_surface=true,border_surface=true,accent_ink=true,polarity=true\npreview_live=Live\npreview_synthetic=Synthetic\n",
+    )
+    std.test.expect(
+        plot_contract_summary(),
+        "needle_position|axes=Time (ms) / Needle position (µm)|unit=µm|legend=Needle position|badge=Live|ok=true\nlvdt_voltage|axes=Time (ms) / LVDT voltage (V)|unit=V|legend=LVDT voltage|badge=Live|ok=true\npiezo_contact|axes=Time (ms) / Piezo signal (mV)|unit=mV|legend=Piezo contact|badge=Live|ok=true\nshaker_waveform|axes=Time (ms) / Wavegen drive (Vpp)|unit=Vpp|legend=Shaker command|badge=Live|ok=true\nevent_rate|axes=Time (ms) / Event rate (Mev/s)|unit=Mev/s|legend=Event rate|badge=Live|ok=true\n",
+    )
+}
+
+test "macOS traffic light clearance keeps the title unobstructed in headless shell" {
+    for pair in [(1100.0f32, 800.0f32), (900.0f32, 700.0f32), (640.0f32, 480.0f32), (740.0f32, 900.0f32)] {
+        let (width, height) = pair
+        for light in [false, true] {
+            let st = AppState {}
+            st.theme_light = light
+            let scene = open_scene(st, width, height)
+            let (nodes, bytes) = pack_a11y(scene)
+            let .Some(title) = find_node_by_label(nodes, bytes, "Prophesee Capture") else { assert false; return }
+            let rect = abs_a11y_rect(nodes, title)
+            assert rect.w > 0.0 && rect.h > 0.0
+            assert titlebar_clearance_ok(rect, rem_size_for_width(width))
+        }
+    }
+}
+
+test "blood surfaces keep WCAG AA contrast and one coherent palette in dark and light" {
+    let surfaces = [
+        ShellSurface.Capture,
+        ShellSurface.Settings,
+        ShellSurface.DeviceControls,
+        ShellSurface.RecordingContext,
+        ShellSurface.Provenance,
+        ShellSurface.About,
+        ShellSurface.Replay,
+    ]
+    for surface in surfaces {
+        for mode in [VisualThemeMode.Dark, VisualThemeMode.Light] {
+            let st = AppState {}
+            st.surface = surface
+            st.theme_light = mode is .Light
+            let scene = open_scene(st, 1100.0, 800.0)
+            assert low_contrast_findings(scene, mode) == 0u64
+            assert !has_cross_theme_container(scene, mode)
+            let (nodes, bytes) = pack_a11y(scene)
+            for n in nodes {
+                assert !stale_copy_in_text(node_label(n, bytes))
+                assert !stale_copy_in_text(node_value(n, bytes))
+            }
+        }
+    }
+    let st_light = AppState {}
+    st_light.theme_light = true
+    st_light.surface = ShellSurface.Replay
+    st_light.replay_section = ReplaySection.Needle
+    let light_scene = open_scene(st_light, 1100.0, 800.0)
+    assert low_contrast_findings(light_scene, VisualThemeMode.Light) == 0u64
+    assert !has_cross_theme_container(light_scene, VisualThemeMode.Light)
+    st_light.replay_section = ReplaySection.Piezo
+    let light_piezo = open_scene(st_light, 1100.0, 800.0)
+    assert low_contrast_findings(light_piezo, VisualThemeMode.Light) == 0u64
+    assert !has_cross_theme_container(light_piezo, VisualThemeMode.Light)
+}
+
+test "stacked and compact headless layouts stay scrollable and unclipped" {
+    let surfaces = [
+        ShellSurface.Capture,
+        ShellSurface.Settings,
+        ShellSurface.DeviceControls,
+        ShellSurface.RecordingContext,
+        ShellSurface.Provenance,
+        ShellSurface.About,
+        ShellSurface.Replay,
+    ]
+    for pair in [(640.0f32, 480.0f32), (900.0f32, 700.0f32), (740.0f32, 900.0f32), (1100.0f32, 800.0f32), (1440.0f32, 480.0f32)] {
+        let (width, height) = pair
+        let decision = resolve_shell_layout(width, height, RAIL_DEFAULT_WIDTH_REM, false, RAIL_DEFAULT_WIDTH_REM, false)
+        for surface in surfaces {
+            let st = AppState {}
+            st.surface = surface
+            if surface is .Capture {
+                let slot = ui.ExternalSlot { raw: 1u32 }
+                st.preview_image = ui.ImageId.external(slot)
+                st.preview_sequence = 1u64
+            }
+            if surface is .Replay {
+                st.replay_section = ReplaySection.Timeline
+            }
+            let scene = open_scene(st, width, height)
+            let audit = audit_layout(scene, width, height)
+            assert audit.zero_size == 0u64
+            assert audit.outside_viewport == 0u64
+            assert audit.clipped_control == 0u64
+            assert audit.horizontal_clip == 0u64
+            assert audit.nested_scroll == 0u64
+            assert audit.tiny_buttons == 0u64
+            if !decision.docks_rails() {
+                assert audit.scroll_views > 0u64
+            }
+        }
+
+        let capture = AppState {}
+        let slot = ui.ExternalSlot { raw: 1u32 }
+        capture.preview_image = ui.ImageId.external(slot)
+        capture.preview_sequence = 3u64
+        let scene = open_scene(capture, width, height)
+        let root = ui.key("capture-root")
+        let body = root.child("capture-shell").child("capture-body")
+        let preview = body.child("preview-pane")
+        let viewport = preview.child("preview-viewport")
+        let image = viewport.child("preview-image-fit").child("preview-image")
+        let snapshots = ui.snapshot_rects(scene, [preview, viewport, image])
+        assert snapshots.len() == 3u64
+        let .Some(prect) = scene.rect_of(preview) else { assert false; return }
+        let .Some(vrect) = scene.rect_of(viewport) else { assert false; return }
+        let .Some(irect) = scene.rect_of(image) else { assert false; return }
+        if !decision.docks_rails() {
+            assert prect.h >= STACKED_PREVIEW_MIN_HEIGHT_PT
+            assert vrect.h >= STACKED_PREVIEW_MIN_HEIGHT_PT * 0.75
+        }
+        assert preview_fits_viewport(irect, vrect)
+        assert preview_aspect_ok(irect)
+    }
+}
+
+test "headless panes expose accessible names focus rings disabled reasons and truthful labels" {
+    let surfaces = [
+        ShellSurface.Capture,
+        ShellSurface.Settings,
+        ShellSurface.DeviceControls,
+        ShellSurface.RecordingContext,
+        ShellSurface.Provenance,
+        ShellSurface.About,
+        ShellSurface.Replay,
+    ]
+    let button_role = ui.engine.Role.Button.raw()
+    let switch_role = ui.engine.Role.Switch.raw()
+    let field_role = ui.engine.Role.TextField.raw()
+    for surface in surfaces {
+        let st = AppState {}
+        st.surface = surface
+        let scene = open_scene(st, 1100.0, 800.0)
+        let (nodes, bytes) = pack_a11y(scene)
+        assert nodes.len() > 0u64
+        assert unlabeled_diagnostic_count(nodes, bytes) == 0u64
+        for n in nodes {
+            let interactive = n.role == button_role || n.role == switch_role || n.role == field_role
+            if interactive {
+                assert n.label_len > 0u32
+                if (n.flags & ui.DISABLED) != 0u8 {
+                    assert disabled_reason_ok(n, bytes)
+                }
+            }
+            assert !stale_copy_in_text(node_label(n, bytes))
+            assert !stale_copy_in_text(node_value(n, bytes))
+        }
+        assert count_exact_label(nodes, bytes, "Camera") <= 1u64
+        assert count_exact_label(nodes, bytes, "Open Recording") <= 1u64
+        assert count_lower_label(nodes, bytes, "pause preview") <= 1u64
+
+        let d = scene.slab.v.decl
+        let shown = scene.slab.shown
+        let button_count = 0u64
+        for i in 0..d.len() {
+            if shown.alpha[i] > 0.02 && d.kind[i] is ui.engine.Kind.Button {
+                button_count += 1u64
+                let style = shown.style[i]
+                assert style.focus_for != ui.NO_KEY
+                assert shown.presented[i].h + 0.01 >= MIN_CONTROL_HEIGHT_PT
+            }
+        }
+        assert button_count > 0u64
+    }
+}
+
+test "selected source controls expose their selected state" {
+    let camera_state = AppState {}
+    let cam_scene = open_scene(camera_state, 1100.0, 800.0)
+    let (cam_nodes, cam_bytes) = pack_a11y(cam_scene)
+    let .Some(cam_selected) = find_control_by_label(cam_nodes, cam_bytes, "Camera") else { assert false; return }
+    assert (cam_selected.flags & (ui.SELECTED | ui.CHECKED)) != 0u8
+    let .Some(cam_not_syn) = find_control_by_label(cam_nodes, cam_bytes, "Synthetic") else { assert false; return }
+    assert (cam_not_syn.flags & (ui.SELECTED | ui.CHECKED)) == 0u8
+
+    let synthetic_state = AppState {}
+    synthetic_state.selected_source = 1u64
+    let syn_scene = open_scene(synthetic_state, 1100.0, 800.0)
+    let (syn_nodes, syn_bytes) = pack_a11y(syn_scene)
+    let .Some(syn_selected) = find_control_by_label(syn_nodes, syn_bytes, "Synthetic") else { assert false; return }
+    assert (syn_selected.flags & (ui.SELECTED | ui.CHECKED)) != 0u8
+    let .Some(syn_not_cam) = find_control_by_label(syn_nodes, syn_bytes, "Camera") else { assert false; return }
+    assert (syn_not_cam.flags & (ui.SELECTED | ui.CHECKED)) == 0u8
+}
+
+test "preview badges and controls stay truthful for unavailable running synthetic and camera states" {
+    let default_state = AppState {}
+    assert default_state.source_label() == "Camera"
+    let scene = open_scene(default_state, 1100.0, 800.0)
+    let (nodes, bytes) = pack_a11y(scene)
+    assert any_text_contains(nodes, bytes, "Source: Camera")
+    assert node_with_both(nodes, bytes, "EVK4", "Unknown")
+    assert !any_text_contains(nodes, bytes, "EVK4 · Ready")
+    assert !any_text_contains(nodes, bytes, "EVK4 · Unavailable")
+    assert !any_text_contains(nodes, bytes, "Source: Synthetic")
+    assert !any_text_contains_ci(nodes, bytes, "preview stopped")
+    let button_role = ui.engine.Role.Button.raw()
+    for n in nodes {
+        if n.role == button_role {
+            let label = std.text.lower(node_label(n, bytes))
+            if label.contains("preview") && (label.contains("pause") || label.contains("fit") || label.contains("zoom")) {
+                assert (n.flags & ui.DISABLED) != 0u8
+                assert disabled_reason_ok(n, bytes)
+            }
+        }
+    }
+
+    let synthetic = AppState {}
+    synthetic.selected_source = 1u64
+    let slot = ui.ExternalSlot { raw: 1u32 }
+    synthetic.preview_image = ui.ImageId.external(slot)
+    synthetic.preview_sequence = 7u64
+    assert synthetic.source_label() == "Synthetic"
+    let syn_scene = open_scene(synthetic, 1100.0, 800.0)
+    let (syn_nodes, syn_bytes) = pack_a11y(syn_scene)
+    assert any_text_contains(syn_nodes, syn_bytes, "Source: Synthetic")
+    assert !any_text_contains(syn_nodes, syn_bytes, "Source: Camera")
+    assert !any_text_contains(syn_nodes, syn_bytes, "No preview frame yet")
+    assert !any_text_contains_ci(syn_nodes, syn_bytes, "preview stopped")
+    assert !any_text_contains_ci(syn_nodes, syn_bytes, "preview unavailable")
+    for n in syn_nodes {
+        if n.role == button_role && std.text.lower(node_label(n, syn_bytes)) == "pause preview" {
+            assert (n.flags & ui.DISABLED) == 0u8
+        }
+    }
+
+    for camera_state in [HardwareState.Unknown, HardwareState.Ready, HardwareState.Unavailable] {
+        let st = AppState {}
+        st.camera_state = camera_state
+        let camera_scene = open_scene(st, 1100.0, 800.0)
+        let (camera_nodes, camera_bytes) = pack_a11y(camera_scene)
+        assert node_with_both(camera_nodes, camera_bytes, "EVK4", camera_state.label())
+        if camera_state is .Unknown {
+            assert !any_text_contains(camera_nodes, camera_bytes, "EVK4 · Ready")
+            assert !any_text_contains(camera_nodes, camera_bytes, "EVK4 · Unavailable")
+        }
+        if camera_state is .Ready {
+            assert !any_text_contains(camera_nodes, camera_bytes, "EVK4 · Unknown")
+            assert !any_text_contains(camera_nodes, camera_bytes, "EVK4 · Unavailable")
+        }
+        if camera_state is .Unavailable {
+            assert !any_text_contains(camera_nodes, camera_bytes, "EVK4 · Unknown")
+            assert !any_text_contains(camera_nodes, camera_bytes, "EVK4 · Ready")
+        }
+    }
+
+    let replay = AppState {}
+    replay.selected_source = 2u64
+    assert replay.source_label() == "Replay"
+    let replay_scene = open_scene(replay, 1100.0, 800.0)
+    let (replay_nodes, replay_bytes) = pack_a11y(replay_scene)
+    assert any_text_contains(replay_nodes, replay_bytes, "Source: Replay")
+    assert !any_text_contains(replay_nodes, replay_bytes, "Source: Camera")
+}
+
+test "production UI sources remove stale migration copy and hardcoded style literals" {
+    provide { std.sys.SystemFs } {
+        for name in ["shell.blood", "panes.blood", "state.blood", "layout.blood"] {
+            let path = if std.sys.Fs.exists(name)? { name } else { "blood/${name}" }
+            let source = std.sys.Fs.read_text(path)?
+            assert !sources_contain_stale_ui_copy(source)
+            if name != "layout.blood" {
+                assert !source.contains("FACE_MONO")
+                assert !source_has_hardcoded_style_literal(source)
+            }
+        }
+    }
+}
