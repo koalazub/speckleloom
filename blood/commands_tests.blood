@@ -949,8 +949,14 @@ test "shortcut menu renders full configured list as overlay without layout shift
     let workspace_path = root.child("standard-shell").child("standard-body").child("workspace-content")
     let workspace_before = w.rect_of(workspace_path)
     assert workspace_before is .Some(_)
-    app.state.overlay = CommandOverlay.ShortcutMenu
+    w.input_with(
+        mut app,
+        ui.Input.Key { key: ui.KeyIn.Char { ch: 107u32 }, mods: ui.Mods { cmd: true, shift: true } },
+        commands_test_draw,
+        commands_test_on,
+    )
     let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    assert app.state.overlay is CommandOverlay.ShortcutMenu
     let panel_path = root.child("shortcut-menu-layer").child("shortcut-menu-panel")
     let list_path = panel_path.child("shortcut-menu-list")
     assert w.rect_of(panel_path) is .Some(_)
