@@ -1,0 +1,2209 @@
+namespace prophesee_capture
+
+pub const REPLAY_UI_MIN_CONTROL_REM: f32 = 1.75
+pub const REPLAY_UI_SCRUBBER_HEIGHT_REM: f32 = 1.75
+pub const REPLAY_UI_ERROR_SLOT_REM: f32 = 1.5
+pub const REPLAY_UI_STATUS_SLOT_REM: f32 = 1.75
+pub const REPLAY_UI_SECTION_GAP_REM: f32 = 0.5
+pub const REPLAY_UI_ROW_GAP_REM: f32 = 0.375
+pub const REPLAY_UI_COMPACT_GAP_REM: f32 = 0.1875
+pub const REPLAY_UI_PROGRESS_WIDTH_REM: f32 = 12.0
+pub const REPLAY_UI_PROGRESS_HEIGHT_REM: f32 = 0.375
+pub const REPLAY_UI_KEYBOARD_SCRUB_STEP_US: u64 = 1_000_000u64
+pub const REPLAY_UI_PRIMARY_WIDTH_REM: f32 = 6.25
+pub const REPLAY_UI_STEP_WIDTH_REM: f32 = 4.25
+pub const REPLAY_UI_RANGE_BUTTON_WIDTH_REM: f32 = 3.75
+pub const REPLAY_UI_LOOP_WIDTH_REM: f32 = 4.75
+pub const REPLAY_UI_CLEAR_WIDTH_REM: f32 = 5.5
+pub const REPLAY_UI_TIMECODE_WIDTH_REM: f32 = 10.0
+pub const REPLAY_UI_RATE_BUTTON_WIDTH_REM: f32 = 3.25
+pub const REPLAY_UI_MODE_BUTTON_WIDTH_REM: f32 = 8.0
+pub const REPLAY_UI_EXPORT_BUTTON_WIDTH_REM: f32 = 6.0
+pub const REPLAY_UI_BYPASS_WIDTH_REM: f32 = 9.0
+pub const REPLAY_UI_FILTER_TOGGLE_WIDTH_REM: f32 = 6.75
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiFailure {
+    SourceUnreadable
+    CorruptRecording
+    IndexFailed
+    SeekRejected
+    ExportFailed
+}
+
+pub fn ReplayUiFailure.label(failure: ReplayUiFailure) -> str {
+    match failure {
+        .SourceUnreadable => "Source unreadable",
+        .CorruptRecording => "Corrupt recording",
+        .IndexFailed => "Index failed",
+        .SeekRejected => "Seek rejected",
+        .ExportFailed => "Export failed",
+    }
+}
+
+pub fn ReplayUiFailure.message(failure: ReplayUiFailure) -> str {
+    match failure {
+        .SourceUnreadable => "The selected recording could not be read.",
+        .CorruptRecording => "The recording failed structural validation.",
+        .IndexFailed => "The replay index could not be built.",
+        .SeekRejected => "The replay core rejected the seek target.",
+        .ExportFailed => "The clip export did not complete.",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiPhase {
+    Unavailable
+    Loading
+    Ready
+    Playing
+    Paused
+    Seeking { was_playing: bool }
+    Empty
+    Failed { reason: ReplayUiFailure }
+}
+
+pub fn ReplayUiPhase.label(phase: ReplayUiPhase) -> str {
+    match phase {
+        .Unavailable => "Unavailable",
+        .Loading => "Loading",
+        .Ready => "Ready",
+        .Playing => "Playing",
+        .Paused => "Paused",
+        .Seeking { .. } => "Seeking",
+        .Empty => "Empty",
+        .Failed { reason } => "Failed: ${reason.label()}",
+    }
+}
+
+pub fn ReplayUiPhase.is_interactive(phase: ReplayUiPhase) -> bool {
+    match phase {
+        .Ready | .Playing | .Paused => true,
+        _ => false,
+    }
+}
+
+pub fn ReplayUiPhase.is_loaded(phase: ReplayUiPhase) -> bool {
+    match phase {
+        .Ready | .Playing | .Paused | .Seeking { .. } | .Empty => true,
+        _ => false,
+    }
+}
+
+pub fn ReplayUiPhase.is_seeking(phase: ReplayUiPhase) -> bool {
+    match phase {
+        .Seeking { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn ReplayUiPhase.is_failed(phase: ReplayUiPhase) -> bool {
+    match phase {
+        .Failed { .. } => true,
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiLifecycleEvent {
+    LoadStarted
+    Loaded { empty: bool }
+    LoadFailed { reason: ReplayUiFailure }
+    PlayRequested
+    PauseRequested
+    PlaybackEnded
+    SeekStarted
+    SeekCommitted { playing: bool }
+    SeekFailed { reason: ReplayUiFailure }
+    Unload
+}
+
+pub fn ReplayUiLifecycleEvent.label(event: ReplayUiLifecycleEvent) -> str {
+    match event {
+        .LoadStarted => "load start",
+        .Loaded { .. } => "load completion",
+        .LoadFailed { .. } => "load failure",
+        .PlayRequested => "play request",
+        .PauseRequested => "pause request",
+        .PlaybackEnded => "playback end",
+        .SeekStarted => "seek start",
+        .SeekCommitted { .. } => "seek completion",
+        .SeekFailed { .. } => "seek failure",
+        .Unload => "unload",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiTransitionError {
+    InvalidTransition { from: ReplayUiPhase, event: ReplayUiLifecycleEvent }
+    InvalidBounds
+}
+
+pub fn ReplayUiTransitionError.message(error: ReplayUiTransitionError) -> str {
+    match error {
+        .InvalidTransition { from, event } => "Cannot apply ${event.label()} while replay is ${from.label()}.",
+        .InvalidBounds => "Replay bounds require end_us_inclusive >= start_us.",
+    }
+}
+
+pub fn replay_ui_transition(
+    phase: ReplayUiPhase,
+    event: ReplayUiLifecycleEvent,
+) -> Result<ReplayUiPhase, ReplayUiTransitionError> {
+    match event {
+        .LoadStarted => match phase {
+            .Unavailable | .Ready | .Paused | .Empty | .Failed { .. } => .Ok(.Loading),
+            _ => .Err(.InvalidTransition { from: phase, event }),
+        },
+        .Loaded { empty } => match phase {
+            .Loading => if empty { .Ok(.Empty) } else { .Ok(.Ready) },
+            _ => .Err(.InvalidTransition { from: phase, event }),
+        },
+        .LoadFailed { reason } => match phase {
+            .Loading => .Ok(.Failed { reason }),
+            _ => .Err(.InvalidTransition { from: phase, event }),
+        },
+        .PlayRequested => match phase {
+            .Ready | .Paused => .Ok(.Playing),
+            _ => .Err(.InvalidTransition { from: phase, event }),
+        },
+        .PauseRequested => match phase {
+            .Playing => .Ok(.Paused),
+            _ => .Err(.InvalidTransition { from: phase, event }),
+        },
+        .PlaybackEnded => match phase {
+            .Playing => .Ok(.Ready),
+            _ => .Err(.InvalidTransition { from: phase, event }),
+        },
+        .SeekStarted => match phase {
+            .Ready => .Ok(.Seeking { was_playing: false }),
+            .Playing => .Ok(.Seeking { was_playing: true }),
+            .Paused => .Ok(.Seeking { was_playing: false }),
+            _ => .Err(.InvalidTransition { from: phase, event }),
+        },
+        .SeekCommitted { playing } => match phase {
+            .Seeking { .. } => if playing { .Ok(.Playing) } else { .Ok(.Paused) },
+            _ => .Err(.InvalidTransition { from: phase, event }),
+        },
+        .SeekFailed { reason } => match phase {
+            .Seeking { .. } => .Ok(.Failed { reason }),
+            _ => .Err(.InvalidTransition { from: phase, event }),
+        },
+        .Unload => .Ok(.Unavailable),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplayUiBounds {
+    pub start_us: u64
+    pub end_us_inclusive: u64
+}
+
+pub fn ReplayUiBounds.span_us(bounds: ReplayUiBounds) -> u64 {
+    std.u64.saturating_sub(bounds.end_us_inclusive, bounds.start_us)
+}
+
+pub fn ReplayUiBounds.contains(bounds: ReplayUiBounds, sensor_time_us: u64) -> bool {
+    sensor_time_us >= bounds.start_us && sensor_time_us <= bounds.end_us_inclusive
+}
+
+pub fn ReplayUiBounds.clamp(bounds: ReplayUiBounds, sensor_time_us: u64) -> u64 {
+    if sensor_time_us < bounds.start_us {
+        bounds.start_us
+    } else if sensor_time_us > bounds.end_us_inclusive {
+        bounds.end_us_inclusive
+    } else {
+        sensor_time_us
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiTimecodeError {
+    Empty
+    Negative
+    Malformed
+    FractionPrecision
+    ComponentRange
+    OutOfRange
+}
+
+pub fn ReplayUiTimecodeError.message(error: ReplayUiTimecodeError) -> str {
+    match error {
+        .Empty => "Enter a timecode to seek.",
+        .Negative => "Enter a replay time of zero or more.",
+        .Malformed => "Use [[HH:]MM:]SS[.fff], for example 00:01.250 or 12.5.",
+        .FractionPrecision => "Use at most six fractional digits.",
+        .ComponentRange => "Minutes and seconds must stay below 60.",
+        .OutOfRange => "Choose a time inside this recording.",
+    }
+}
+
+priv fn replay_ui_all_digits(text: str) -> bool {
+    if text.len() == 0u64 {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn replay_ui_parse_decimal(digits: str) -> Result<u64, ReplayUiTimecodeError> {
+    let acc: u64 = 0u64
+    for i in 0..digits.len() {
+        let digit = (digits.byte(i) - 48u8).to_u64()
+        let mul = try {
+            std.u64.checked_mul(acc, 10u64)?
+        } catch {
+            std.Overflow {} => return .Err(ReplayUiTimecodeError.OutOfRange)
+        }
+        let add = try {
+            std.u64.checked_add(mul, digit)?
+        } catch {
+            std.Overflow {} => return .Err(ReplayUiTimecodeError.OutOfRange)
+        }
+        acc = add
+    }
+    .Ok(acc)
+}
+
+pub fn parse_replay_ui_timecode(text: str, bounds: ReplayUiBounds) -> Result<u64, ReplayUiTimecodeError> {
+    let trimmed = std.text.trim(text)
+    if trimmed.len() == 0u64 {
+        return .Err(.Empty)
+    }
+    if trimmed.starts_with("-") {
+        return .Err(.Negative)
+    }
+    if trimmed.starts_with("+") {
+        return .Err(.Malformed)
+    }
+    let dot_parts = std.text.split(trimmed, ".")
+    if dot_parts.len() > 2u64 {
+        return .Err(.Malformed)
+    }
+    let .Some(whole) = dot_parts.get_cloned(0u64) else {
+        return .Err(.Malformed)
+    }
+    let fraction_digits: Option<str> = if dot_parts.len() == 2u64 {
+        let .Some(part) = dot_parts.get_cloned(1u64) else {
+            return .Err(.Malformed)
+        }
+        .Some(part)
+    } else {
+        .None
+    }
+    let fraction_us: u64 = match fraction_digits {
+        .Some(digits) => {
+            if digits.len() == 0u64 || !replay_ui_all_digits(digits) {
+                return .Err(.Malformed)
+            }
+            if digits.len() > 6u64 {
+                return .Err(.FractionPrecision)
+            }
+            let value = match replay_ui_parse_decimal(digits) {
+                .Ok(value) => value,
+                .Err(error) => return .Err(error),
+            }
+            let scale: u64 = 1u64
+            for _ in 0u64..(6u64 - digits.len()) {
+                scale *= 10u64
+            }
+            try {
+                std.u64.checked_mul(value, scale)?
+            } catch {
+                std.Overflow {} => return .Err(ReplayUiTimecodeError.OutOfRange)
+            }
+        }
+        .None => 0u64,
+    }
+    let parts = std.text.split(whole, ":")
+    if parts.len() == 0u64 || parts.len() > 3u64 {
+        return .Err(.Malformed)
+    }
+    for i in 0..parts.len() {
+        let .Some(part) = parts.get_cloned(i) else {
+            return .Err(.Malformed)
+        }
+        if !replay_ui_all_digits(part) {
+            return .Err(.Malformed)
+        }
+    }
+    let hours: u64 = 0u64
+    let minutes: u64 = 0u64
+    let seconds: u64 = 0u64
+    let .Some(first_text) = parts.get_cloned(0u64) else {
+        return .Err(.Malformed)
+    }
+    let first = match replay_ui_parse_decimal(first_text) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    if parts.len() == 1u64 {
+        seconds = first
+    } else if parts.len() == 2u64 {
+        let .Some(second_text) = parts.get_cloned(1u64) else {
+            return .Err(.Malformed)
+        }
+        let second = match replay_ui_parse_decimal(second_text) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error),
+        }
+        if first >= 60u64 || second >= 60u64 {
+            return .Err(.ComponentRange)
+        }
+        minutes = first
+        seconds = second
+    } else {
+        let .Some(second_text) = parts.get_cloned(1u64) else {
+            return .Err(.Malformed)
+        }
+        let .Some(third_text) = parts.get_cloned(2u64) else {
+            return .Err(.Malformed)
+        }
+        let second = match replay_ui_parse_decimal(second_text) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error),
+        }
+        let third = match replay_ui_parse_decimal(third_text) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error),
+        }
+        if second >= 60u64 || third >= 60u64 {
+            return .Err(.ComponentRange)
+        }
+        hours = first
+        minutes = second
+        seconds = third
+    }
+    let hour_seconds = try {
+        std.u64.checked_mul(hours, 3_600u64)?
+    } catch {
+        std.Overflow {} => return .Err(ReplayUiTimecodeError.OutOfRange)
+    }
+    let minute_seconds = try {
+        std.u64.checked_mul(minutes, 60u64)?
+    } catch {
+        std.Overflow {} => return .Err(ReplayUiTimecodeError.OutOfRange)
+    }
+    let subtotal = try {
+        std.u64.checked_add(hour_seconds, minute_seconds)?
+    } catch {
+        std.Overflow {} => return .Err(ReplayUiTimecodeError.OutOfRange)
+    }
+    let total_seconds = try {
+        std.u64.checked_add(subtotal, seconds)?
+    } catch {
+        std.Overflow {} => return .Err(ReplayUiTimecodeError.OutOfRange)
+    }
+    let micro_total = try {
+        std.u64.checked_mul(total_seconds, 1_000_000u64)?
+    } catch {
+        std.Overflow {} => return .Err(ReplayUiTimecodeError.OutOfRange)
+    }
+    let total_us = try {
+        std.u64.checked_add(micro_total, fraction_us)?
+    } catch {
+        std.Overflow {} => return .Err(ReplayUiTimecodeError.OutOfRange)
+    }
+    if total_us > bounds.span_us() {
+        return .Err(.OutOfRange)
+    }
+    let absolute = try {
+        std.u64.checked_add(bounds.start_us, total_us)?
+    } catch {
+        std.Overflow {} => return .Err(ReplayUiTimecodeError.OutOfRange)
+    }
+    .Ok(absolute)
+}
+
+priv fn replay_ui_push_pad_start(mut out: str, value: u64, width: u64) {
+    std.text.push_u64_pad_start(mut out, value, width, std.text.Char(48u32))
+}
+
+pub fn format_replay_ui_timecode(elapsed_us: u64) -> str {
+    let total_seconds = elapsed_us / 1_000_000u64
+    let micros = elapsed_us % 1_000_000u64
+    let seconds = total_seconds % 60u64
+    let minutes = (total_seconds / 60u64) % 60u64
+    let hours = total_seconds / 3_600u64
+    let out: str = ""
+    if hours > 0u64 {
+        replay_ui_push_pad_start(mut out, hours, 2u64)
+        out.push(":")
+    }
+    replay_ui_push_pad_start(mut out, minutes, 2u64)
+    out.push(":")
+    replay_ui_push_pad_start(mut out, seconds, 2u64)
+    out.push(".")
+    replay_ui_push_pad_start(mut out, micros, 6u64)
+    out
+}
+
+pub fn format_replay_ui_clock(elapsed_us: u64) -> str {
+    let total_seconds = elapsed_us / 1_000_000u64
+    let millis = (elapsed_us % 1_000_000u64) / 1_000u64
+    let seconds = total_seconds % 60u64
+    let minutes = (total_seconds / 60u64) % 60u64
+    let hours = total_seconds / 3_600u64
+    let out: str = ""
+    if hours > 0u64 {
+        replay_ui_push_pad_start(mut out, hours, 2u64)
+        out.push(":")
+    }
+    replay_ui_push_pad_start(mut out, minutes, 2u64)
+    out.push(":")
+    replay_ui_push_pad_start(mut out, seconds, 2u64)
+    out.push(".")
+    replay_ui_push_pad_start(mut out, millis, 3u64)
+    out
+}
+
+pub fn replay_ui_timecode_snapshot() -> str {
+    "${format_replay_ui_timecode(0u64)}|${format_replay_ui_timecode(1_250_000u64)}|${format_replay_ui_timecode(3_600_000_000u64)}|${format_replay_ui_clock(1_250_000u64)}"
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiTransportAction {
+    Play
+    Pause
+    PlayAgain
+    Step
+    SetIn
+    SetOut
+}
+
+pub fn ReplayUiTransportAction.glyph(action: ReplayUiTransportAction) -> str {
+    match action {
+        .Play => "▶",
+        .Pause => "⏸",
+        .PlayAgain => "↻",
+        .Step => "⏭",
+        .SetIn => "⟦",
+        .SetOut => "⟧",
+    }
+}
+
+pub fn ReplayUiTransportAction.text(action: ReplayUiTransportAction) -> str {
+    match action {
+        .Play => "Play",
+        .Pause => "Pause",
+        .PlayAgain => "Play Again",
+        .Step => "Step",
+        .SetIn => "Set In",
+        .SetOut => "Set Out",
+    }
+}
+
+pub fn ReplayUiTransportAction.visible_label(action: ReplayUiTransportAction) -> str {
+    "${action.glyph()} ${action.text()}"
+}
+
+pub fn ReplayUiTransportAction.accessible_label(action: ReplayUiTransportAction) -> str {
+    action.text()
+}
+
+pub fn replay_ui_transport_labels_snapshot() -> str {
+    let out: str = ""
+    out.push("play=${ReplayUiTransportAction.Play.visible_label()}\n")
+    out.push("pause=${ReplayUiTransportAction.Pause.visible_label()}\n")
+    out.push("play_again=${ReplayUiTransportAction.PlayAgain.visible_label()}\n")
+    out.push("step=${ReplayUiTransportAction.Step.visible_label()}\n")
+    out.push("set_in=${ReplayUiTransportAction.SetIn.visible_label()}\n")
+    out.push("set_out=${ReplayUiTransportAction.SetOut.visible_label()}")
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiRate {
+    Tenth
+    Quarter
+    Half
+    Normal
+    Double
+}
+
+pub fn replay_ui_rates() -> [ReplayUiRate; 5] {
+    [
+        ReplayUiRate.Tenth,
+        ReplayUiRate.Quarter,
+        ReplayUiRate.Half,
+        ReplayUiRate.Normal,
+        ReplayUiRate.Double,
+    ]
+}
+
+pub fn ReplayUiRate.label(rate: ReplayUiRate) -> str {
+    match rate {
+        .Tenth => "0.1×",
+        .Quarter => "0.25×",
+        .Half => "0.5×",
+        .Normal => "1×",
+        .Double => "2×",
+    }
+}
+
+pub fn ReplayUiRate.button_key(rate: ReplayUiRate) -> str {
+    match rate {
+        .Tenth => "replay-rate-tenth",
+        .Quarter => "replay-rate-quarter",
+        .Half => "replay-rate-half",
+        .Normal => "replay-rate-normal",
+        .Double => "replay-rate-double",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiMomentum {
+    Live
+    Coasting
+    Ended
+}
+
+@derive(Copy)
+pub struct ReplayUiScrubEvent {
+    pub dx_pt: f32
+    pub dy_pt: f32
+    pub precise: bool
+    pub momentum: ReplayUiMomentum
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiScrubGesture {
+    Idle
+    DirectPrecise
+    DirectDiscrete
+    Coasting
+}
+
+@derive(Copy, Eq)
+pub struct ReplayUiScrubCoalescer {
+    pub in_flight_target_us: Option<u64> = .None
+    pub latest_target_us: Option<u64> = .None
+}
+
+pub fn ReplayUiScrubCoalescer.base_target_us(coalescer: ReplayUiScrubCoalescer, cursor_us: u64) -> u64 {
+    match coalescer.latest_target_us {
+        .Some(target) => target,
+        .None => match coalescer.in_flight_target_us {
+            .Some(target) => target,
+            .None => cursor_us,
+        },
+    }
+}
+
+pub fn ReplayUiScrubCoalescer.retain(mut coalescer: ReplayUiScrubCoalescer, target_us: u64) {
+    coalescer.latest_target_us = .Some(target_us)
+}
+
+pub fn ReplayUiScrubCoalescer.dispatch_ready(
+    mut coalescer: ReplayUiScrubCoalescer,
+    cursor_us: u64,
+) -> Option<u64> {
+    if coalescer.in_flight_target_us is .Some(_) {
+        return .None
+    }
+    let target = match coalescer.latest_target_us {
+        .Some(target) => target,
+        .None => return .None,
+    }
+    coalescer.latest_target_us = .None
+    if target == cursor_us {
+        .None
+    } else {
+        .Some(target)
+    }
+}
+
+pub fn ReplayUiScrubCoalescer.mark_dispatched(mut coalescer: ReplayUiScrubCoalescer, target_us: u64) {
+    coalescer.in_flight_target_us = .Some(target_us)
+}
+
+pub fn ReplayUiScrubCoalescer.settle(mut coalescer: ReplayUiScrubCoalescer) {
+    coalescer.in_flight_target_us = .None
+}
+
+pub fn ReplayUiScrubCoalescer.clear(mut coalescer: ReplayUiScrubCoalescer) {
+    coalescer.in_flight_target_us = .None
+    coalescer.latest_target_us = .None
+}
+
+pub fn replay_ui_scrub_target(
+    bounds: ReplayUiBounds,
+    base_target_us: u64,
+    track_width_pt: f32,
+    event: ReplayUiScrubEvent,
+) -> Option<u64> {
+    if !std.f32.is_finite(track_width_pt) || track_width_pt <= 0.0 {
+        return .None
+    }
+    if !std.f32.is_finite(event.dx_pt) || !std.f32.is_finite(event.dy_pt) {
+        return .None
+    }
+    if event.momentum is .Ended {
+        return .None
+    }
+    let forward_pt: f32 = if std.f32.abs(event.dx_pt) >= std.f32.abs(event.dy_pt) {
+        event.dx_pt
+    } else {
+        -event.dy_pt
+    }
+    if forward_pt == 0.0 {
+        return .None
+    }
+    let raw_fraction: f32 = forward_pt / track_width_pt
+    let fraction: f32 = if raw_fraction > 1.0 {
+        1.0
+    } else if raw_fraction < -1.0 {
+        -1.0
+    } else {
+        raw_fraction
+    }
+    let span_us = bounds.span_us()
+    if span_us == 0u64 {
+        return .None
+    }
+    let abs_fraction: f32 = if fraction < 0.0 { -fraction } else { fraction }
+    let scaled = abs_fraction.to_f64() * span_us.to_f64()
+    let delta_mag: u64 = (scaled + 0.5).to_u64()
+    let capped: u64 = if delta_mag > span_us { span_us } else { delta_mag }
+    if capped == 0u64 {
+        return .None
+    }
+    let base = bounds.clamp(base_target_us)
+    let raw_target: u64 = if fraction > 0.0 {
+        std.u64.saturating_add(base, capped)
+    } else {
+        std.u64.saturating_sub(base, capped)
+    }
+    .Some(bounds.clamp(raw_target))
+}
+
+pub fn replay_ui_scrub_at_x(
+    bounds: ReplayUiBounds,
+    track_width_pt: f32,
+    x_pt: f32,
+) -> Option<u64> {
+    if !std.f32.is_finite(track_width_pt) || track_width_pt <= 0.0 {
+        return .None
+    }
+    if !std.f32.is_finite(x_pt) {
+        return .None
+    }
+    let raw_fraction: f32 = x_pt / track_width_pt
+    let fraction: f32 = if raw_fraction < 0.0 {
+        0.0
+    } else if raw_fraction > 1.0 {
+        1.0
+    } else {
+        raw_fraction
+    }
+    let span_us = bounds.span_us()
+    let scaled = fraction.to_f64() * span_us.to_f64()
+    let offset: u64 = (scaled + 0.5).to_u64()
+    let capped: u64 = if offset > span_us { span_us } else { offset }
+    .Some(std.u64.saturating_add(bounds.start_us, capped))
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplayUiRange {
+    pub start_us: u64
+    pub end_us: u64
+}
+
+pub fn ReplayUiRange.is_valid(range: ReplayUiRange, bounds: ReplayUiBounds) -> bool {
+    range.start_us < range.end_us && bounds.contains(range.start_us) && bounds.contains(range.end_us)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiRangeSelection {
+    None
+    InOnly { in_us: u64 }
+    OutOnly { out_us: u64 }
+    Loop { range: ReplayUiRange }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiRangeError {
+    NotLoaded
+    OutOfBounds
+    OutNotAfterIn
+    InNotBeforeOut
+}
+
+pub fn ReplayUiRangeError.message(error: ReplayUiRangeError) -> str {
+    match error {
+        .NotLoaded => "Load a recording before selecting a range.",
+        .OutOfBounds => "Choose a time inside this recording.",
+        .OutNotAfterIn => "Set Out must be later than Set In.",
+        .InNotBeforeOut => "Set In must be earlier than Set Out.",
+    }
+}
+
+pub fn replay_ui_selection_set_in(
+    selection: ReplayUiRangeSelection,
+    cursor_us: u64,
+    bounds: ReplayUiBounds,
+) -> Result<ReplayUiRangeSelection, ReplayUiRangeError> {
+    if !bounds.contains(cursor_us) {
+        return .Err(.OutOfBounds)
+    }
+    match selection {
+        .OutOnly { out_us } => {
+            if cursor_us < out_us {
+                .Ok(.Loop { range: ReplayUiRange { start_us: cursor_us, end_us: out_us } })
+            } else {
+                .Err(.InNotBeforeOut)
+            }
+        }
+        .Loop { range } => {
+            if cursor_us < range.end_us {
+                .Ok(.Loop { range: ReplayUiRange { start_us: cursor_us, end_us: range.end_us } })
+            } else {
+                .Err(.InNotBeforeOut)
+            }
+        }
+        .None | .InOnly { .. } => .Ok(.InOnly { in_us: cursor_us }),
+    }
+}
+
+pub fn replay_ui_selection_set_out(
+    selection: ReplayUiRangeSelection,
+    cursor_us: u64,
+    bounds: ReplayUiBounds,
+) -> Result<ReplayUiRangeSelection, ReplayUiRangeError> {
+    if !bounds.contains(cursor_us) {
+        return .Err(.OutOfBounds)
+    }
+    match selection {
+        .InOnly { in_us } => {
+            if cursor_us > in_us {
+                .Ok(.Loop { range: ReplayUiRange { start_us: in_us, end_us: cursor_us } })
+            } else {
+                .Err(.OutNotAfterIn)
+            }
+        }
+        .Loop { range } => {
+            if cursor_us > range.start_us {
+                .Ok(.Loop { range: ReplayUiRange { start_us: range.start_us, end_us: cursor_us } })
+            } else {
+                .Err(.OutNotAfterIn)
+            }
+        }
+        .None | .OutOnly { .. } => .Ok(.OutOnly { out_us: cursor_us }),
+    }
+}
+
+pub fn replay_ui_selection_valid(selection: ReplayUiRangeSelection, bounds: ReplayUiBounds) -> bool {
+    match selection {
+        .None => true,
+        .InOnly { in_us } => bounds.contains(in_us),
+        .OutOnly { out_us } => bounds.contains(out_us),
+        .Loop { range } => range.is_valid(bounds),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiFiltersState {
+    Unknown
+    Unavailable
+    Known
+}
+
+@derive(Copy, Eq)
+pub struct ReplayUiFilterEntry {
+    pub spec: EventFilterSpec
+    pub enabled: bool
+}
+
+pub fn ReplayUiFilterEntry.kind(entry: ReplayUiFilterEntry) -> EventFilterKind {
+    entry.spec.kind()
+}
+
+pub fn replay_ui_filter_kind_label(kind: EventFilterKind) -> str {
+    match kind {
+        .TemporalRange => "Temporal range",
+        .SpatialRoi => "Spatial ROI",
+        .Polarity => "Polarity",
+        .PerPixelRefractory => "Per-pixel refractory",
+        .SpatiotemporalNeighbor => "Spatiotemporal neighbor",
+    }
+}
+
+pub fn replay_ui_filter_entry_summary(entry: ReplayUiFilterEntry) -> str {
+    match entry.spec {
+        .TemporalRange { start_us, end_us_exclusive } => match end_us_exclusive {
+            .Some(end_us) => "[${start_us}, ${end_us}) µs",
+            .None => "[${start_us}, end) µs",
+        },
+        .SpatialRoi { x_min, y_min, x_max_exclusive, y_max_exclusive } => "X [${x_min}, ${x_max_exclusive}) · Y [${y_min}, ${y_max_exclusive}) px",
+        .Polarity { include_on, include_off } => match (include_on, include_off) {
+            (true, true) => "ON and OFF",
+            (true, false) => "ON only",
+            (false, true) => "OFF only",
+            (false, false) => "No polarity",
+        },
+        .PerPixelRefractory { refractory_us } => "${refractory_us} µs",
+        .SpatiotemporalNeighbor { time_window_us, radius_px, min_neighbors } => "${time_window_us} µs · radius ${radius_px} px · min ${min_neighbors} neighbors",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiExportMode {
+    OriginalEvents
+    FilteredDerived
+}
+
+pub fn ReplayUiExportMode.label(mode: ReplayUiExportMode) -> str {
+    match mode {
+        .OriginalEvents => "Original events",
+        .FilteredDerived => "Filtered derived",
+    }
+}
+
+pub fn ReplayUiExportMode.button_key(mode: ReplayUiExportMode) -> str {
+    match mode {
+        .OriginalEvents => "replay-export-original",
+        .FilteredDerived => "replay-export-filtered",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiExportState {
+    Unavailable
+    Idle
+    InProgress { completed_bytes: Option<u64>, total_bytes: Option<u64> }
+    Cancelling
+    Completed
+    Failed { reason: ReplayUiFailure }
+}
+
+pub fn ReplayUiExportState.label(state: ReplayUiExportState) -> str {
+    match state {
+        .Unavailable => "Unavailable",
+        .Idle => "Idle",
+        .InProgress { .. } => "Exporting",
+        .Cancelling => "Cancelling",
+        .Completed => "Completed",
+        .Failed { reason } => "Failed: ${reason.label()}",
+    }
+}
+
+pub fn ReplayUiExportState.is_busy(state: ReplayUiExportState) -> bool {
+    match state {
+        .InProgress { .. } | .Cancelling => true,
+        _ => false,
+    }
+}
+
+priv fn replay_ui_export_percent_values(completed: u64, total: u64) -> u64 {
+    if total == 0u64 {
+        return 0u64
+    }
+    let raw = std.u64.saturating_mul(completed, 100u64) / total
+    if raw > 100u64 { 100u64 } else { raw }
+}
+
+pub fn ReplayUiExportState.percent(state: ReplayUiExportState) -> Option<u64> {
+    match state {
+        .InProgress { completed_bytes, total_bytes } => match completed_bytes {
+            .Some(completed) => match total_bytes {
+                .Some(total) => .Some(replay_ui_export_percent_values(completed, total)),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .Completed => .Some(100u64),
+        _ => .None,
+    }
+}
+
+pub fn ReplayUiExportState.detail(state: ReplayUiExportState) -> str {
+    match state {
+        .Unavailable => "Export unavailable.",
+        .Idle => "Select a loop range to export.",
+        .InProgress { completed_bytes, total_bytes } => match completed_bytes {
+            .Some(completed) => match total_bytes {
+                .Some(total) => "Exporting… ${replay_ui_export_percent_values(completed, total)}% (${completed} of ${total} bytes)",
+                .None => "Exporting… ${completed} bytes (total Unknown)",
+            },
+            .None => match total_bytes {
+                .Some(total) => "Exporting… total ${total} bytes (completed Unknown)",
+                .None => "Exporting… progress Unknown",
+            },
+        },
+        .Cancelling => "Cancelling export…",
+        .Completed => "Export complete.",
+        .Failed { reason } => "Export failed: ${reason.label()}",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiTimecodeMode {
+    Viewing
+    Editing
+    Rejected { error: ReplayUiTimecodeError }
+}
+
+pub fn ReplayUiTimecodeMode.is_editing(mode: ReplayUiTimecodeMode) -> bool {
+    match mode {
+        .Editing | .Rejected { .. } => true,
+        .Viewing => false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiFocusTarget {
+    None
+    TimecodeInput
+    TimecodeButton
+    Scrubber
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayUiCommand {
+    Play
+    Pause
+    PlayAgain
+    StepForward
+    Seek { sensor_time_us: u64 }
+    SetIn { sensor_time_us: u64 }
+    SetOut { sensor_time_us: u64 }
+    ClearRange
+    SetLoop { enabled: bool, range: Option<ReplayUiRange> }
+    SetRate { rate: ReplayUiRate }
+    ToggleFilter { index: u64, enabled: bool }
+    SetFiltersBypassed { bypassed: bool }
+    Export { mode: ReplayUiExportMode, range: ReplayUiRange }
+    CancelExport
+}
+
+pub enum ReplayUiMsg {
+    Transport(ReplayUiTransportAction)
+    ToggleLoop
+    ClearRange
+    SelectRate(ReplayUiRate)
+    ToggleFilter(u64)
+    ToggleBypass
+    ExportClip
+    CancelExport
+    SelectExportMode(ReplayUiExportMode)
+    BeginTimecodeEdit
+    TimecodeChanged { change: ui.FieldChange }
+    CommitTimecodeEdit
+    CancelTimecodeEdit
+    ScrubTrackpad { event: ReplayUiScrubEvent, track_width_pt: f32 }
+    ScrubPointer { x_pt: f32, track_width_pt: f32 }
+    ScrubStep { forward: bool }
+    FocusScrubber
+    Noop
+}
+
+pub struct ReplayUiUpdate {
+    pub commands: Vec<ReplayUiCommand>
+    pub focus: ReplayUiFocusTarget = ReplayUiFocusTarget.None
+}
+
+pub struct ReplayUiModel {
+    pub phase: ReplayUiPhase = ReplayUiPhase.Unavailable
+    pub source_name: str = ""
+    pub bounds: Option<ReplayUiBounds> = .None
+    pub cursor_us: u64 = 0u64
+    pub rate: Option<ReplayUiRate> = .None
+    pub range: ReplayUiRangeSelection = ReplayUiRangeSelection.None
+    pub loop_enabled: bool = false
+    pub filters_state: ReplayUiFiltersState = ReplayUiFiltersState.Unknown
+    pub filters: Vec<ReplayUiFilterEntry> = []
+    pub filters_bypassed: bool = false
+    pub export: ReplayUiExportState = ReplayUiExportState.Unavailable
+    pub export_mode: ReplayUiExportMode = ReplayUiExportMode.OriginalEvents
+    pub timecode_mode: ReplayUiTimecodeMode = ReplayUiTimecodeMode.Viewing
+    pub timecode_field: ui.TextField = ui.TextField {}
+    pub scrub: ReplayUiScrubCoalescer = ReplayUiScrubCoalescer {}
+    pub scrub_gesture: ReplayUiScrubGesture = ReplayUiScrubGesture.Idle
+}
+
+priv fn replay_ui_clear_timeline(mut model: ReplayUiModel) {
+    model.bounds = .None
+    model.cursor_us = 0u64
+    model.range = ReplayUiRangeSelection.None
+    model.loop_enabled = false
+    model.scrub.clear()
+    model.scrub_gesture = ReplayUiScrubGesture.Idle
+    model.timecode_mode = ReplayUiTimecodeMode.Viewing
+    model.timecode_field.set("")
+}
+
+priv fn replay_ui_clear_filters(mut model: ReplayUiModel) {
+    model.filters.clear()
+    model.filters_state = ReplayUiFiltersState.Unknown
+    model.filters_bypassed = false
+}
+
+pub fn replay_ui_load_started(mut model: ReplayUiModel, source_name: str) -> Result<(), ReplayUiTransitionError> {
+    let next = replay_ui_transition(model.phase, ReplayUiLifecycleEvent.LoadStarted)?
+    model.phase = next
+    model.source_name = source_name.clone()
+    replay_ui_clear_timeline(mut model)
+    replay_ui_clear_filters(mut model)
+    model.rate = .None
+    model.export = ReplayUiExportState.Unavailable
+    .Ok(())
+}
+
+pub fn replay_ui_load_succeeded(
+    mut model: ReplayUiModel,
+    bounds: ReplayUiBounds,
+    rate: Option<ReplayUiRate>,
+    empty: bool,
+) -> Result<(), ReplayUiTransitionError> {
+    if bounds.end_us_inclusive < bounds.start_us {
+        return .Err(.InvalidBounds)
+    }
+    let next = replay_ui_transition(model.phase, ReplayUiLifecycleEvent.Loaded { empty })?
+    model.phase = next
+    replay_ui_clear_timeline(mut model)
+    replay_ui_clear_filters(mut model)
+    model.export = ReplayUiExportState.Idle
+    if empty {
+        model.bounds = .None
+        model.rate = .None
+    } else {
+        model.bounds = .Some(bounds)
+        model.cursor_us = bounds.start_us
+        model.rate = rate
+    }
+    .Ok(())
+}
+
+pub fn replay_ui_load_failed(mut model: ReplayUiModel, reason: ReplayUiFailure) -> Result<(), ReplayUiTransitionError> {
+    let next = replay_ui_transition(model.phase, ReplayUiLifecycleEvent.LoadFailed { reason })?
+    model.phase = next
+    replay_ui_clear_timeline(mut model)
+    replay_ui_clear_filters(mut model)
+    model.rate = .None
+    model.export = ReplayUiExportState.Unavailable
+    .Ok(())
+}
+
+pub fn replay_ui_unload(mut model: ReplayUiModel) -> Result<(), ReplayUiTransitionError> {
+    let next = replay_ui_transition(model.phase, ReplayUiLifecycleEvent.Unload)?
+    model.phase = next
+    model.source_name = ""
+    replay_ui_clear_timeline(mut model)
+    replay_ui_clear_filters(mut model)
+    model.rate = .None
+    model.export = ReplayUiExportState.Unavailable
+    model.export_mode = ReplayUiExportMode.OriginalEvents
+    .Ok(())
+}
+
+pub fn replay_ui_apply_event(
+    mut model: ReplayUiModel,
+    event: ReplayUiLifecycleEvent,
+) -> Result<(), ReplayUiTransitionError> {
+    let next = replay_ui_transition(model.phase, event)?
+    model.phase = next
+    match event {
+        .LoadStarted | .Unload => {
+            replay_ui_clear_timeline(mut model)
+            replay_ui_clear_filters(mut model)
+            model.rate = .None
+            model.export = ReplayUiExportState.Unavailable
+            if event is .Unload {
+                model.source_name = ""
+                model.export_mode = ReplayUiExportMode.OriginalEvents
+            }
+        }
+        .LoadFailed { .. } => {
+            replay_ui_clear_timeline(mut model)
+            replay_ui_clear_filters(mut model)
+            model.rate = .None
+            model.export = ReplayUiExportState.Unavailable
+        }
+        .Loaded { .. } => {
+            replay_ui_clear_timeline(mut model)
+        }
+        .SeekStarted => {
+            model.scrub.clear()
+            model.scrub_gesture = ReplayUiScrubGesture.Idle
+        }
+        .PlayRequested | .PauseRequested | .PlaybackEnded | .SeekCommitted { .. } | .SeekFailed { .. } => {}
+    }
+    .Ok(())
+}
+
+pub fn replay_ui_confirm_playback(mut model: ReplayUiModel, playing: bool) -> Result<(), ReplayUiTransitionError> {
+    if playing {
+        replay_ui_apply_event(mut model, ReplayUiLifecycleEvent.PlayRequested)
+    } else {
+        replay_ui_apply_event(mut model, ReplayUiLifecycleEvent.PauseRequested)
+    }
+}
+
+pub fn replay_ui_confirm_cursor(mut model: ReplayUiModel, cursor_us: u64) -> Option<ReplayUiCommand> {
+    let .Some(bounds) = model.bounds else {
+        return .None
+    }
+    model.cursor_us = bounds.clamp(cursor_us)
+    model.scrub.settle()
+    if !model.phase.is_interactive() {
+        model.scrub.clear()
+        return .None
+    }
+    match model.scrub.dispatch_ready(model.cursor_us) {
+        .Some(target) => {
+            model.scrub.mark_dispatched(target)
+            .Some(ReplayUiCommand.Seek { sensor_time_us: target })
+        }
+        .None => .None,
+    }
+}
+
+pub fn replay_ui_confirm_rate(mut model: ReplayUiModel, rate: ReplayUiRate) -> bool {
+    if !model.phase.is_interactive() {
+        return false
+    }
+    model.rate = .Some(rate)
+    true
+}
+
+pub fn replay_ui_confirm_filters(
+    mut model: ReplayUiModel,
+    move entries: Vec<ReplayUiFilterEntry>,
+    bypassed: bool,
+) -> bool {
+    if !model.phase.is_loaded() {
+        return false
+    }
+    model.filters = move entries
+    model.filters_state = ReplayUiFiltersState.Known
+    model.filters_bypassed = bypassed
+    true
+}
+
+pub fn replay_ui_confirm_filter(mut model: ReplayUiModel, index: u64, enabled: bool) -> bool {
+    match model.filters_state {
+        .Unavailable | .Unknown => return false,
+        .Known => {}
+    }
+    if !model.phase.is_interactive() {
+        return false
+    }
+    let .Some(entry) = model.filters.get_cloned(index) else {
+        return false
+    }
+    model.filters.items.set(index, ReplayUiFilterEntry { spec: entry.spec, enabled })
+    true
+}
+
+pub fn replay_ui_confirm_bypass(mut model: ReplayUiModel, bypassed: bool) -> bool {
+    match model.filters_state {
+        .Unavailable | .Unknown => return false,
+        .Known => {}
+    }
+    if !model.phase.is_interactive() {
+        return false
+    }
+    model.filters_bypassed = bypassed
+    true
+}
+
+pub fn replay_ui_confirm_range(mut model: ReplayUiModel, selection: ReplayUiRangeSelection) -> bool {
+    if !model.phase.is_loaded() {
+        return false
+    }
+    let .Some(bounds) = model.bounds else {
+        if selection is .None {
+            model.range = ReplayUiRangeSelection.None
+            model.loop_enabled = false
+            return true
+        }
+        return false
+    }
+    if !replay_ui_selection_valid(selection, bounds) {
+        return false
+    }
+    model.range = selection
+    match selection {
+        .Loop { .. } => {}
+        _ => {
+            model.loop_enabled = false
+        }
+    }
+    true
+}
+
+pub fn replay_ui_confirm_loop(mut model: ReplayUiModel, enabled: bool) -> bool {
+    if !enabled {
+        model.loop_enabled = false
+        return true
+    }
+    let .Some(bounds) = model.bounds else {
+        return false
+    }
+    match model.range {
+        .Loop { range } => {
+            if range.is_valid(bounds) {
+                model.loop_enabled = true
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+pub fn replay_ui_confirm_export(mut model: ReplayUiModel, export: ReplayUiExportState) -> bool {
+    if !model.phase.is_loaded() {
+        return false
+    }
+    model.export = export
+    true
+}
+
+pub fn replay_ui_confirm_export_progress(
+    mut model: ReplayUiModel,
+    completed_bytes: Option<u64>,
+    total_bytes: Option<u64>,
+) -> bool {
+    replay_ui_confirm_export(mut model, ReplayUiExportState.InProgress { completed_bytes, total_bytes })
+}
+
+pub fn ReplayUiModel.source_label(model: ReplayUiModel) -> str {
+    match model.phase {
+        .Unavailable => "No recording loaded",
+        .Loading => if model.source_name.len() > 0u64 { "Loading ${model.source_name}" } else { "Loading" },
+        _ => if model.source_name.len() > 0u64 { "${model.source_name}" } else { "Unknown" },
+    }
+}
+
+pub fn ReplayUiModel.phase_label(model: ReplayUiModel) -> str {
+    model.phase.label()
+}
+
+pub fn ReplayUiModel.duration_label(model: ReplayUiModel) -> str {
+    match model.phase {
+        .Unavailable => "Unavailable",
+        .Loading => "Loading",
+        .Empty => "Empty",
+        .Failed { .. } => "Unknown",
+        _ => match model.bounds {
+            .Some(bounds) => format_replay_ui_clock(bounds.span_us()),
+            .None => "Unknown",
+        },
+    }
+}
+
+pub fn ReplayUiModel.timecode_display(model: ReplayUiModel) -> str {
+    match model.phase {
+        .Unavailable => "Unavailable",
+        .Loading => "Loading",
+        .Empty => "Empty",
+        .Failed { .. } => "Unknown",
+        _ => match model.bounds {
+            .Some(bounds) => format_replay_ui_clock(std.u64.saturating_sub(model.cursor_us, bounds.start_us)),
+            .None => "Unknown",
+        },
+    }
+}
+
+pub fn ReplayUiModel.timecode_button_label(model: ReplayUiModel) -> str {
+    "Replay timecode ${model.timecode_display()}"
+}
+
+pub fn ReplayUiModel.timecode_edit_elapsed_us(model: ReplayUiModel) -> Option<u64> {
+    match model.bounds {
+        .Some(bounds) => .Some(std.u64.saturating_sub(bounds.clamp(model.cursor_us), bounds.start_us)),
+        .None => .None,
+    }
+}
+
+pub fn ReplayUiModel.timecode_error_text(model: ReplayUiModel) -> str {
+    match model.timecode_mode {
+        .Rejected { error } => error.message(),
+        _ => "",
+    }
+}
+
+pub fn ReplayUiModel.rate_label(model: ReplayUiModel) -> str {
+    match model.rate {
+        .Some(rate) => rate.label(),
+        .None => "Unknown",
+    }
+}
+
+pub fn ReplayUiModel.range_label(model: ReplayUiModel) -> str {
+    match model.range {
+        .None => "Not set",
+        .InOnly { in_us } => "In ${replay_ui_bound_time(model.bounds, in_us)}",
+        .OutOnly { out_us } => "Out ${replay_ui_bound_time(model.bounds, out_us)}",
+        .Loop { range } => "Loop ${replay_ui_bound_time(model.bounds, range.start_us)} - ${replay_ui_bound_time(model.bounds, range.end_us)}",
+    }
+}
+
+priv fn replay_ui_bound_time(bounds: Option<ReplayUiBounds>, sensor_time_us: u64) -> str {
+    match bounds {
+        .Some(value) => format_replay_ui_clock(std.u64.saturating_sub(sensor_time_us, value.start_us)),
+        .None => "${sensor_time_us} µs",
+    }
+}
+
+pub fn ReplayUiModel.loop_label(model: ReplayUiModel) -> str {
+    if model.loop_enabled { "On" } else { "Off" }
+}
+
+pub fn ReplayUiModel.loop_toggle_label(model: ReplayUiModel) -> str {
+    if model.loop_enabled { "⟳ Loop On" } else { "⟳ Loop Off" }
+}
+
+pub fn ReplayUiModel.filter_summary(model: ReplayUiModel) -> str {
+    match model.phase {
+        .Unavailable => return "Unavailable",
+        .Loading => return "Loading",
+        .Failed { .. } => return "Unavailable",
+        _ => {}
+    }
+    match model.filters_state {
+        .Unknown => "Unknown",
+        .Unavailable => "Unavailable",
+        .Known => {
+            if model.filters.len() == 0u64 {
+                return "None"
+            }
+            let out: str = ""
+            if model.filters_bypassed {
+                out.push("Bypassed · ")
+            }
+            for i in 0..model.filters.len() {
+                let .Some(entry) = model.filters.get_cloned(i) else {
+                    continue
+                }
+                if i > 0u64 {
+                    out.push(" → ")
+                }
+                std.text.push_u64(mut out, i + 1u64)
+                out.push(". ")
+                out.push(replay_ui_filter_kind_label(entry.kind()))
+                if !entry.enabled {
+                    out.push(" (Off)")
+                }
+            }
+            out
+        }
+    }
+}
+
+pub fn ReplayUiModel.bypass_toggle_label(model: ReplayUiModel) -> str {
+    if model.filters_bypassed { "Bypass filters: On" } else { "Bypass filters: Off" }
+}
+
+pub fn ReplayUiModel.export_label(model: ReplayUiModel) -> str {
+    model.export.label()
+}
+
+pub fn ReplayUiModel.export_detail(model: ReplayUiModel) -> str {
+    match model.export {
+        .Unavailable => "Export unavailable.",
+        .Idle => match model.range {
+            .Loop { .. } => if model.phase.is_interactive() { "Ready to export selected range." } else { "Select a loop range to export." },
+            _ => "Select a loop range to export.",
+        },
+        other => other.detail(),
+    }
+}
+
+pub fn ReplayUiModel.export_percent(model: ReplayUiModel) -> Option<u64> {
+    model.export.percent()
+}
+
+pub fn ReplayUiModel.primary_transport(model: ReplayUiModel) -> ReplayUiTransportAction {
+    match model.phase {
+        .Playing => ReplayUiTransportAction.Pause,
+        .Ready | .Paused => replay_ui_paused_transport(model),
+        .Seeking { was_playing } => if was_playing {
+            ReplayUiTransportAction.Pause
+        } else {
+            replay_ui_paused_transport(model)
+        },
+        _ => ReplayUiTransportAction.Play,
+    }
+}
+
+priv fn replay_ui_paused_transport(model: ReplayUiModel) -> ReplayUiTransportAction {
+    match model.bounds {
+        .Some(bounds) => if model.cursor_us >= bounds.end_us_inclusive {
+            ReplayUiTransportAction.PlayAgain
+        } else {
+            ReplayUiTransportAction.Play
+        },
+        .None => ReplayUiTransportAction.Play,
+    }
+}
+
+pub fn replay_ui_primary_enabled(model: ReplayUiModel) -> bool {
+    model.phase.is_interactive()
+}
+
+priv fn replay_ui_toggle_playable(model: ReplayUiModel) -> bool {
+    match model.phase {
+        .Ready | .Paused => true,
+        _ => false,
+    }
+}
+
+pub fn replay_ui_step_enabled(model: ReplayUiModel) -> bool {
+    match model.phase {
+        .Ready | .Paused => true,
+        _ => false,
+    }
+}
+
+pub fn replay_ui_range_enabled(model: ReplayUiModel) -> bool {
+    model.phase.is_interactive() && model.bounds is .Some(_)
+}
+
+pub fn replay_ui_loop_toggle_enabled(model: ReplayUiModel) -> bool {
+    model.phase.is_interactive() && model.bounds is .Some(_) && match model.range {
+        .Loop { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn replay_ui_clear_range_enabled(model: ReplayUiModel) -> bool {
+    replay_ui_range_enabled(model) && match model.range {
+        .None => false,
+        _ => true,
+    }
+}
+
+pub fn replay_ui_rate_enabled(model: ReplayUiModel) -> bool {
+    model.phase.is_interactive() && model.bounds is .Some(_)
+}
+
+pub fn replay_ui_rate_selected(model: ReplayUiModel, rate: ReplayUiRate) -> bool {
+    match model.rate {
+        .Some(current) => current == rate,
+        .None => false,
+    }
+}
+
+pub fn replay_ui_filter_toggle_enabled(model: ReplayUiModel) -> bool {
+    model.phase.is_interactive() && model.filters_state is .Known
+}
+
+pub fn replay_ui_bypass_enabled(model: ReplayUiModel) -> bool {
+    replay_ui_filter_toggle_enabled(model) && model.filters.len() > 0u64
+}
+
+pub fn replay_ui_export_mode_enabled(model: ReplayUiModel) -> bool {
+    model.phase.is_interactive() && !model.export.is_busy()
+}
+
+pub fn replay_ui_export_enabled(model: ReplayUiModel) -> bool {
+    if !model.phase.is_interactive() || model.export.is_busy() {
+        return false
+    }
+    let .Some(bounds) = model.bounds else {
+        return false
+    }
+    match model.range {
+        .Loop { range } => range.is_valid(bounds),
+        _ => false,
+    }
+}
+
+pub fn replay_ui_cancel_export_enabled(model: ReplayUiModel) -> bool {
+    match model.export {
+        .InProgress { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn replay_ui_scrubber_enabled(model: ReplayUiModel) -> bool {
+    model.phase.is_interactive() && model.bounds is .Some(_)
+}
+
+pub fn replay_ui_timecode_editable(model: ReplayUiModel) -> bool {
+    model.phase.is_interactive() && model.bounds is .Some(_)
+}
+
+pub fn replay_ui_filter_toggle_label(index: u64, entry: ReplayUiFilterEntry) -> str {
+    let state = if entry.enabled { "On" } else { "Off" }
+    "Filter ${index + 1} ${state}"
+}
+
+pub fn replay_ui_scrubber_value(model: ReplayUiModel) -> str {
+    "${model.timecode_display()} of ${model.duration_label()}"
+}
+
+pub fn replay_ui_snapshot(model: ReplayUiModel) -> str {
+    "phase=${model.phase_label()} source=${model.source_label()} read_only=true timecode=${model.timecode_display()} duration=${model.duration_label()} rate=${model.rate_label()} range=${model.range_label()} loop=${model.loop_label()} filters=${model.filter_summary()} export=${model.export_label()} primary=${model.primary_transport().visible_label()}"
+}
+
+pub fn replay_ui_root_id() -> ui.Id {
+    ui.key("replay-ui")
+}
+
+pub fn replay_ui_timecode_button_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-timecode-row").child("replay-timecode")
+}
+
+pub fn replay_ui_timecode_input_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-timecode-row").child("replay-timecode-input")
+}
+
+pub fn replay_ui_scrubber_action_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-scrubber").child("action")
+}
+
+pub fn replay_ui_timecode_error_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-timecode-error")
+}
+
+pub fn replay_ui_primary_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-controls").child("replay-primary")
+}
+
+pub fn replay_ui_step_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-controls").child("replay-step")
+}
+
+pub fn replay_ui_set_in_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-range-controls").child("replay-set-in")
+}
+
+pub fn replay_ui_set_out_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-range-controls").child("replay-set-out")
+}
+
+pub fn replay_ui_loop_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-range-controls").child("replay-loop")
+}
+
+pub fn replay_ui_clear_range_id() -> ui.Id {
+    replay_ui_root_id().child("replay-transport").child("replay-range-controls").child("replay-clear-range")
+}
+
+pub fn replay_ui_rate_id(rate: ReplayUiRate) -> ui.Id {
+    replay_ui_root_id().child("replay-rate").child("replay-rate-choices").child(rate.button_key())
+}
+
+pub fn replay_ui_filter_bypass_id() -> ui.Id {
+    replay_ui_root_id().child("replay-filters").child("replay-filters-header").child("replay-filter-bypass")
+}
+
+pub fn replay_ui_filter_toggle_id(index: u64) -> ui.Id {
+    replay_ui_root_id().child("replay-filters").child("replay-filter").index(index).child("toggle")
+}
+
+pub fn replay_ui_export_mode_id(mode: ReplayUiExportMode) -> ui.Id {
+    replay_ui_root_id().child("replay-export").child("replay-export-modes").child("replay-export-mode-row").child(mode.button_key())
+}
+
+pub fn replay_ui_export_start_id() -> ui.Id {
+    replay_ui_root_id().child("replay-export").child("replay-export-actions").child("replay-export-start")
+}
+
+pub fn replay_ui_export_cancel_id() -> ui.Id {
+    replay_ui_root_id().child("replay-export").child("replay-export-actions").child("replay-export-cancel")
+}
+
+pub fn replay_ui_export_progress_track_id() -> ui.Id {
+    replay_ui_root_id().child("replay-export").child("replay-export-progress").child("track")
+}
+
+pub fn replay_ui_export_progress_fill_id() -> ui.Id {
+    replay_ui_root_id().child("replay-export").child("replay-export-progress").child("fill")
+}
+
+pub fn replay_ui_focus_id(target: ReplayUiFocusTarget) -> Option<ui.Id> {
+    match target {
+        .None => .None,
+        .TimecodeInput => .Some(replay_ui_timecode_input_id()),
+        .TimecodeButton => .Some(replay_ui_timecode_button_id()),
+        .Scrubber => .Some(replay_ui_scrubber_action_id()),
+    }
+}
+
+priv fn replay_ui_timecode_changed(move change: ui.FieldChange) -> ReplayUiMsg {
+    ReplayUiMsg.TimecodeChanged { change: move change }
+}
+
+priv fn replay_ui_scrubber_input(move event: ui.InputEvent) -> ui.Reply<ReplayUiMsg> {
+    let rect = event.rect
+    let x = event.x
+    match event.kind {
+        .Wheel { dx, dy, precise } => .Send(ReplayUiMsg.ScrubTrackpad {
+            event: ReplayUiScrubEvent {
+                dx_pt: dx
+                dy_pt: dy
+                precise
+                momentum: ReplayUiMomentum.Live
+            }
+            track_width_pt: rect.w
+        }),
+        .Down { button: .Left, .. } => .Send(ReplayUiMsg.ScrubPointer {
+            x_pt: x
+            track_width_pt: rect.w
+        }),
+        _ => .Pass,
+    }
+}
+
+pub fn replay_ui_update(mut model: ReplayUiModel, move msg: ReplayUiMsg) -> ReplayUiUpdate {
+    let commands: Vec<ReplayUiCommand> = []
+    let focus: ReplayUiFocusTarget = ReplayUiFocusTarget.None
+    match msg {
+        .Transport(action) => match action {
+            .Play => {
+                if replay_ui_toggle_playable(model) {
+                    commands.push(ReplayUiCommand.Play)
+                }
+            }
+            .Pause => {
+                if model.phase is .Playing {
+                    commands.push(ReplayUiCommand.Pause)
+                }
+            }
+            .PlayAgain => {
+                if replay_ui_toggle_playable(model) {
+                    commands.push(ReplayUiCommand.PlayAgain)
+                }
+            }
+            .Step => {
+                if replay_ui_step_enabled(model) {
+                    commands.push(ReplayUiCommand.StepForward)
+                }
+            }
+            .SetIn => {
+                if replay_ui_range_enabled(model) {
+                    commands.push(ReplayUiCommand.SetIn { sensor_time_us: model.cursor_us })
+                }
+            }
+            .SetOut => {
+                if replay_ui_range_enabled(model) {
+                    commands.push(ReplayUiCommand.SetOut { sensor_time_us: model.cursor_us })
+                }
+            }
+        }
+        .ToggleLoop => {
+            if replay_ui_loop_toggle_enabled(model) {
+                match model.range {
+                    .Loop { range } => {
+                        commands.push(ReplayUiCommand.SetLoop { enabled: !model.loop_enabled, range: .Some(range) })
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .ClearRange => {
+            if replay_ui_clear_range_enabled(model) {
+                commands.push(ReplayUiCommand.ClearRange)
+            }
+        }
+        .SelectRate(rate) => {
+            if replay_ui_rate_enabled(model) {
+                let selected = match model.rate {
+                    .Some(current) => current == rate,
+                    .None => false,
+                }
+                if !selected {
+                    commands.push(ReplayUiCommand.SetRate { rate })
+                }
+            }
+        }
+        .ToggleFilter(index) => {
+            if replay_ui_filter_toggle_enabled(model) {
+                match model.filters.get_cloned(index) {
+                    .Some(entry) => {
+                        commands.push(ReplayUiCommand.ToggleFilter { index, enabled: !entry.enabled })
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .ToggleBypass => {
+            if replay_ui_bypass_enabled(model) {
+                commands.push(ReplayUiCommand.SetFiltersBypassed { bypassed: !model.filters_bypassed })
+            }
+        }
+        .SelectExportMode(mode) => {
+            if replay_ui_export_mode_enabled(model) {
+                model.export_mode = mode
+            }
+        }
+        .ExportClip => {
+            if replay_ui_export_enabled(model) {
+                match model.range {
+                    .Loop { range } => {
+                        commands.push(ReplayUiCommand.Export { mode: model.export_mode, range })
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .CancelExport => {
+            if replay_ui_cancel_export_enabled(model) {
+                commands.push(ReplayUiCommand.CancelExport)
+            }
+        }
+        .BeginTimecodeEdit => {
+            if replay_ui_timecode_editable(model) {
+                match model.timecode_edit_elapsed_us() {
+                    .Some(elapsed_us) => {
+                        let text = format_replay_ui_timecode(elapsed_us)
+                        model.timecode_field.set(text)
+                        model.timecode_mode = ReplayUiTimecodeMode.Editing
+                        focus = ReplayUiFocusTarget.TimecodeInput
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .TimecodeChanged { change } => {
+            if model.timecode_mode.is_editing() {
+                let _ = model.timecode_field.apply_change(change)
+                match model.timecode_mode {
+                    .Rejected { .. } => {
+                        model.timecode_mode = ReplayUiTimecodeMode.Editing
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .CommitTimecodeEdit => {
+            if model.timecode_mode.is_editing() && replay_ui_timecode_editable(model) {
+                let .Some(bounds) = model.bounds else {
+                    return ReplayUiUpdate { commands: move commands, focus }
+                }
+                match parse_replay_ui_timecode(model.timecode_field.value, bounds) {
+                    .Ok(target_us) => {
+                        model.timecode_mode = ReplayUiTimecodeMode.Viewing
+                        commands.push(ReplayUiCommand.Seek { sensor_time_us: target_us })
+                        focus = ReplayUiFocusTarget.TimecodeButton
+                    }
+                    .Err(error) => {
+                        model.timecode_mode = ReplayUiTimecodeMode.Rejected { error }
+                        focus = ReplayUiFocusTarget.TimecodeInput
+                    }
+                }
+            }
+        }
+        .CancelTimecodeEdit => {
+            if model.timecode_mode.is_editing() {
+                model.timecode_mode = ReplayUiTimecodeMode.Viewing
+                focus = ReplayUiFocusTarget.TimecodeButton
+            }
+        }
+        .ScrubTrackpad { event, track_width_pt } => {
+            if replay_ui_scrubber_enabled(model) && !model.phase.is_seeking() {
+                if event.momentum is .Ended {
+                    model.scrub_gesture = ReplayUiScrubGesture.Idle
+                } else {
+                    model.scrub_gesture = match event.momentum {
+                        .Coasting => ReplayUiScrubGesture.Coasting,
+                        _ => if event.precise { ReplayUiScrubGesture.DirectPrecise } else { ReplayUiScrubGesture.DirectDiscrete },
+                    }
+                    let .Some(bounds) = model.bounds else {
+                        return ReplayUiUpdate { commands: move commands, focus }
+                    }
+                    let base = model.scrub.base_target_us(model.cursor_us)
+                    match replay_ui_scrub_target(bounds, base, track_width_pt, event) {
+                        .Some(target) => {
+                            if target != base {
+                                model.scrub.retain(target)
+                            }
+                        }
+                        .None => {}
+                    }
+                    match model.scrub.dispatch_ready(model.cursor_us) {
+                        .Some(dispatched) => {
+                            model.scrub.mark_dispatched(dispatched)
+                            commands.push(ReplayUiCommand.Seek { sensor_time_us: dispatched })
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .ScrubPointer { x_pt, track_width_pt } => {
+            if replay_ui_scrubber_enabled(model) && !model.phase.is_seeking() {
+                let .Some(bounds) = model.bounds else {
+                    return ReplayUiUpdate { commands: move commands, focus }
+                }
+                match replay_ui_scrub_at_x(bounds, track_width_pt, x_pt) {
+                    .Some(target) => {
+                        model.scrub.retain(target)
+                        match model.scrub.dispatch_ready(model.cursor_us) {
+                            .Some(dispatched) => {
+                                model.scrub.mark_dispatched(dispatched)
+                                commands.push(ReplayUiCommand.Seek { sensor_time_us: dispatched })
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .ScrubStep { forward } => {
+            if replay_ui_scrubber_enabled(model) && !model.phase.is_seeking() {
+                let .Some(bounds) = model.bounds else {
+                    return ReplayUiUpdate { commands: move commands, focus }
+                }
+                let raw_target = if forward {
+                    std.u64.saturating_add(model.cursor_us, REPLAY_UI_KEYBOARD_SCRUB_STEP_US)
+                } else {
+                    std.u64.saturating_sub(model.cursor_us, REPLAY_UI_KEYBOARD_SCRUB_STEP_US)
+                }
+                let target = bounds.clamp(raw_target)
+                if target != model.cursor_us {
+                    commands.push(ReplayUiCommand.Seek { sensor_time_us: target })
+                }
+            }
+        }
+        .FocusScrubber | .Noop => {}
+    }
+    ReplayUiUpdate { commands: move commands, focus }
+}
+
+priv fn replay_ui_text_style(mut v: ui.View<ReplayUiMsg>, color: ui.Color, font: ui.Font) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(color)
+        font
+    })
+}
+
+priv fn replay_ui_label_style(mut v: ui.View<ReplayUiMsg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
+    replay_ui_text_style(mut v, theme.muted, ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_REGULAR))
+}
+
+priv fn replay_ui_small_label_style(mut v: ui.View<ReplayUiMsg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
+    replay_ui_text_style(mut v, theme.muted, ui.Font.sized(rem * SMALL_FONT_REM, ui.FACE_REGULAR))
+}
+
+priv fn replay_ui_value_style(mut v: ui.View<ReplayUiMsg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
+    replay_ui_text_style(mut v, theme.text, ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_TABULAR_MONO))
+}
+
+priv fn replay_ui_danger_style(mut v: ui.View<ReplayUiMsg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
+    replay_ui_text_style(mut v, theme.accent, ui.Font.sized(rem * SMALL_FONT_REM, ui.FACE_MEDIUM))
+}
+
+priv fn replay_ui_button_style(
+    mut v: ui.View<ReplayUiMsg>,
+    theme: ui.Theme,
+    rem: f32,
+    id: ui.Id,
+    active: bool,
+    font_rem: f32,
+) -> ui.StyleId {
+    let hover_bg = if active { theme.muted.with_alpha(0.28) } else { theme.border }
+    let border_color = if active { theme.text } else { theme.muted }
+    let base_bg = if active { theme.muted.with_alpha(0.22) } else { theme.surface }
+    v.style(ui.Style {
+        bg: .Some(base_bg)
+        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(theme.muted.with_alpha(0.35))
+        border_w: rem * BORDER_WIDTH_REM
+        border: .Some(border_color)
+        radius: rem * CONTROL_RADIUS_REM
+        pad: ui.Insets.xy(rem * 0.25, rem * 0.125)
+        font: ui.Font.aligned(rem * font_rem, ui.FACE_MEDIUM, .Center)
+        color: .Some(theme.text)
+        focus_for: id
+    })
+}
+
+priv fn replay_ui_button(
+    mut v: ui.View<ReplayUiMsg>,
+    key: str,
+    label: str,
+    width_rem: f32,
+    font_rem: f32,
+    enabled: bool,
+    active: bool,
+    switch_role: bool,
+    flags: u8,
+    theme: ui.Theme,
+    rem: f32,
+    move msg: ReplayUiMsg,
+) {
+    if enabled {
+        let id = v.scope_id().child(key)
+        let style = replay_ui_button_style(mut v, theme, rem, id, active, font_rem)
+        v.button_box(key, label, .Fixed { pt: rem * width_rem }, .Fixed { pt: rem * REPLAY_UI_MIN_CONTROL_REM }, style, move msg)
+        if switch_role {
+            v.describe_switch(active)
+        } else if flags != 0u8 {
+            v.describe(flags, "")
+        }
+    } else {
+        let _ = move msg
+        let label_style = v.style(ui.Style {
+            color: .Some(theme.muted)
+            font: ui.Font.aligned(rem * font_rem, ui.FACE_MEDIUM, .Center)
+        })
+        let disabled_style = v.style(ui.Style {
+            bg: .Some(theme.surface)
+            border_w: rem * BORDER_WIDTH_REM
+            border: .Some(theme.muted)
+            radius: rem * CONTROL_RADIUS_REM
+            pad: ui.Insets.xy(rem * 0.25, rem * 0.125)
+            opacity: 0.45
+        })
+        v.row(key, ui.Box {
+            w: .Fixed { pt: rem * width_rem }
+            h: .Fixed { pt: rem * REPLAY_UI_MIN_CONTROL_REM }
+            style: disabled_style
+            align: .Center
+            justify: .Center
+        }, |mut v| {
+            v.describe(ui.DISABLED, "")
+            v.text_box("label", label, .Hug, .Hug, label_style)
+        })
+    }
+}
+
+priv fn draw_header(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
+    v.col("replay-header", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
+        v.row("replay-source", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM, align: .Center }, |mut v| {
+            let label_style = replay_ui_label_style(mut v, theme, rem)
+            v.text("source-label", "Source", label_style)
+            let value_style = replay_ui_value_style(mut v, theme, rem)
+            v.text_box("source-value", model.source_label(), .Fill, .Hug, value_style)
+            let readonly_style = replay_ui_small_label_style(mut v, theme, rem)
+            v.text("source-readonly", "Read-only source", readonly_style)
+        })
+        v.row("replay-status", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM, align: .Center }, |mut v| {
+            let label_style = replay_ui_label_style(mut v, theme, rem)
+            v.text("phase", "State: ${model.phase_label()}", label_style)
+            v.space()
+            let value_style = replay_ui_value_style(mut v, theme, rem)
+            v.text("duration", "Duration: ${model.duration_label()}", value_style)
+        })
+    })
+}
+
+priv fn draw_timecode_control(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
+    let mode = model.timecode_mode
+    if mode.is_editing() {
+        let input_id = v.scope_id().child("replay-timecode-input")
+        let border_color = match mode {
+            .Rejected { .. } => theme.accent,
+            _ => theme.muted,
+        }
+        let field_style = v.style(ui.Style {
+            bg: .Some(theme.surface)
+            border_w: rem * BORDER_WIDTH_REM
+            border: .Some(border_color)
+            radius: rem * CONTROL_RADIUS_REM
+            pad: ui.Insets.xy(rem * 0.375, rem * 0.125)
+            font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_TABULAR_MONO)
+            color: .Some(theme.text)
+            focus_for: input_id
+        })
+        let spec = ui.FieldSpec {
+            w: .Fixed { pt: rem * REPLAY_UI_TIMECODE_WIDTH_REM }
+            h: .Fixed { pt: rem * REPLAY_UI_MIN_CONTROL_REM }
+            style: field_style
+        }
+        v.text_field("replay-timecode-input", "Replay timecode", model.timecode_field, spec, replay_ui_timecode_changed)
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, ReplayUiMsg.CommitTimecodeEdit)
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, ReplayUiMsg.CancelTimecodeEdit)
+    } else {
+        let enabled = replay_ui_timecode_editable(model)
+        let msg = if enabled { ReplayUiMsg.BeginTimecodeEdit } else { ReplayUiMsg.Noop }
+        replay_ui_button(mut v, "replay-timecode", model.timecode_button_label(), REPLAY_UI_TIMECODE_WIDTH_REM, BODY_FONT_REM, enabled, false, false, 0u8, theme, rem, msg)
+    }
+}
+
+priv fn draw_scrubber(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
+    let enabled = replay_ui_scrubber_enabled(model)
+    let label = "Replay scrubber · ${model.timecode_display()}"
+    v.stack("replay-scrubber", ui.Box { w: .Fill, h: .Fixed { pt: rem * REPLAY_UI_SCRUBBER_HEIGHT_REM } }, |mut v| {
+        let action_id = v.scope_id().child("action")
+        if enabled {
+            let style = v.style(ui.Style {
+                bg: .Some(theme.surface)
+                hover_bg: .Some(theme.border)
+                pressed_bg: .Some(theme.muted.with_alpha(0.3))
+                border_w: rem * BORDER_WIDTH_REM
+                border: .Some(theme.muted)
+                radius: rem * CONTROL_RADIUS_REM
+                pad: ui.Insets.xy(rem * 0.25, rem * 0.125)
+                font: ui.Font.aligned(rem * SMALL_FONT_REM, ui.FACE_TABULAR_MONO, .Center)
+                color: .Some(theme.text)
+                focus_for: action_id
+            })
+            v.button_box("action", label, .Fill, .Fill, style, ReplayUiMsg.FocusScrubber)
+            v.describe(ui.SELECTABLE, replay_ui_scrubber_value(model))
+            v.on_key(ui.KeyIn.Left, ui.Mods {}, ReplayUiMsg.ScrubStep { forward: false })
+            v.on_key(ui.KeyIn.Right, ui.Mods {}, ReplayUiMsg.ScrubStep { forward: true })
+            v.on_input(|move event| replay_ui_scrubber_input(move event))
+        } else {
+            let label_style = v.style(ui.Style {
+                color: .Some(theme.muted)
+                font: ui.Font.aligned(rem * SMALL_FONT_REM, ui.FACE_TABULAR_MONO, .Center)
+            })
+            let disabled_style = v.style(ui.Style {
+                bg: .Some(theme.surface)
+                border_w: rem * BORDER_WIDTH_REM
+                border: .Some(theme.muted)
+                radius: rem * CONTROL_RADIUS_REM
+                pad: ui.Insets.xy(rem * 0.25, rem * 0.125)
+                opacity: 0.45
+            })
+            v.row("action", ui.Box {
+                w: .Fill
+                h: .Fill
+                style: disabled_style
+                align: .Center
+                justify: .Center
+            }, |mut v| {
+                v.describe(ui.DISABLED, "")
+                v.text_box("label", label, .Hug, .Hug, label_style)
+            })
+            v.on_input { move event => match event.kind {
+                .Wheel { .. } => .Take,
+                _ => .Pass,
+            } }
+        }
+    })
+}
+
+priv fn draw_transport(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
+    v.col("replay-transport", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
+        v.row("replay-timecode-row", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
+            draw_timecode_control(mut v, model, theme, rem)
+        })
+        let error_style = replay_ui_danger_style(mut v, theme, rem)
+        v.text_box("replay-timecode-error", model.timecode_error_text(), .Fill, .Fixed { pt: rem * REPLAY_UI_ERROR_SLOT_REM }, error_style)
+        draw_scrubber(mut v, model, theme, rem)
+        v.row("replay-controls", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
+            let primary = model.primary_transport()
+            replay_ui_button(mut v, "replay-primary", primary.visible_label(), REPLAY_UI_PRIMARY_WIDTH_REM, BODY_FONT_REM, replay_ui_primary_enabled(model), false, false, 0u8, theme, rem, ReplayUiMsg.Transport(primary))
+            replay_ui_button(mut v, "replay-step", ReplayUiTransportAction.Step.visible_label(), REPLAY_UI_STEP_WIDTH_REM, BODY_FONT_REM, replay_ui_step_enabled(model), false, false, 0u8, theme, rem, ReplayUiMsg.Transport(ReplayUiTransportAction.Step))
+        })
+        v.row("replay-range-controls", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_COMPACT_GAP_REM }, |mut v| {
+            replay_ui_button(mut v, "replay-set-in", ReplayUiTransportAction.SetIn.visible_label(), REPLAY_UI_RANGE_BUTTON_WIDTH_REM, SMALL_FONT_REM, replay_ui_range_enabled(model), false, false, 0u8, theme, rem, ReplayUiMsg.Transport(ReplayUiTransportAction.SetIn))
+            replay_ui_button(mut v, "replay-set-out", ReplayUiTransportAction.SetOut.visible_label(), REPLAY_UI_RANGE_BUTTON_WIDTH_REM, SMALL_FONT_REM, replay_ui_range_enabled(model), false, false, 0u8, theme, rem, ReplayUiMsg.Transport(ReplayUiTransportAction.SetOut))
+            replay_ui_button(mut v, "replay-loop", model.loop_toggle_label(), REPLAY_UI_LOOP_WIDTH_REM, SMALL_FONT_REM, replay_ui_loop_toggle_enabled(model), model.loop_enabled, true, 0u8, theme, rem, ReplayUiMsg.ToggleLoop)
+            replay_ui_button(mut v, "replay-clear-range", "✕ Clear Range", REPLAY_UI_CLEAR_WIDTH_REM, SMALL_FONT_REM, replay_ui_clear_range_enabled(model), false, false, 0u8, theme, rem, ReplayUiMsg.ClearRange)
+        })
+        let summary_style = replay_ui_value_style(mut v, theme, rem)
+        v.text_box("replay-range-summary", "Range: ${model.range_label()}", .Fill, .Hug, summary_style)
+    })
+}
+
+priv fn draw_rate(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
+    v.col("replay-rate", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
+        v.row("replay-rate-header", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM, align: .Center }, |mut v| {
+            let label_style = replay_ui_label_style(mut v, theme, rem)
+            v.text("title", "Playback rate", label_style)
+            v.space()
+            let value_style = replay_ui_value_style(mut v, theme, rem)
+            v.text("value", model.rate_label(), value_style)
+        })
+        v.row("replay-rate-choices", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_COMPACT_GAP_REM }, |mut v| {
+            let enabled = replay_ui_rate_enabled(model)
+            for rate in replay_ui_rates() {
+                let selected = replay_ui_rate_selected(model, rate)
+                let flags = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+                replay_ui_button(mut v, rate.button_key(), rate.label(), REPLAY_UI_RATE_BUTTON_WIDTH_REM, SMALL_FONT_REM, enabled, selected, false, flags, theme, rem, ReplayUiMsg.SelectRate(rate))
+            }
+        })
+    })
+}
+
+priv fn draw_filters(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
+    v.col("replay-filters", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
+        v.row("replay-filters-header", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM, align: .Center }, |mut v| {
+            let label_style = replay_ui_label_style(mut v, theme, rem)
+            v.text("title", "Filter chain", label_style)
+            v.space()
+            replay_ui_button(mut v, "replay-filter-bypass", model.bypass_toggle_label(), REPLAY_UI_BYPASS_WIDTH_REM, SMALL_FONT_REM, replay_ui_bypass_enabled(model), model.filters_bypassed, true, 0u8, theme, rem, ReplayUiMsg.ToggleBypass)
+        })
+        let summary_style = replay_ui_value_style(mut v, theme, rem)
+        v.text_box("replay-filters-summary", model.filter_summary(), .Fill, .Hug, summary_style)
+        for i in 0..model.filters.len() {
+            let .Some(entry) = model.filters.get_cloned(i) else {
+                continue
+            }
+            v.row_at("replay-filter", i, ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM, align: .Center }, |mut v| {
+                let label_style = replay_ui_label_style(mut v, theme, rem)
+                v.text("label", "${i + 1}. ${replay_ui_filter_kind_label(entry.kind())}", label_style)
+                let summary_style = replay_ui_value_style(mut v, theme, rem)
+                v.text_box("summary", replay_ui_filter_entry_summary(entry), .Fill, .Hug, summary_style)
+                replay_ui_button(mut v, "toggle", replay_ui_filter_toggle_label(i, entry), REPLAY_UI_FILTER_TOGGLE_WIDTH_REM, SMALL_FONT_REM, replay_ui_filter_toggle_enabled(model), entry.enabled, true, 0u8, theme, rem, ReplayUiMsg.ToggleFilter(i))
+            })
+        }
+    })
+}
+
+priv fn draw_export(mut v: ui.View<ReplayUiMsg>, model: ReplayUiModel, theme: ui.Theme, rem: f32) {
+    v.col("replay-export", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM, align: .Center }, |mut v| {
+        v.col("replay-export-modes", ui.Box { w: .Fill, h: .Hug, gap: rem * REPLAY_UI_ROW_GAP_REM }, |mut v| {
+            let label_style = replay_ui_label_style(mut v, theme, rem)
+            v.text("title", "Export clip", label_style)
+            v.row("replay-export-mode-row", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_COMPACT_GAP_REM }, |mut v| {
+                let enabled = replay_ui_export_mode_enabled(model)
+                let modes: [ReplayUiExportMode; 2] = [ReplayUiExportMode.OriginalEvents, ReplayUiExportMode.FilteredDerived]
+                for mode in modes {
+                    let selected = model.export_mode == mode
+                    let flags = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+                    replay_ui_button(mut v, mode.button_key(), mode.label(), REPLAY_UI_MODE_BUTTON_WIDTH_REM, SMALL_FONT_REM, enabled, selected, false, flags, theme, rem, ReplayUiMsg.SelectExportMode(mode))
+                }
+            })
+        })
+        v.row("replay-export-actions", ui.Box { w: .Fill, h: .Hug, justify: .Center, align: .Center, gap: rem * REPLAY_UI_COMPACT_GAP_REM }, |mut v| {
+            replay_ui_button(mut v, "replay-export-start", "Export Clip", REPLAY_UI_EXPORT_BUTTON_WIDTH_REM, BODY_FONT_REM, replay_ui_export_enabled(model), false, false, 0u8, theme, rem, ReplayUiMsg.ExportClip)
+            replay_ui_button(mut v, "replay-export-cancel", "Cancel Export", REPLAY_UI_EXPORT_BUTTON_WIDTH_REM, BODY_FONT_REM, replay_ui_cancel_export_enabled(model), false, false, 0u8, theme, rem, ReplayUiMsg.CancelExport)
+        })
+        v.stack("replay-export-progress", ui.Box {
+            w: .Fixed { pt: rem * REPLAY_UI_PROGRESS_WIDTH_REM }
+            h: .Fixed { pt: rem * REPLAY_UI_PROGRESS_HEIGHT_REM }
+        }, |mut v| {
+            let track_style = v.style(ui.Style {
+                bg: .Some(theme.border)
+                radius: rem * 0.125
+            })
+            v.rect("track", ui.Box { w: .Fill, h: .Fill, style: track_style })
+            match model.export_percent() {
+                .Some(percent) => {
+                    if percent > 0u64 {
+                        let fill_style = v.style(ui.Style {
+                            bg: .Some(theme.text)
+                            radius: rem * 0.125
+                        })
+                        let fill_rem = REPLAY_UI_PROGRESS_WIDTH_REM * (percent.to_f32() / 100.0)
+                        v.rect("fill", ui.Box { w: .Fixed { pt: rem * fill_rem }, h: .Fill, style: fill_style })
+                    }
+                }
+                .None => {}
+            }
+        })
+        let detail_style = replay_ui_value_style(mut v, theme, rem)
+        v.text_box("replay-export-detail", model.export_detail(), .Fill, .Fixed { pt: rem * REPLAY_UI_STATUS_SLOT_REM }, detail_style)
+    })
+}
+
+pub fn draw_replay_ui(model: ReplayUiModel, theme: ui.Theme, mut v: ui.View<ReplayUiMsg>) {
+    let rem = rem_size_for_width(v.vp().w)
+    v.col("replay-ui", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: rem * REPLAY_UI_SECTION_GAP_REM
+    }, |mut v| {
+        draw_header(mut v, model, theme, rem)
+        draw_transport(mut v, model, theme, rem)
+        draw_rate(mut v, model, theme, rem)
+        draw_filters(mut v, model, theme, rem)
+        draw_export(mut v, model, theme, rem)
+    })
+}
