@@ -1,0 +1,1296 @@
+namespace prophesee_capture
+
+pub const RETRY_BASE_MS: u64 = 100u64
+pub const RETRY_MAX_MS: u64 = 8_000u64
+pub const ENUMERATION_TIMEOUT_MS: u64 = 2_000u64
+pub const OPEN_PROBE_TIMEOUT_MS: u64 = 15_000u64
+pub const TOPOLOGY_COALESCE_WINDOW_MS: u64 = 25u64
+
+@derive(Copy, Eq)
+pub enum HardwareDomain {
+    Camera
+    Piezo
+    Oscilloscope
+    WaveformGenerator
+    Display
+}
+
+pub fn HardwareDomain.label(domain: HardwareDomain) -> str {
+    match domain {
+        HardwareDomain.Camera => "camera"
+        HardwareDomain.Piezo => "piezo"
+        HardwareDomain.Oscilloscope => "scope"
+        HardwareDomain.WaveformGenerator => "wavegen"
+        HardwareDomain.Display => "display"
+    }
+}
+
+pub fn HardwareDomain.all() -> Vec<HardwareDomain> {
+    let domains: Vec<HardwareDomain> = [
+        HardwareDomain.Camera,
+        HardwareDomain.Piezo,
+        HardwareDomain.Oscilloscope,
+        HardwareDomain.WaveformGenerator,
+        HardwareDomain.Display,
+    ]
+    domains
+}
+
+@derive(Copy, Eq)
+pub enum HardwarePresence {
+    Unknown
+    Available
+    Absent
+    Ambiguous
+}
+
+@derive(Copy, Eq)
+pub struct HardwareObservation {
+    pub camera: HardwarePresence = HardwarePresence.Unknown
+    pub piezo: HardwarePresence = HardwarePresence.Unknown
+    pub oscilloscope: HardwarePresence = HardwarePresence.Unknown
+    pub waveform_generator: HardwarePresence = HardwarePresence.Unknown
+    pub display: HardwarePresence = HardwarePresence.Unknown
+}
+
+@derive(Copy, Eq)
+pub enum BenchTargets {
+    None
+    WavegenOnly
+    ScopeOnly
+    Both
+}
+
+pub fn BenchTargets.includes_wavegen(targets: BenchTargets) -> bool {
+    match targets {
+        BenchTargets.WavegenOnly | BenchTargets.Both => true
+        BenchTargets.None | BenchTargets.ScopeOnly => false
+    }
+}
+
+pub fn BenchTargets.includes_scope(targets: BenchTargets) -> bool {
+    match targets {
+        BenchTargets.ScopeOnly | BenchTargets.Both => true
+        BenchTargets.None | BenchTargets.WavegenOnly => false
+    }
+}
+
+pub fn BenchTargets.is_empty(targets: BenchTargets) -> bool {
+    match targets {
+        BenchTargets.None => true
+        BenchTargets.WavegenOnly | BenchTargets.ScopeOnly | BenchTargets.Both => false
+    }
+}
+
+@derive(Copy, Eq)
+pub struct HardwareRequirements {
+    pub auto_connect_camera: bool = false
+    pub calibrate_hot_pixels: bool = false
+    pub darken_displays: bool = false
+    pub bench_enabled: bool = false
+    pub bench_targets: BenchTargets = BenchTargets.None
+}
+
+pub fn HardwareRequirements.wavegen_required(requirements: HardwareRequirements) -> bool {
+    requirements.bench_enabled && requirements.bench_targets.includes_wavegen()
+}
+
+pub fn HardwareRequirements.scope_required(requirements: HardwareRequirements) -> bool {
+    requirements.bench_enabled && requirements.bench_targets.includes_scope()
+}
+
+pub fn HardwareRequirements.arm_bench_required(requirements: HardwareRequirements) -> bool {
+    requirements.bench_enabled
+        && (requirements.bench_targets.includes_wavegen()
+            || requirements.bench_targets.includes_scope())
+}
+
+pub fn HardwareRequirements.camera_required(requirements: HardwareRequirements) -> bool {
+    requirements.auto_connect_camera
+        || requirements.calibrate_hot_pixels
+        || requirements.bench_enabled
+}
+
+pub fn HardwareRequirements.recording_preparation_enabled(
+    requirements: HardwareRequirements,
+) -> bool {
+    requirements.calibrate_hot_pixels
+        || requirements.darken_displays
+        || requirements.arm_bench_required()
+}
+
+pub fn HardwareRequirements.preparation_plan(
+    requirements: HardwareRequirements,
+) -> CapturePreparationPlan {
+    CapturePreparationPlan {
+        calibrate_hot_pixels: requirements.calibrate_hot_pixels
+        darken_displays: requirements.darken_displays
+        arm_bench: requirements.arm_bench_required()
+    }
+}
+
+pub fn HardwareRequirements.required_for(
+    requirements: HardwareRequirements,
+    domain: HardwareDomain,
+) -> bool {
+    match domain {
+        HardwareDomain.Camera => requirements.camera_required()
+        HardwareDomain.Piezo => false
+        HardwareDomain.Oscilloscope => requirements.scope_required()
+        HardwareDomain.WaveformGenerator => requirements.wavegen_required()
+        HardwareDomain.Display => requirements.darken_displays
+    }
+}
+
+pub fn HardwareRequirements.required_domains(
+    requirements: HardwareRequirements,
+) -> Vec<HardwareDomain> {
+    let domains: Vec<HardwareDomain> = []
+    for domain in HardwareDomain.all() {
+        if requirements.required_for(domain) {
+            domains.push(domain)
+        }
+    }
+    domains
+}
+
+@derive(Copy, Eq)
+pub enum HardwareReconcileCommand {
+    ConnectCamera
+    QueryCameraIdentity
+    ResolveCameraAmbiguity
+    StartHotPixelCalibration
+    DarkenDisplays
+    ConfigureWavegen
+    ConfigureScope
+    MarkOptionalUnavailable(HardwareDomain)
+}
+
+pub fn HardwareReconcileCommand.label(command: HardwareReconcileCommand) -> str {
+    match command {
+        HardwareReconcileCommand.ConnectCamera => "connect_camera"
+        HardwareReconcileCommand.QueryCameraIdentity => "query_camera_identity"
+        HardwareReconcileCommand.ResolveCameraAmbiguity => "resolve_camera_ambiguity"
+        HardwareReconcileCommand.StartHotPixelCalibration => "start_hot_pixel_calibration"
+        HardwareReconcileCommand.DarkenDisplays => "darken_displays"
+        HardwareReconcileCommand.ConfigureWavegen => "configure_wavegen"
+        HardwareReconcileCommand.ConfigureScope => "configure_scope"
+        HardwareReconcileCommand.MarkOptionalUnavailable(_) => "mark_optional_unavailable"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum HardwareBlockReason {
+    Missing(HardwareDomain)
+    Ambiguous(HardwareDomain)
+    Unknown(HardwareDomain)
+}
+
+pub fn HardwareBlockReason.domain(reason: HardwareBlockReason) -> HardwareDomain {
+    match reason {
+        HardwareBlockReason.Missing(domain)
+        | HardwareBlockReason.Ambiguous(domain)
+        | HardwareBlockReason.Unknown(domain) => domain
+    }
+}
+
+pub fn HardwareBlockReason.label(reason: HardwareBlockReason) -> str {
+    match reason {
+        HardwareBlockReason.Missing(_) => "missing"
+        HardwareBlockReason.Ambiguous(_) => "ambiguous"
+        HardwareBlockReason.Unknown(_) => "unknown"
+    }
+}
+
+pub fn HardwareBlockReason.recovery_command(
+    reason: HardwareBlockReason,
+) -> Option<HardwareReconcileCommand> {
+    match reason {
+        HardwareBlockReason.Missing(HardwareDomain.Camera) => {
+            .Some(HardwareReconcileCommand.ConnectCamera)
+        }
+        HardwareBlockReason.Ambiguous(HardwareDomain.Camera) => {
+            .Some(HardwareReconcileCommand.ResolveCameraAmbiguity)
+        }
+        HardwareBlockReason.Unknown(HardwareDomain.Camera) => {
+            .Some(HardwareReconcileCommand.QueryCameraIdentity)
+        }
+        HardwareBlockReason.Missing(_)
+        | HardwareBlockReason.Ambiguous(_)
+        | HardwareBlockReason.Unknown(_) => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DomainDisposition {
+    Ready
+    Reconcile(HardwareReconcileCommand)
+    OptionalStatus
+    Blocked(HardwareBlockReason)
+}
+
+pub fn DomainDisposition.is_blocked(disposition: DomainDisposition) -> bool {
+    match disposition {
+        DomainDisposition.Blocked(_) => true
+        DomainDisposition.Ready
+        | DomainDisposition.Reconcile(_)
+        | DomainDisposition.OptionalStatus => false
+    }
+}
+
+pub fn DomainDisposition.label(disposition: DomainDisposition) -> str {
+    match disposition {
+        DomainDisposition.Ready => "ready"
+        DomainDisposition.Reconcile(_) => "reconcile"
+        DomainDisposition.OptionalStatus => "optional_status"
+        DomainDisposition.Blocked(_) => "blocked"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct DomainStatus {
+    pub domain: HardwareDomain
+    pub required: bool
+    pub presence: HardwarePresence
+    pub disposition: DomainDisposition
+}
+
+@derive(Copy, Eq)
+pub enum HardwareBlocking {
+    None
+    Blocked { reason: HardwareBlockReason }
+}
+
+@derive(Eq)
+pub struct ReconcilePlan {
+    pub generation: u64
+    pub requirements: HardwareRequirements
+    pub observation: HardwareObservation
+    pub statuses: Vec<DomainStatus>
+    pub commands: Vec<HardwareReconcileCommand>
+    pub blocking: HardwareBlocking
+    pub preparation: CapturePreparationPlan
+}
+
+pub fn ReconcilePlan.recording_ready(plan: ReconcilePlan) -> bool {
+    plan.blocking is .None
+}
+
+pub fn ReconcilePlan.blocking_reason(plan: ReconcilePlan) -> Option<HardwareBlockReason> {
+    match plan.blocking {
+        HardwareBlocking.None => .None
+        HardwareBlocking.Blocked { reason } => .Some(reason)
+    }
+}
+
+pub fn ReconcilePlan.status(plan: ReconcilePlan, domain: HardwareDomain) -> Option<DomainStatus> {
+    for i in 0..plan.statuses.len() {
+        match plan.statuses.get_view(i) {
+            .Some(status) => {
+                if status.domain == domain {
+                    return .Some(DomainStatus {
+                        domain: status.domain
+                        required: status.required
+                        presence: status.presence
+                        disposition: status.disposition
+                    })
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+pub fn ReconcilePlan.has_command(
+    plan: ReconcilePlan,
+    command: HardwareReconcileCommand,
+) -> bool {
+    for i in 0..plan.commands.len() {
+        match plan.commands.get_view(i) {
+            .Some(candidate) => {
+                if candidate == command {
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+pub fn ReconcilePlan.require_domain(
+    plan: ReconcilePlan,
+    domain: HardwareDomain,
+) -> Result<(), HardwareBlockReason> {
+    if !plan.requirements.required_for(domain) {
+        return .Ok(())
+    }
+    match plan.status(domain) {
+        .Some(status) => match status.disposition {
+            DomainDisposition.Blocked(reason) => .Err(reason)
+            DomainDisposition.Ready
+            | DomainDisposition.Reconcile(_)
+            | DomainDisposition.OptionalStatus => .Ok(())
+        }
+        .None => .Err(HardwareBlockReason.Unknown(domain))
+    }
+}
+
+priv fn hardware_presence_for(
+    observation: HardwareObservation,
+    domain: HardwareDomain,
+) -> HardwarePresence {
+    match domain {
+        HardwareDomain.Camera => observation.camera
+        HardwareDomain.Piezo => observation.piezo
+        HardwareDomain.Oscilloscope => observation.oscilloscope
+        HardwareDomain.WaveformGenerator => observation.waveform_generator
+        HardwareDomain.Display => observation.display
+    }
+}
+
+pub fn reconcile(
+    requirements: HardwareRequirements,
+    observation: HardwareObservation,
+    generation: u64,
+) -> ReconcilePlan {
+    let statuses: Vec<DomainStatus> = []
+    let commands: Vec<HardwareReconcileCommand> = []
+    let blocking: HardwareBlocking = HardwareBlocking.None
+    for domain in HardwareDomain.all() {
+        let required = requirements.required_for(domain)
+        let presence = hardware_presence_for(observation, domain)
+        let command: Option<HardwareReconcileCommand> = .None
+        let disposition = if required {
+            match presence {
+                HardwarePresence.Available => match domain {
+                    HardwareDomain.Camera if requirements.calibrate_hot_pixels => {
+                        let step = HardwareReconcileCommand.StartHotPixelCalibration
+                        command = .Some(step)
+                        DomainDisposition.Reconcile(step)
+                    }
+                    HardwareDomain.Display => {
+                        let step = HardwareReconcileCommand.DarkenDisplays
+                        command = .Some(step)
+                        DomainDisposition.Reconcile(step)
+                    }
+                    HardwareDomain.WaveformGenerator => {
+                        let step = HardwareReconcileCommand.ConfigureWavegen
+                        command = .Some(step)
+                        DomainDisposition.Reconcile(step)
+                    }
+                    HardwareDomain.Oscilloscope => {
+                        let step = HardwareReconcileCommand.ConfigureScope
+                        command = .Some(step)
+                        DomainDisposition.Reconcile(step)
+                    }
+                    HardwareDomain.Camera | HardwareDomain.Piezo => DomainDisposition.Ready
+                },
+                HardwarePresence.Absent => {
+                    let reason = HardwareBlockReason.Missing(domain)
+                    if domain == HardwareDomain.Camera {
+                        command = .Some(HardwareReconcileCommand.ConnectCamera)
+                    }
+                    if blocking is .None {
+                        blocking = HardwareBlocking.Blocked { reason }
+                    }
+                    DomainDisposition.Blocked(reason)
+                }
+                HardwarePresence.Unknown => {
+                    let reason = HardwareBlockReason.Unknown(domain)
+                    if domain == HardwareDomain.Camera {
+                        command = .Some(HardwareReconcileCommand.QueryCameraIdentity)
+                    }
+                    if blocking is .None {
+                        blocking = HardwareBlocking.Blocked { reason }
+                    }
+                    DomainDisposition.Blocked(reason)
+                }
+                HardwarePresence.Ambiguous => {
+                    let reason = HardwareBlockReason.Ambiguous(domain)
+                    if domain == HardwareDomain.Camera {
+                        command = .Some(HardwareReconcileCommand.ResolveCameraAmbiguity)
+                    }
+                    if blocking is .None {
+                        blocking = HardwareBlocking.Blocked { reason }
+                    }
+                    DomainDisposition.Blocked(reason)
+                }
+            }
+        } else if presence is .Available {
+            DomainDisposition.Ready
+        } else {
+            command = .Some(HardwareReconcileCommand.MarkOptionalUnavailable(domain))
+            DomainDisposition.OptionalStatus
+        }
+        statuses.push(DomainStatus {
+            domain
+            required
+            presence
+            disposition
+        })
+        match command {
+            .Some(step) => commands.push(step)
+            .None => {}
+        }
+    }
+    ReconcilePlan {
+        generation
+        requirements
+        observation
+        statuses
+        commands
+        blocking
+        preparation: requirements.preparation_plan()
+    }
+}
+
+@derive(Copy, Eq)
+pub enum HardwareModel {
+    Unknown
+    Evk4
+    Evk3Hd
+    WaveformGenerator
+    Oscilloscope
+    Piezo
+    Display
+}
+
+@derive(Copy, Eq)
+pub enum HardwareProvider {
+    Unknown
+    Prophesee
+    Bench
+    System
+}
+
+@derive(Copy, Eq)
+pub enum HardwareSelector {
+    Unknown
+    SerialToken { token: u64 }
+    UsbLocation { bus_number: u8, address: u8 }
+}
+
+@derive(Copy, Eq)
+pub struct HardwareIdentity {
+    pub provider: HardwareProvider = HardwareProvider.Unknown
+    pub model: HardwareModel = HardwareModel.Unknown
+    pub selector: HardwareSelector = HardwareSelector.Unknown
+}
+
+@derive(Copy, Eq)
+pub enum NodeAlias {
+    Callout
+    Tty
+    Other
+}
+
+@derive(Copy, Eq)
+pub enum DeviceSupport {
+    Supported
+    Unsupported
+}
+
+@derive(Copy, Eq)
+pub struct DeviceCandidate {
+    pub physical_key: u64
+    pub alias: NodeAlias
+    pub identity: HardwareIdentity
+    pub support: DeviceSupport = DeviceSupport.Unsupported
+}
+
+@derive(Eq)
+pub struct EnumeratedTopology {
+    pub candidates: Vec<DeviceCandidate>
+}
+
+pub fn EnumeratedTopology.empty() -> EnumeratedTopology {
+    let candidates: Vec<DeviceCandidate> = []
+    EnumeratedTopology { candidates }
+}
+
+pub fn EnumeratedTopology.len(topology: EnumeratedTopology) -> u64 {
+    topology.candidates.len()
+}
+
+pub fn EnumeratedTopology.is_empty(topology: EnumeratedTopology) -> bool {
+    topology.candidates.len() == 0u64
+}
+
+pub fn EnumeratedTopology.push(
+    mut topology: EnumeratedTopology,
+    candidate: DeviceCandidate,
+) {
+    topology.candidates.push(candidate)
+}
+
+@derive(Copy, Eq)
+pub enum HardwareFailureClass {
+    Transient
+    Busy
+    Permission
+    Communication
+    Unsupported
+    Permanent
+    Ambiguous
+    OpenFailure
+}
+
+pub fn HardwareFailureClass.is_retryable(class: HardwareFailureClass) -> bool {
+    match class {
+        HardwareFailureClass.Transient
+        | HardwareFailureClass.Busy
+        | HardwareFailureClass.Communication => true
+        HardwareFailureClass.Permission
+        | HardwareFailureClass.Unsupported
+        | HardwareFailureClass.Permanent
+        | HardwareFailureClass.Ambiguous
+        | HardwareFailureClass.OpenFailure => false
+    }
+}
+
+pub fn HardwareFailureClass.label(class: HardwareFailureClass) -> str {
+    match class {
+        HardwareFailureClass.Transient => "transient"
+        HardwareFailureClass.Busy => "busy"
+        HardwareFailureClass.Permission => "permission"
+        HardwareFailureClass.Communication => "communication"
+        HardwareFailureClass.Unsupported => "unsupported"
+        HardwareFailureClass.Permanent => "permanent"
+        HardwareFailureClass.Ambiguous => "ambiguous"
+        HardwareFailureClass.OpenFailure => "open_failure"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DeviceHealth {
+    Unknown
+    Discovering
+    Ready
+    Unavailable
+    RetryableFault
+    Fault
+}
+
+@derive(Copy, Eq)
+pub enum DeadlineClass {
+    Immediate
+    Enumeration { timeout_ms: u64 }
+    OpenProbe { timeout_ms: u64 }
+    Retry { retry_deadline_ms: u64 }
+    TopologyBurst { coalesce_window_ms: u64 }
+}
+
+@derive(Copy, Eq)
+pub enum DeviceConnection {
+    Unknown
+    Disabled
+    Discovering { generation: u64 }
+    Unavailable { generation: u64, presence: HardwarePresence }
+    Ambiguous { generation: u64, candidate_count: u64 }
+    Opening { generation: u64, identity: HardwareIdentity, attempt: u32 }
+    Ready { generation: u64, identity: HardwareIdentity }
+    RetryWait {
+        generation: u64
+        identity: HardwareIdentity
+        attempt: u32
+        class: HardwareFailureClass
+        retry_deadline_ms: u64
+    }
+    Fault {
+        generation: u64
+        identity: HardwareIdentity
+        class: HardwareFailureClass
+        attempt: u32
+    }
+}
+
+pub fn DeviceConnection.health(state: DeviceConnection) -> DeviceHealth {
+    match state {
+        DeviceConnection.Unknown | DeviceConnection.Disabled => DeviceHealth.Unknown
+        DeviceConnection.Discovering { .. }
+        | DeviceConnection.Ambiguous { .. }
+        | DeviceConnection.Opening { .. } => DeviceHealth.Discovering
+        DeviceConnection.Unavailable { .. } => DeviceHealth.Unavailable
+        DeviceConnection.Ready { .. } => DeviceHealth.Ready
+        DeviceConnection.RetryWait { .. } => DeviceHealth.RetryableFault
+        DeviceConnection.Fault { .. } => DeviceHealth.Fault
+    }
+}
+
+pub fn DeviceConnection.is_ready(state: DeviceConnection) -> bool {
+    match state {
+        DeviceConnection.Ready { .. } => true
+        DeviceConnection.Unknown
+        | DeviceConnection.Disabled
+        | DeviceConnection.Discovering { .. }
+        | DeviceConnection.Unavailable { .. }
+        | DeviceConnection.Ambiguous { .. }
+        | DeviceConnection.Opening { .. }
+        | DeviceConnection.RetryWait { .. }
+        | DeviceConnection.Fault { .. } => false
+    }
+}
+
+pub fn DeviceConnection.attempt(state: DeviceConnection) -> u32 {
+    match state {
+        DeviceConnection.Opening { attempt, .. }
+        | DeviceConnection.RetryWait { attempt, .. }
+        | DeviceConnection.Fault { attempt, .. } => attempt
+        DeviceConnection.Unknown
+        | DeviceConnection.Disabled
+        | DeviceConnection.Discovering { .. }
+        | DeviceConnection.Unavailable { .. }
+        | DeviceConnection.Ambiguous { .. }
+        | DeviceConnection.Ready { .. } => 0u32
+    }
+}
+
+pub fn DeviceConnection.retry_deadline_ms(state: DeviceConnection) -> Option<u64> {
+    match state {
+        DeviceConnection.RetryWait { retry_deadline_ms, .. } => .Some(retry_deadline_ms)
+        DeviceConnection.Unknown
+        | DeviceConnection.Disabled
+        | DeviceConnection.Discovering { .. }
+        | DeviceConnection.Unavailable { .. }
+        | DeviceConnection.Ambiguous { .. }
+        | DeviceConnection.Opening { .. }
+        | DeviceConnection.Ready { .. }
+        | DeviceConnection.Fault { .. } => .None
+    }
+}
+
+pub fn DeviceConnection.deadline_class(state: DeviceConnection) -> DeadlineClass {
+    match state {
+        DeviceConnection.Discovering { .. } => {
+            DeadlineClass.Enumeration { timeout_ms: ENUMERATION_TIMEOUT_MS }
+        }
+        DeviceConnection.Opening { .. } => {
+            DeadlineClass.OpenProbe { timeout_ms: OPEN_PROBE_TIMEOUT_MS }
+        }
+        DeviceConnection.RetryWait { retry_deadline_ms, .. } => {
+            DeadlineClass.Retry { retry_deadline_ms }
+        }
+        DeviceConnection.Unknown
+        | DeviceConnection.Disabled
+        | DeviceConnection.Unavailable { .. }
+        | DeviceConnection.Ambiguous { .. }
+        | DeviceConnection.Ready { .. }
+        | DeviceConnection.Fault { .. } => DeadlineClass.Immediate
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ProbeState {
+    Idle
+    Enumerating { generation: u64, topology_revision: u64 }
+    Opening { generation: u64, identity: HardwareIdentity, attempt: u32 }
+}
+
+pub fn ProbeState.generation(state: ProbeState) -> Option<u64> {
+    match state {
+        ProbeState.Idle => .None
+        ProbeState.Enumerating { generation, .. }
+        | ProbeState.Opening { generation, .. } => .Some(generation)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum EnabledState {
+    Enabled
+    Disabled
+}
+
+@derive(Copy, Eq)
+pub enum ReconcileTrigger {
+    Startup
+    HotplugAttach
+    HotplugDetach
+    ManualReconnectAll
+    RetryDeadline
+}
+
+@derive(Copy, Eq)
+pub enum ReconcileAction {
+    Noop
+    Enumerate { generation: u64, deadline: DeadlineClass }
+    Open {
+        generation: u64
+        identity: HardwareIdentity
+        attempt: u32
+        deadline: DeadlineClass
+    }
+    Revalidate {
+        generation: u64
+        previous: HardwareIdentity
+        topology_revision: u64
+        deadline: DeadlineClass
+    }
+    ResolveAmbiguity { generation: u64, candidate_count: u64 }
+    Unavailable { generation: u64, presence: HardwarePresence }
+    RetryScheduled {
+        generation: u64
+        identity: HardwareIdentity
+        attempt: u32
+        class: HardwareFailureClass
+        deadline: DeadlineClass
+    }
+    FailClosed {
+        generation: u64
+        class: HardwareFailureClass
+        attempt: u32
+    }
+    Coalesced {
+        generation: u64
+        topology_revision: u64
+        deadline: DeadlineClass
+    }
+    StaleProbeRejected { received_generation: u64, active: ProbeState }
+}
+
+@derive(Copy, Eq)
+pub enum OpenOutcome {
+    Succeeded { identity: HardwareIdentity }
+    Failed { identity: HardwareIdentity, class: HardwareFailureClass }
+}
+
+@derive(Copy, Eq)
+pub enum ReconcileError {
+    Disabled
+    NotAmbiguous
+    StaleGeneration { expected: u64, received: u64 }
+    UnknownCandidate { domain: HardwareDomain, candidate: HardwareIdentity }
+}
+
+pub struct Reconciler {
+    pub domain: HardwareDomain
+    pub connection: DeviceConnection
+    pub probe: ProbeState
+    pub topology_revision: u64
+    pub next_generation: u64
+    pub retry_backoff_ms: u64
+    pub enabled: EnabledState
+    pub candidates: Vec<HardwareIdentity>
+}
+
+pub fn Reconciler.new(domain: HardwareDomain) -> Reconciler {
+    let candidates: Vec<HardwareIdentity> = []
+    Reconciler {
+        domain
+        connection: DeviceConnection.Unknown
+        probe: ProbeState.Idle
+        topology_revision: 0u64
+        next_generation: 0u64
+        retry_backoff_ms: RETRY_BASE_MS
+        enabled: EnabledState.Enabled
+        candidates
+    }
+}
+
+pub fn Reconciler.set_enabled(mut r: Reconciler, enabled: bool) {
+    if enabled {
+        r.enabled = EnabledState.Enabled
+        r.connection = DeviceConnection.Unknown
+        r.probe = ProbeState.Idle
+        r.retry_backoff_ms = RETRY_BASE_MS
+        r.candidates = []
+    } else {
+        r.enabled = EnabledState.Disabled
+        r.connection = DeviceConnection.Disabled
+        r.probe = ProbeState.Idle
+        r.candidates = []
+    }
+}
+
+pub fn Reconciler.pending_generation(r: Reconciler) -> Option<u64> {
+    r.probe.generation()
+}
+
+priv fn hardware_alias_rank(alias: NodeAlias) -> u8 {
+    match alias {
+        NodeAlias.Callout => 0u8
+        NodeAlias.Tty => 1u8
+        NodeAlias.Other => 2u8
+    }
+}
+
+priv fn hardware_candidate_is_winner(topology: EnumeratedTopology, index: u64) -> bool {
+    let candidate = match topology.candidates.get_view(index) {
+        .Some(value) => value,
+        .None => return false
+    }
+    let rank = hardware_alias_rank(candidate.alias)
+    for other_index in 0..topology.candidates.len() {
+        if other_index != index {
+            match topology.candidates.get_view(other_index) {
+                .Some(other) => {
+                    if other.physical_key == candidate.physical_key {
+                        let other_rank = hardware_alias_rank(other.alias)
+                        if other_rank < rank {
+                            return false
+                        }
+                        if other_rank == rank && other_index < index {
+                            return false
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    true
+}
+
+priv fn Reconciler.begin_enumeration(mut r: Reconciler) -> ReconcileAction {
+    r.next_generation += 1u64
+    let generation = r.next_generation
+    r.probe = ProbeState.Enumerating {
+        generation
+        topology_revision: r.topology_revision
+    }
+    r.candidates = []
+    match r.connection {
+        DeviceConnection.Ready { identity, .. } => {
+            r.connection = DeviceConnection.Discovering { generation }
+            ReconcileAction.Revalidate {
+                generation
+                previous: identity
+                topology_revision: r.topology_revision
+                deadline: DeadlineClass.Enumeration { timeout_ms: ENUMERATION_TIMEOUT_MS }
+            }
+        }
+        _ => {
+            r.connection = DeviceConnection.Discovering { generation }
+            ReconcileAction.Enumerate {
+                generation
+                deadline: DeadlineClass.Enumeration { timeout_ms: ENUMERATION_TIMEOUT_MS }
+            }
+        }
+    }
+}
+
+pub fn Reconciler.trigger(
+    mut r: Reconciler,
+    trigger: ReconcileTrigger,
+    now_ms: u64,
+) -> ReconcileAction {
+    if r.enabled is .Disabled {
+        return .Noop
+    }
+    match trigger {
+        ReconcileTrigger.Startup => match r.probe {
+            ProbeState.Idle => r.begin_enumeration(),
+            ProbeState.Enumerating { generation, .. } => ReconcileAction.Coalesced {
+                generation
+                topology_revision: r.topology_revision
+                deadline: DeadlineClass.TopologyBurst {
+                    coalesce_window_ms: TOPOLOGY_COALESCE_WINDOW_MS
+                }
+            },
+            ProbeState.Opening { generation, .. } => ReconcileAction.Coalesced {
+                generation
+                topology_revision: r.topology_revision
+                deadline: DeadlineClass.TopologyBurst {
+                    coalesce_window_ms: TOPOLOGY_COALESCE_WINDOW_MS
+                }
+            }
+        },
+        ReconcileTrigger.HotplugAttach | ReconcileTrigger.HotplugDetach => {
+            r.topology_revision += 1u64
+            r.retry_backoff_ms = RETRY_BASE_MS
+            match r.probe {
+                ProbeState.Enumerating { generation, .. } => ReconcileAction.Coalesced {
+                    generation
+                    topology_revision: r.topology_revision
+                    deadline: DeadlineClass.TopologyBurst {
+                        coalesce_window_ms: TOPOLOGY_COALESCE_WINDOW_MS
+                    }
+                },
+                ProbeState.Opening { .. } => r.begin_enumeration(),
+                ProbeState.Idle => r.begin_enumeration()
+            }
+        }
+        ReconcileTrigger.ManualReconnectAll => {
+            r.retry_backoff_ms = RETRY_BASE_MS
+            match r.probe {
+                ProbeState.Enumerating { generation, .. } => ReconcileAction.Coalesced {
+                    generation
+                    topology_revision: r.topology_revision
+                    deadline: DeadlineClass.TopologyBurst {
+                        coalesce_window_ms: TOPOLOGY_COALESCE_WINDOW_MS
+                    }
+                },
+                ProbeState.Opening { .. } => r.begin_enumeration(),
+                ProbeState.Idle => r.begin_enumeration()
+            }
+        }
+        ReconcileTrigger.RetryDeadline => match r.connection {
+            DeviceConnection.RetryWait { retry_deadline_ms, .. } if retry_deadline_ms > now_ms => {
+                .Noop
+            }
+            _ => match r.probe {
+                ProbeState.Idle => r.begin_enumeration(),
+                ProbeState.Enumerating { generation, .. } => ReconcileAction.Coalesced {
+                    generation
+                    topology_revision: r.topology_revision
+                    deadline: DeadlineClass.TopologyBurst {
+                        coalesce_window_ms: TOPOLOGY_COALESCE_WINDOW_MS
+                    }
+                },
+                ProbeState.Opening { .. } => .Noop
+            }
+        }
+    }
+}
+
+pub fn Reconciler.complete_enumeration(
+    mut r: Reconciler,
+    generation: u64,
+    topology: EnumeratedTopology,
+) -> ReconcileAction {
+    match r.probe {
+        ProbeState.Enumerating { generation: current, topology_revision } => {
+            if current != generation {
+                return .StaleProbeRejected {
+                    received_generation: generation
+                    active: r.probe
+                }
+            }
+            if topology_revision != r.topology_revision {
+                return r.begin_enumeration()
+            }
+        }
+        _ => {
+            return .StaleProbeRejected {
+                received_generation: generation
+                active: r.probe
+            }
+        }
+    }
+    let supported: Vec<HardwareIdentity> = []
+    let first_unsupported: Option<HardwareIdentity> = .None
+    for index in 0..topology.candidates.len() {
+        if hardware_candidate_is_winner(topology, index) {
+            match topology.candidates.get_view(index) {
+                .Some(candidate) => {
+                    let identity = HardwareIdentity {
+                        provider: candidate.identity.provider
+                        model: candidate.identity.model
+                        selector: candidate.identity.selector
+                    }
+                    match candidate.support {
+                        DeviceSupport.Supported => supported.push(identity),
+                        DeviceSupport.Unsupported => {
+                            if first_unsupported is .None {
+                                first_unsupported = .Some(identity)
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let count = supported.len()
+    if count == 0u64 {
+        match first_unsupported {
+            .Some(identity) => {
+                r.probe = ProbeState.Idle
+                r.candidates = []
+                r.connection = DeviceConnection.Fault {
+                    generation
+                    identity
+                    class: HardwareFailureClass.Unsupported
+                    attempt: 1u32
+                }
+                ReconcileAction.FailClosed {
+                    generation
+                    class: HardwareFailureClass.Unsupported
+                    attempt: 1u32
+                }
+            }
+            .None => {
+                r.probe = ProbeState.Idle
+                r.candidates = []
+                r.connection = DeviceConnection.Unavailable {
+                    generation
+                    presence: HardwarePresence.Absent
+                }
+                ReconcileAction.Unavailable {
+                    generation
+                    presence: HardwarePresence.Absent
+                }
+            }
+        }
+    } else if count == 1u64 {
+        match supported.get_view(0) {
+            .Some(identity) => {
+                let selected = HardwareIdentity {
+                    provider: identity.provider
+                    model: identity.model
+                    selector: identity.selector
+                }
+                r.candidates = []
+                r.connection = DeviceConnection.Opening {
+                    generation
+                    identity: selected
+                    attempt: 1u32
+                }
+                r.probe = ProbeState.Opening {
+                    generation
+                    identity: selected
+                    attempt: 1u32
+                }
+                ReconcileAction.Open {
+                    generation
+                    identity: selected
+                    attempt: 1u32
+                    deadline: DeadlineClass.OpenProbe {
+                        timeout_ms: OPEN_PROBE_TIMEOUT_MS
+                    }
+                }
+            }
+            .None => ReconcileAction.Unavailable {
+                generation
+                presence: HardwarePresence.Absent
+            }
+        }
+    } else {
+        r.candidates = supported
+        r.probe = ProbeState.Idle
+        r.connection = DeviceConnection.Ambiguous {
+            generation
+            candidate_count: count
+        }
+        ReconcileAction.ResolveAmbiguity {
+            generation
+            candidate_count: count
+        }
+    }
+}
+
+pub fn Reconciler.resolve_ambiguity(
+    mut r: Reconciler,
+    generation: u64,
+    identity: HardwareIdentity,
+) -> Result<ReconcileAction, ReconcileError> {
+    let candidate_count = match r.connection {
+        DeviceConnection.Ambiguous { generation: current, candidate_count } => {
+            if current != generation {
+                return .Err(ReconcileError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            candidate_count
+        }
+        _ => return .Err(ReconcileError.NotAmbiguous)
+    }
+    let found = hardware_candidates_contain(r.candidates, identity)
+    if !found {
+        return .Err(ReconcileError.UnknownCandidate {
+            domain: r.domain
+            candidate: identity
+        })
+    }
+    if candidate_count == 0u64 {
+        return .Err(ReconcileError.NotAmbiguous)
+    }
+    r.candidates = []
+    r.connection = DeviceConnection.Opening {
+        generation
+        identity
+        attempt: 1u32
+    }
+    r.probe = ProbeState.Opening {
+        generation
+        identity
+        attempt: 1u32
+    }
+    .Ok(ReconcileAction.Open {
+        generation
+        identity
+        attempt: 1u32
+        deadline: DeadlineClass.OpenProbe { timeout_ms: OPEN_PROBE_TIMEOUT_MS }
+    })
+}
+
+priv fn hardware_candidates_contain(
+    candidates: Vec<HardwareIdentity>,
+    identity: HardwareIdentity,
+) -> bool {
+    for i in 0..candidates.len() {
+        match candidates.get_view(i) {
+            .Some(candidate) => {
+                if candidate.provider == identity.provider
+                    && candidate.model == identity.model
+                    && candidate.selector == identity.selector
+                {
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+pub fn Reconciler.complete_open(
+    mut r: Reconciler,
+    generation: u64,
+    outcome: OpenOutcome,
+    now_ms: u64,
+) -> ReconcileAction {
+    let attempt = match r.probe {
+        ProbeState.Opening {
+            generation: current
+            identity: _
+            attempt
+        } => {
+            if current != generation {
+                return .StaleProbeRejected {
+                    received_generation: generation
+                    active: r.probe
+                }
+            }
+            attempt
+        }
+        _ => {
+            return .StaleProbeRejected {
+                received_generation: generation
+                active: r.probe
+            }
+        }
+    }
+    match outcome {
+        OpenOutcome.Succeeded { identity } => {
+            r.probe = ProbeState.Idle
+            r.candidates = []
+            r.connection = DeviceConnection.Ready { generation, identity }
+            r.retry_backoff_ms = RETRY_BASE_MS
+            .Noop
+        }
+        OpenOutcome.Failed { identity, class } => {
+            if class.is_retryable() {
+                let next_attempt = attempt + 1u32
+                let backoff_ms = r.retry_backoff_ms
+                let retry_deadline_ms = now_ms + backoff_ms
+                let doubled = backoff_ms * 2u64
+                if doubled < RETRY_MAX_MS {
+                    r.retry_backoff_ms = doubled
+                } else {
+                    r.retry_backoff_ms = RETRY_MAX_MS
+                }
+                r.probe = ProbeState.Idle
+                r.candidates = []
+                r.connection = DeviceConnection.RetryWait {
+                    generation
+                    identity
+                    attempt: next_attempt
+                    class
+                    retry_deadline_ms
+                }
+                ReconcileAction.RetryScheduled {
+                    generation
+                    identity
+                    attempt: next_attempt
+                    class
+                    deadline: DeadlineClass.Retry { retry_deadline_ms }
+                }
+            } else {
+                r.probe = ProbeState.Idle
+                r.candidates = []
+                r.connection = DeviceConnection.Fault {
+                    generation
+                    identity
+                    class
+                    attempt
+                }
+                ReconcileAction.FailClosed { generation, class, attempt }
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SwitchState {
+    Unknown
+    On
+    Off
+}
+
+pub fn SwitchState.label(state: SwitchState) -> str {
+    match state {
+        SwitchState.Unknown => "Unknown"
+        SwitchState.On => "ON"
+        SwitchState.Off => "OFF"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum WavegenReadback {
+    Unknown
+    ConfirmedOn
+    ConfirmedOff
+    Fault
+}
+
+@derive(Copy, Eq)
+pub enum MeasurementMv {
+    Unknown
+    Measured { millivolts: i64 }
+}
+
+@derive(Copy, Eq)
+pub enum MeasurementHz {
+    Unknown
+    Measured { hertz: u64 }
+}
+
+@derive(Copy, Eq)
+pub struct InstrumentState {
+    pub domain: HardwareDomain = HardwareDomain.WaveformGenerator
+    pub presence: HardwarePresence = HardwarePresence.Unknown
+    pub connection: DeviceHealth = DeviceHealth.Unknown
+    pub output: SwitchState = SwitchState.Unknown
+    pub voltage_amplitude_mv: MeasurementMv = MeasurementMv.Unknown
+    pub frequency_hz: MeasurementHz = MeasurementHz.Unknown
+}
+
+pub fn InstrumentState.confirm_wavegen_output(
+    mut s: InstrumentState,
+    readback: WavegenReadback,
+) {
+    s.output = match readback {
+        WavegenReadback.ConfirmedOn => SwitchState.On
+        WavegenReadback.ConfirmedOff => SwitchState.Off
+        WavegenReadback.Unknown | WavegenReadback.Fault => SwitchState.Unknown
+    }
+}
+
+pub fn InstrumentState.record_voltage_amplitude(mut s: InstrumentState, millivolts: i64) {
+    s.voltage_amplitude_mv = MeasurementMv.Measured { millivolts }
+}
+
+pub fn InstrumentState.record_frequency(mut s: InstrumentState, hertz: u64) {
+    s.frequency_hz = MeasurementHz.Measured { hertz }
+}
+
+@derive(Copy, Eq)
+pub enum DisplayDarkeningState {
+    Unknown
+    Required
+    ConfirmedDark
+    Failed { class: HardwareFailureClass }
+}
+
+pub fn HardwareRequirements.display_darkening(
+    requirements: HardwareRequirements,
+) -> DisplayDarkeningState {
+    if requirements.darken_displays {
+        DisplayDarkeningState.Required
+    } else {
+        DisplayDarkeningState.Unknown
+    }
+}
