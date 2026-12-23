@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" role="img" aria-labelledby="t4 d4">
+  <title id="t4">One Open Stream — Four Fault-Isolated Channels</title>
+  <desc id="d4">Shows a single open event stream fanning out into four isolated channels: Raw Sensor Evidence, Indexed MCAP Trial, Live Event Preview, and Derived Plots and Rerun Viewer, with a fault-isolation boundary protecting recording planes.</desc>
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace; }
+    </style>
+    <filter id="shadow" x="-5%" y="-6%" width="110%" height="116%">
+      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrCobalt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arrTeal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#0D9488"/>
+    </marker>
+    <marker id="arrCyan" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#0284C7"/>
+    </marker>
+    <marker id="arrSlate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#64748B"/>
+    </marker>
+  </defs>
+
+  <rect x="8" y="8" width="1184" height="604" rx="18" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <text x="44" y="44" class="sans" font-size="11" font-weight="700" fill="#2563EB" letter-spacing="1.6">DATA-PLANE ISOLATION</text>
+  <text x="44" y="74" class="sans" font-size="24" font-weight="700" fill="#0F172A">One Open Stream, Four Independent Channels</text>
+  <text x="44" y="96" class="sans" font-size="13.5" fill="#475569">Recording, preview, and visualization own separate bounded queues so visual lag or faults never drop a trial.</text>
+  <line x1="44" y1="114" x2="1156" y2="114" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <g filter="url(#shadow)">
+    <rect x="44" y="290" width="224" height="148" rx="14" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>
+  </g>
+  <text x="156" y="328" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#60A5FA" letter-spacing="1.1">SINGLE CONNECTION</text>
+  <text x="156" y="358" text-anchor="middle" class="sans" font-size="16" font-weight="700" fill="#FFFFFF">Open Event Stream</text>
+  <text x="156" y="384" text-anchor="middle" class="sans" font-size="12" fill="#CBD5E1">EVK4 Camera, Synthetic</text>
+  <text x="156" y="402" text-anchor="middle" class="sans" font-size="12" fill="#CBD5E1">Fixture, or Replay File</text>
+
+  <line x1="268" y1="364" x2="320" y2="364" stroke="#2563EB" stroke-width="3" marker-end="url(#arrCobalt)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="330" y="302" width="166" height="124" rx="14" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.8"/>
+  </g>
+  <text x="413" y="346" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#1E3A8A">Bounded</text>
+  <text x="413" y="366" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#1E3A8A">Non-Blocking</text>
+  <text x="413" y="386" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#1E3A8A">Fan-Out</text>
+  <text x="413" y="408" text-anchor="middle" class="sans" font-size="11" fill="#3B82F6">Independent lifecycles</text>
+
+  <path d="M 496 330 C 540 330, 536 184, 582 184" fill="none" stroke="#2563EB" stroke-width="2.6" marker-end="url(#arrCobalt)"/>
+  <path d="M 496 352 C 542 352, 540 296, 582 296" fill="none" stroke="#0D9488" stroke-width="2.6" marker-end="url(#arrTeal)"/>
+  <path d="M 496 376 C 542 376, 540 434, 582 434" fill="none" stroke="#0284C7" stroke-width="2.4" marker-end="url(#arrCyan)"/>
+  <path d="M 496 398 C 540 398, 536 538, 582 538" fill="none" stroke="#64748B" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#arrSlate)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="592" y="138" width="564" height="92" rx="12" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.8"/>
+  </g>
+  <rect x="608" y="156" width="6" height="56" rx="3" fill="#2563EB"/>
+  <text x="628" y="176" class="sans" font-size="15" font-weight="700" fill="#0F172A">Raw Sensor Evidence (.evt3)</text>
+  <text x="628" y="198" class="sans" font-size="12.5" fill="#475569">Untouched sensor blocks saved in arrival order with its own writer pool.</text>
+  <text x="628" y="216" class="sans" font-size="12" fill="#1D4ED8">Can regenerate MCAP if a derived write ever fails.</text>
+  <rect x="1008" y="156" width="130" height="24" rx="12" fill="#DBEAFE"/>
+  <text x="1073" y="172" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#1D4ED8">AUTHORITATIVE</text>
+
+  <g filter="url(#shadow)">
+    <rect x="592" y="250" width="564" height="92" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.6"/>
+  </g>
+  <rect x="608" y="268" width="6" height="56" rx="3" fill="#0D9488"/>
+  <text x="628" y="288" class="sans" font-size="15" font-weight="700" fill="#0F172A">Indexed MCAP Trial (.mcap)</text>
+  <text x="628" y="310" class="sans" font-size="12.5" fill="#475569">Synchronized /events, /triggers, /piezo, /lvdt, /clock &amp; operator context.</text>
+  <text x="628" y="328" class="sans" font-size="12" fill="#0F766E">Primary container for fast seek, filtering, and offline analysis.</text>
+  <rect x="1008" y="268" width="130" height="24" rx="12" fill="#CCFBF1"/>
+  <text x="1073" y="284" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#0F766E">PRIMARY RECORD</text>
+
+  <line x1="592" y1="366" x2="1156" y2="366" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <rect x="646" y="354" width="456" height="24" rx="12" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="874" y="370" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="#334155">ISOLATION BOUNDARY · VISUAL PAUSE OR FAULT NEVER STOPS CAPTURE</text>
+
+  <g filter="url(#shadow)">
+    <rect x="592" y="390" width="564" height="86" rx="12" fill="#FFFFFF" stroke="#7DD3FC" stroke-width="1.5"/>
+  </g>
+  <rect x="608" y="406" width="6" height="54" rx="3" fill="#0284C7"/>
+  <text x="628" y="426" class="sans" font-size="15" font-weight="700" fill="#0F172A">Live Event Preview</text>
+  <text x="628" y="448" class="sans" font-size="12.5" fill="#475569">Bounded replace-latest frame queue; starts without creating a file</text>
+  <text x="628" y="465" class="sans" font-size="12.5" fill="#475569">and pauses freely while recording continues underneath.</text>
+  <rect x="1008" y="406" width="130" height="24" rx="12" fill="#E0F2FE"/>
+  <text x="1073" y="422" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#0369A1">REPLACE-LATEST</text>
+
+  <g filter="url(#shadow)">
+    <rect x="592" y="494" width="564" height="86" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+  </g>
+  <rect x="608" y="510" width="6" height="54" rx="3" fill="#64748B"/>
+  <text x="628" y="530" class="sans" font-size="15" font-weight="700" fill="#0F172A">Derived Plots &amp; Rerun Viewer</text>
+  <text x="628" y="552" class="sans" font-size="12.5" fill="#475569">Signal charts and independent Rerun observation views.</text>
+  <text x="628" y="569" class="sans" font-size="12.5" fill="#475569">Never authoritative and never overwrites source recordings.</text>
+  <rect x="1008" y="510" width="130" height="24" rx="12" fill="#F1F5F9"/>
+  <text x="1073" y="526" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#475569">DERIVED VIEW</text>
+</svg>

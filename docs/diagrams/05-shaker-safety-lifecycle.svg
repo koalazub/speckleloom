@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" width="1200" height="640" role="img" aria-labelledby="t5 d5">
+  <title id="t5">Physical Shaker Safety &amp; Truthful Output State Machine</title>
+  <desc id="d5">State machine for Keysight 33521A waveform generator and shaker output: Unknown, Confirmed OFF, Confirmed ON (Shaker Live), Disarm Pending, and Faulted, with an always-reachable Disarm Shaker override.</desc>
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace; }
+    </style>
+    <filter id="shadow" x="-5%" y="-6%" width="110%" height="116%">
+      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#0F172A" flood-opacity="0.07"/>
+    </filter>
+    <pattern id="hazardStripes" width="16" height="16" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="8" height="16" fill="#EA580C"/>
+      <rect x="8" width="8" height="16" fill="#FDBA74"/>
+    </pattern>
+    <clipPath id="liveHeaderClip">
+      <rect x="860" y="232" width="286" height="22" rx="11"/>
+    </clipPath>
+    <marker id="arrTeal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#0F766E"/>
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#C2410C"/>
+    </marker>
+    <marker id="arrRed" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#DC2626"/>
+    </marker>
+    <marker id="arrSlate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#475569"/>
+    </marker>
+  </defs>
+
+  <rect x="8" y="8" width="1184" height="624" rx="18" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <text x="44" y="44" class="sans" font-size="11" font-weight="700" fill="#DC2626" letter-spacing="1.6">PHYSICAL SAFETY MODEL</text>
+  <text x="44" y="74" class="sans" font-size="24" font-weight="700" fill="#0F172A">Shaker Output Lifecycle &amp; Truthful Hardware State</text>
+  <text x="44" y="96" class="sans" font-size="13.5" fill="#475569">Disconnected or unqueried hardware stays Unknown — never guessed OFF. Live output uses hazard styling, never green.</text>
+  <line x1="44" y1="114" x2="1156" y2="114" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <rect x="190" y="132" width="820" height="52" rx="12" fill="#FEF2F2" stroke="#DC2626" stroke-width="2" filter="url(#shadow)"/>
+  <polygon points="222,145 234,145 242,153 242,165 234,173 222,173 214,165 214,153" fill="#DC2626"/>
+  <text x="228" y="163" text-anchor="middle" class="sans" font-size="12" font-weight="900" fill="#FFFFFF">!</text>
+  <text x="258" y="163" class="sans" font-size="15.5" font-weight="700" fill="#991B1B">Always-Reachable Control: Disarm Shaker (OUTPut OFF)</text>
+  <text x="742" y="163" class="sans" font-size="12.5" font-weight="600" fill="#B91C1C">Active during recording &amp; Focus View</text>
+
+  <g filter="url(#shadow)">
+    <rect x="44" y="242" width="234" height="122" rx="14" fill="#FFFFFF" stroke="#64748B" stroke-width="2"/>
+  </g>
+  <rect x="62" y="258" width="94" height="22" rx="11" fill="#F1F5F9"/>
+  <text x="109" y="273" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#334155">INITIAL STATE</text>
+  <text x="62" y="304" class="sans" font-size="18" font-weight="700" fill="#0F172A">Unknown</text>
+  <text x="62" y="326" class="sans" font-size="12" fill="#475569">Unqueried or disconnected link.</text>
+  <text x="62" y="344" class="sans" font-size="12" font-weight="600" fill="#334155">Never displayed as OFF.</text>
+
+  <line x1="278" y1="303" x2="390" y2="303" stroke="#0F766E" stroke-width="2.6" marker-end="url(#arrTeal)"/>
+  <rect x="288" y="270" width="92" height="24" rx="6" fill="#F0FDFA" stroke="#99F6E4" stroke-width="1"/>
+  <text x="334" y="286" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="#0F766E">Readback OFF</text>
+
+  <g filter="url(#shadow)">
+    <rect x="398" y="242" width="242" height="122" rx="14" fill="#F0FDFA" stroke="#0F766E" stroke-width="2"/>
+  </g>
+  <rect x="416" y="258" width="84" height="22" rx="11" fill="#CCFBF1"/>
+  <text x="458" y="273" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#115E59">SAFE IDLE</text>
+  <text x="416" y="304" class="sans" font-size="18" font-weight="700" fill="#0F172A">Confirmed OFF</text>
+  <text x="416" y="326" class="sans" font-size="12" fill="#115E59">Output &amp; sync verified OFF.</text>
+  <text x="416" y="344" class="sans" font-size="12" fill="#0F766E">Safe to quit or switch source.</text>
+
+  <line x1="640" y1="303" x2="850" y2="303" stroke="#C2410C" stroke-width="2.6" marker-end="url(#arrAmber)"/>
+  <rect x="706" y="262" width="132" height="32" rx="6" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1"/>
+  <text x="772" y="276" text-anchor="middle" class="sans" font-size="10" font-weight="700" fill="#9A3412">Envelope, Load, Limits</text>
+  <text x="772" y="289" text-anchor="middle" class="sans" font-size="10" font-weight="700" fill="#9A3412">&amp; Readback Pass</text>
+
+  <path d="M 672 184 L 672 291 A 12 12 0 0 1 672 315 L 672 456" fill="none" stroke="#DC2626" stroke-width="3.2" marker-end="url(#arrRed)"/>
+  <rect x="684" y="198" width="166" height="36" rx="7" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1"/>
+  <text x="767" y="214" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="#B91C1C">IMMEDIATE DISARM</text>
+  <text x="767" y="228" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="#B91C1C">OVERRIDE (ANY STATE)</text>
+
+  <g filter="url(#shadow)">
+    <rect x="858" y="230" width="290" height="140" rx="14" fill="#FFF7ED" stroke="#EA580C" stroke-width="2.6"/>
+  </g>
+  <rect x="860" y="232" width="286" height="14" fill="url(#hazardStripes)" clip-path="url(#liveHeaderClip)"/>
+  <polygon points="888,258 900,280 876,280" fill="#EA580C"/>
+  <text x="888" y="277" text-anchor="middle" class="sans" font-size="12" font-weight="900" fill="#FFFFFF">!</text>
+  <rect x="910" y="258" width="114" height="22" rx="11" fill="#FFEDD5" stroke="#FB923C" stroke-width="1"/>
+  <text x="967" y="273" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#9A3412">SHAKER LIVE</text>
+  <text x="876" y="308" class="sans" font-size="18" font-weight="700" fill="#7C2D12">Confirmed ON</text>
+  <text x="876" y="330" class="sans" font-size="12" fill="#9A3412">Amplifier &amp; shaker energized.</text>
+  <text x="876" y="348" class="sans" font-size="12" font-weight="600" fill="#C2410C">Hazard state (never green).</text>
+
+  <path d="M 884 370 L 722 460" fill="none" stroke="#C2410C" stroke-width="2.6" marker-end="url(#arrAmber)"/>
+  <rect x="742" y="388" width="154" height="36" rx="7" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1"/>
+  <text x="819" y="403" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="#92400E">Stop, Quit, Source</text>
+  <text x="819" y="417" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="#92400E">Switch, or Disarm</text>
+
+  <g filter="url(#shadow)">
+    <rect x="462" y="464" width="268" height="110" rx="14" fill="#FFFBEB" stroke="#D97706" stroke-width="2"/>
+  </g>
+  <rect x="480" y="478" width="112" height="22" rx="11" fill="#FEF3C7"/>
+  <text x="536" y="493" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#92400E">EXIT BLOCKED</text>
+  <text x="480" y="520" class="sans" font-size="17" font-weight="700" fill="#0F172A">Disarm Pending</text>
+  <text x="480" y="542" class="sans" font-size="12" fill="#92400E">Sending OUTPut OFF &amp; Sync OFF.</text>
+  <text x="480" y="559" class="sans" font-size="12" fill="#78350F">Awaiting hardware readback.</text>
+
+  <line x1="536" y1="464" x2="536" y2="372" stroke="#0F766E" stroke-width="2.6" marker-end="url(#arrTeal)"/>
+  <rect x="404" y="402" width="122" height="24" rx="6" fill="#F0FDFA" stroke="#99F6E4" stroke-width="1"/>
+  <text x="465" y="418" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="#0F766E">Confirmed OFF</text>
+
+  <g filter="url(#shadow)">
+    <rect x="858" y="464" width="290" height="110" rx="14" fill="#FEF2F2" stroke="#DC2626" stroke-width="2.2"/>
+  </g>
+  <rect x="876" y="478" width="130" height="22" rx="11" fill="#FEE2E2"/>
+  <text x="941" y="493" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#991B1B">URGENT ALERT</text>
+  <text x="876" y="520" class="sans" font-size="17" font-weight="700" fill="#7F1D1D">Faulted</text>
+  <text x="876" y="542" class="sans" font-size="12" fill="#991B1B">Verify amplifier switch physically.</text>
+  <text x="876" y="559" class="sans" font-size="12" fill="#B91C1C">Quit &amp; source switch stay gated.</text>
+
+  <line x1="730" y1="519" x2="850" y2="519" stroke="#DC2626" stroke-width="2.4" marker-end="url(#arrRed)"/>
+  <text x="790" y="509" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#B91C1C">Link Lost / Timeout</text>
+
+  <line x1="1040" y1="370" x2="1040" y2="456" stroke="#DC2626" stroke-width="2.4" marker-end="url(#arrRed)"/>
+  <rect x="970" y="396" width="140" height="34" rx="6" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1"/>
+  <text x="1040" y="410" text-anchor="middle" class="sans" font-size="10" font-weight="700" fill="#991B1B">USB Disconnect or</text>
+  <text x="1040" y="424" text-anchor="middle" class="sans" font-size="10" font-weight="700" fill="#991B1B">LVDT Interlock</text>
+
+  <path d="M 1003 574 L 1003 604 L 161 604 L 161 372" fill="none" stroke="#475569" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#arrSlate)"/>
+  <rect x="444" y="591" width="290" height="24" rx="6" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="589" y="607" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#334155">Manual Physical Verification &amp; Reconnect</text>
+</svg>

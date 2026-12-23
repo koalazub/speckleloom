@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 600" width="1200" height="600" role="img" aria-labelledby="t1 d1">
+  <title id="t1">Prophesee Capture — End-to-End Tactile Capture Pipeline</title>
+  <desc id="d1">Shows how physical laser-speckle tactile bench experiments flow through Prophesee Capture on macOS into live preview, lossless raw and MCAP recordings, and offline replay analysis.</desc>
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace; }
+    </style>
+    <filter id="shadow" x="-6%" y="-6%" width="112%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+    <linearGradient id="heroGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#EFF6FF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#475569"/>
+    </marker>
+  </defs>
+
+  <rect x="8" y="8" width="1184" height="584" rx="18" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <text x="44" y="46" class="sans" font-size="11" font-weight="700" fill="#2563EB" letter-spacing="1.6">PROJECT MISSION</text>
+  <text x="44" y="76" class="sans" font-size="24" font-weight="700" fill="#0F172A">From Tactile Bench Physics to Deterministic Research Records</text>
+  <text x="44" y="99" class="sans" font-size="13.5" fill="#475569">One native macOS application replaces fragile scripts with synchronized capture, hardware safety, and read-only replay.</text>
+  <line x1="44" y1="118" x2="1156" y2="118" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <g filter="url(#shadow)">
+    <rect x="44" y="150" width="300" height="398" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+  </g>
+  <rect x="44" y="150" width="300" height="44" rx="14" fill="#F1F5F9"/>
+  <rect x="44" y="180" width="300" height="14" fill="#F1F5F9"/>
+  <line x1="44" y1="194" x2="344" y2="194" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="64" y="177" class="sans" font-size="14" font-weight="700" fill="#0F172A">1 · Tactile Bench Experiment</text>
+
+  <rect x="64" y="214" width="260" height="92" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.2"/>
+  <circle cx="94" cy="260" r="18" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.2"/>
+  <line x1="81" y1="260" x2="107" y2="260" stroke="#DC2626" stroke-width="2.2"/>
+  <circle cx="104" cy="254" r="2.2" fill="#F59E0B"/>
+  <circle cx="101" cy="266" r="2.2" fill="#0EA5E9"/>
+  <text x="124" y="246" class="sans" font-size="13.5" font-weight="700" fill="#0F172A">Laser-Speckle Skin</text>
+  <text x="124" y="266" class="sans" font-size="12" fill="#475569">Coherent light turns tiny skin</text>
+  <text x="124" y="283" class="sans" font-size="12" fill="#475569">deformations into rapid speckle</text>
+
+  <rect x="64" y="322" width="260" height="92" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.2"/>
+  <circle cx="94" cy="368" r="18" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.2"/>
+  <path d="M84 368 L90 359 L96 377 L102 368" fill="none" stroke="#C2410C" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="124" y="354" class="sans" font-size="13.5" font-weight="700" fill="#0F172A">Shaker &amp; Bench Sensors</text>
+  <text x="124" y="374" class="sans" font-size="12" fill="#475569">33521A shaker drive, LVDT needle</text>
+  <text x="124" y="391" class="sans" font-size="12" fill="#475569">travel &amp; piezo contact timing</text>
+
+  <rect x="64" y="430" width="260" height="92" rx="10" fill="#0B1120" stroke="#1E293B" stroke-width="1.2"/>
+  <circle cx="88" cy="462" r="3" fill="#FACC15"/>
+  <circle cx="98" cy="474" r="3" fill="#38BDF8"/>
+  <circle cx="84" cy="484" r="2.5" fill="#38BDF8"/>
+  <circle cx="102" cy="458" r="2.5" fill="#FACC15"/>
+  <circle cx="94" cy="492" r="2.5" fill="#FACC15"/>
+  <text x="124" y="462" class="sans" font-size="13.5" font-weight="700" fill="#F8FAFC">EVK4 Event Stream</text>
+  <text x="124" y="482" class="sans" font-size="12" fill="#CBD5E1">Microsecond ON / OFF events</text>
+  <text x="124" y="499" class="sans" font-size="12" fill="#94A3B8">with zero frame-rate blur</text>
+
+  <line x1="348" y1="349" x2="404" y2="349" stroke="#2563EB" stroke-width="3" marker-end="url(#arrowBlue)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="414" y="144" width="368" height="410" rx="16" fill="url(#heroGrad)" stroke="#2563EB" stroke-width="2"/>
+  </g>
+  <rect x="414" y="144" width="368" height="50" rx="16" fill="#2563EB"/>
+  <rect x="414" y="178" width="368" height="16" fill="#2563EB"/>
+  <text x="436" y="175" class="sans" font-size="15.5" font-weight="700" fill="#FFFFFF">2 · Prophesee Capture (macOS)</text>
+  <rect x="688" y="158" width="76" height="22" rx="11" fill="#1D4ED8"/>
+  <text x="726" y="173" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#DBEAFE">BLOOD</text>
+
+  <rect x="436" y="214" width="324" height="96" rx="10" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.4"/>
+  <rect x="450" y="230" width="6" height="64" rx="3" fill="#2563EB"/>
+  <text x="470" y="246" class="sans" font-size="14" font-weight="700" fill="#0F172A">One Deterministic Stream</text>
+  <text x="470" y="268" class="sans" font-size="12.5" fill="#475569">Opens one hardware connection and fans</text>
+  <text x="470" y="286" class="sans" font-size="12.5" fill="#475569">events out via bounded, non-blocking queues.</text>
+
+  <rect x="436" y="326" width="324" height="96" rx="10" fill="#FFFFFF" stroke="#FED7AA" stroke-width="1.4"/>
+  <rect x="450" y="342" width="6" height="64" rx="3" fill="#EA580C"/>
+  <text x="470" y="358" class="sans" font-size="14" font-weight="700" fill="#0F172A">Safe Hardware Control</text>
+  <text x="470" y="380" class="sans" font-size="12.5" fill="#475569">Verifies readback before arming the shaker;</text>
+  <text x="470" y="398" class="sans" font-size="12.5" fill="#475569">unknown stays unknown, never guessed OFF.</text>
+
+  <rect x="436" y="438" width="324" height="96" rx="10" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1.4"/>
+  <rect x="450" y="454" width="6" height="64" rx="3" fill="#0D9488"/>
+  <text x="470" y="470" class="sans" font-size="14" font-weight="700" fill="#0F172A">Lossless Trial Capture</text>
+  <text x="470" y="492" class="sans" font-size="12.5" fill="#475569">Writes untouched raw blocks plus indexed</text>
+  <text x="470" y="510" class="sans" font-size="12.5" fill="#475569">MCAP on exact sensor-clock microseconds.</text>
+
+  <path d="M 786 262 C 818 262, 818 214, 846 214" fill="none" stroke="#2563EB" stroke-width="2.5" marker-end="url(#arrowBlue)"/>
+  <line x1="786" y1="349" x2="846" y2="349" stroke="#2563EB" stroke-width="2.5" marker-end="url(#arrowBlue)"/>
+  <path d="M 786 446 C 818 446, 818 486, 846 486" fill="none" stroke="#475569" stroke-width="2.5" marker-end="url(#arrowSlate)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="856" y="150" width="300" height="120" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+  </g>
+  <rect x="876" y="168" width="96" height="22" rx="6" fill="#E0F2FE"/>
+  <text x="924" y="183" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#0369A1">REAL-TIME</text>
+  <text x="876" y="214" class="sans" font-size="15" font-weight="700" fill="#0F172A">Live Event Preview &amp; Plots</text>
+  <text x="876" y="236" class="sans" font-size="12.5" fill="#475569">Inspect speckle activity, piezo contact, and</text>
+  <text x="876" y="253" class="sans" font-size="12.5" fill="#475569">needle travel without creating trial files.</text>
+
+  <g filter="url(#shadow)">
+    <rect x="856" y="290" width="300" height="120" rx="14" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.6"/>
+  </g>
+  <rect x="876" y="308" width="122" height="22" rx="6" fill="#DBEAFE"/>
+  <text x="937" y="323" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#1D4ED8">AUTHORITATIVE</text>
+  <text x="876" y="354" class="sans" font-size="15" font-weight="700" fill="#0F172A">Raw (.evt3) + MCAP Record</text>
+  <text x="876" y="376" class="sans" font-size="12.5" fill="#475569">Full-resolution events, triggers, sensors,</text>
+  <text x="876" y="393" class="sans" font-size="12.5" fill="#475569">and frozen operator context per trial.</text>
+
+  <g filter="url(#shadow)">
+    <rect x="856" y="430" width="300" height="120" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+  </g>
+  <rect x="876" y="448" width="100" height="22" rx="6" fill="#F1F5F9"/>
+  <text x="926" y="463" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#334155">READ-ONLY</text>
+  <text x="876" y="494" class="sans" font-size="15" font-weight="700" fill="#0F172A">Offline Replay &amp; Rerun</text>
+  <text x="876" y="516" class="sans" font-size="12.5" fill="#475569">Scrub, filter, verify provenance, and explore</text>
+  <text x="876" y="533" class="sans" font-size="12.5" fill="#475569">recorded trials safely away from the rig.</text>
+</svg>

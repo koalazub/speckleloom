@@ -1,0 +1,355 @@
+{
+  "schema": "prophesee-benchmark-manifest-v1",
+  "title": "Prophesee Capture — three-way benchmark",
+  "app_version": "0.1.0",
+  "generated_at": "2026-12-23",
+  "host": {
+    "os": "macOS",
+    "version": "27.4",
+    "build": "26D5036g",
+    "arch": "arm64",
+    "cpu": "Apple M3 Pro"
+  },
+  "blood_pin": {
+    "version": "0.0.19",
+    "commit": "2d107f137191b2c89b36998034017627a48fbf34",
+    "sha256_sri": "sha256-fLtV2uWdciTi0fscaiBKTTYBBcJY96ig5GNjfO2SISg=",
+    "ui_package_version": "0.1.0",
+    "ui_package_tag": "v0.0.19"
+  },
+  "fixture": {
+    "scope": "synthetic_evk4_shaped_not_live_hardware",
+    "live_hardware_gate": "gated_until_2026-01-05",
+    "live": {
+      "trials": 5,
+      "settle_seconds": 2.0,
+      "cpu_window_seconds": 4.0,
+      "hardware": "Apple Silicon macOS desktop app launch under isolated HOME; independent trials, not paired or sandboxed; not EVK4 acquisition"
+    },
+    "replay": {
+      "source_bytes": 2018471,
+      "event_count": 1000000,
+      "trigger_count": 10,
+      "declared_event_count": 1000000,
+      "declared_trigger_count": 10,
+      "declared_message_count": 133,
+      "chunk_count": 11,
+      "batches": 500,
+      "seek_count": 64,
+      "max_events_per_batch": 65536,
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/rune-replay-bench.mcap",
+      "fixture": "synthetic_evk4_shaped_not_live_evk4_mcap",
+      "sha256": "8f3de3f67497b24d741577d9216b8745831cd2690bcf01a2763703e113da16fc"
+    },
+    "event_render": {
+      "width": 1280,
+      "height": 720,
+      "accumulation_ms": 10,
+      "frames": 60,
+      "events_per_frame": 50000,
+      "events": 3000000,
+      "frame_interval_us": 16666,
+      "timestamp_span_us": 999960,
+      "fixture": "synthetic_evk4_shaped_not_live_hardware",
+      "truth_fixture_events": 12
+    }
+  },
+  "cohorts": [
+    {
+      "id": "gpui",
+      "label": "1 GPUI baseline 24ed3a8f",
+      "revision": "24ed3a8f",
+      "rune_pin": null,
+      "profile": "packaged_app_bundle",
+      "status": "frozen_reference",
+      "description": "Frozen reference snapshot: five independent live trials; replay baseline is one frozen debug run."
+    },
+    {
+      "id": "rune_before_blood",
+      "label": "2 Rune before Blood 3fadaf10 + Rune pin 8d5f857",
+      "revision": "3fadaf10",
+      "rune_pin": "8d5f857",
+      "profile": "packaged_app_bundle",
+      "status": "measured",
+      "description": "Rust Rune rewrite before Blood: five independent live trials; replay median of 15 clean debug runs."
+    },
+    {
+      "id": "rune_with_blood",
+      "label": "3 Rune with Blood v0.0.19 + Rune pin 080b6271",
+      "revision": "blood-v0.0.19-rune-080b6271",
+      "rune_pin": "080b6271",
+      "profile": "minimal launch wrapper not installer-packaged",
+      "status": "legacy_hybrid_superseded",
+      "description": "Legacy hybrid measurement archived separately under superseded-hybrid; pure-Blood rebuild and rerun pending."
+    }
+  ],
+  "replay_rune_clean_run_count": 15,
+  "evidence": [
+    {
+      "kind": "live",
+      "cohort": "gpui",
+      "file": "live-gpui.json",
+      "sha256": "c681473325a6f38733f5534b188ee2f9467d0286e17f38e5c5e1bb0c4ddd676d",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/live-gpui.json",
+      "captured_at": "2026-12-20T06:32:31Z",
+      "command": "measure_launch <bundle> <label> <revision> <isolated-home> 5 2 4 (harness /private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/measure_launch.swift)",
+      "notes": "5 independent trials, 2 s settle, 4 s CPU window; median plus min/max/range; embedded timestamp preserved."
+    },
+    {
+      "kind": "live",
+      "cohort": "rune_before_blood",
+      "file": "live-rune.json",
+      "sha256": "5cb0d26378d697d946fe3af0b7c61d751c005c603ae5cd6a6ed50426efa41538",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/live-rune.json",
+      "captured_at": "2026-12-20T06:33:30Z",
+      "command": "measure_launch <bundle> <label> <revision> <isolated-home> 5 2 4 (harness /private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/measure_launch.swift)",
+      "notes": "5 independent trials, 2 s settle, 4 s CPU window; median plus min/max/range; embedded timestamp preserved."
+    },
+    {
+      "kind": "live",
+      "cohort": "rune_with_blood",
+      "file": "superseded-hybrid/live-blood.json",
+      "sha256": "aaa3415822fc1b345604b42aecfb2cd632ea658bd9ae695f3f62549dcad7b54f",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/live-blood.json",
+      "captured_at": "2026-12-23T05:00:49Z",
+      "command": "measure_launch <bundle> <label> <revision> <isolated-home> 5 2 4 (harness /private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/measure_launch.swift)",
+      "notes": "Archived superseded hybrid cohort 3 evidence; 5 independent trials, 2 s settle, 4 s CPU window; trial-1 launch outlier 1082 ms preserved; embedded timestamp preserved."
+    },
+    {
+      "kind": "replay",
+      "cohort": "gpui",
+      "file": "replay-gpui-frozen.json",
+      "sha256": "395f7bc647d3803f2408d05446d4c0e9a78673f4ca6644de4bdc5c710a506d60",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-baseline.json",
+      "captured_at": "2026-12-19",
+      "command": "frozen baseline pcap-1sx.2 (2026-12-19), debug profile, single run on baseline-replay.mcap; exact command not embedded in evidence",
+      "notes": "Single frozen debug run; provenance field in JSON embeds 2026-12-19. Not a median; no dispersion."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-clean-1.json",
+      "sha256": "c3d2b2bd6f12546c0add333553a7c2adee623eafae1d071028386a30feac4662",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-clean-1.json",
+      "captured_at": null,
+      "command": "legacy Rune replay debug harness on rune-replay-bench.mcap with 64 seeks; clean run 1 of 15; exact command not embedded",
+      "notes": "No embedded timestamp; original session date 2026-12-20 recorded in bead notes, file mtime not used. fixture:true."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-clean-2.json",
+      "sha256": "7eaafd5269b41f4af69f2728b836e108371bb2f585ccf93b84c0f89247914c7b",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-clean-2.json",
+      "captured_at": null,
+      "command": "legacy Rune replay debug harness on rune-replay-bench.mcap with 64 seeks; clean run 2 of 15; exact command not embedded",
+      "notes": "No embedded timestamp; clean raw run preserved verbatim; fixture:true."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-clean-3.json",
+      "sha256": "dd8a6a5d123c78009533a132347d9ce34934606184481fdccc98be837fdaabc7",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-clean-3.json",
+      "captured_at": null,
+      "command": "legacy Rune replay debug harness on rune-replay-bench.mcap with 64 seeks; clean run 3 of 15; exact command not embedded",
+      "notes": "No embedded timestamp; clean raw run preserved verbatim; fixture:true."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-clean-4.json",
+      "sha256": "69ac8e98f9f21c2ceaf67ae64f089e57b663f7ab9eafa87eca96e0ad01cfe098",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-clean-4.json",
+      "captured_at": null,
+      "command": "legacy Rune replay debug harness on rune-replay-bench.mcap with 64 seeks; clean run 4 of 15; exact command not embedded",
+      "notes": "No embedded timestamp; clean raw run preserved verbatim; fixture:true."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-clean-5.json",
+      "sha256": "cab741363ed7939186c9c6c78d53fa58433ff20001b376dd12dfef27409eca18",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-clean-5.json",
+      "captured_at": null,
+      "command": "legacy Rune replay debug harness on rune-replay-bench.mcap with 64 seeks; clean run 5 of 15; exact command not embedded",
+      "notes": "No embedded timestamp; clean raw run preserved verbatim; fixture:true."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-clean-6.json",
+      "sha256": "38759e4fb809cd1bd5f9d9f39f4121536db54197cc618d5123cef6d7cb0916f7",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-clean-6.json",
+      "captured_at": null,
+      "command": "legacy Rune replay debug harness on rune-replay-bench.mcap with 64 seeks; clean run 6 of 15; exact command not embedded",
+      "notes": "No embedded timestamp; clean raw run preserved verbatim; fixture:true."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-clean-7.json",
+      "sha256": "35631bc6df53e0867a62844f13f091480b75a7f7007f5ee636f6ab2a8e8618ce",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-clean-7.json",
+      "captured_at": null,
+      "command": "legacy Rune replay debug harness on rune-replay-bench.mcap with 64 seeks; clean run 7 of 15; exact command not embedded",
+      "notes": "No embedded timestamp; clean raw run preserved verbatim; fixture:true."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-clean-8.json",
+      "sha256": "4b73d98b353356a1dd47d7a44e70e1569d126ebb077c2d5a162c8206683d0abe",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-clean-8.json",
+      "captured_at": null,
+      "command": "legacy Rune replay debug harness on rune-replay-bench.mcap with 64 seeks; clean run 8 of 15; exact command not embedded",
+      "notes": "No embedded timestamp; clean raw run preserved verbatim; fixture:true."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-clean-9.json",
+      "sha256": "f3f944939448cb98e64a421105e57548c5df656682fb997e7c05e58727b84090",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-clean-9.json",
+      "captured_at": null,
+      "command": "legacy Rune replay debug harness on rune-replay-bench.mcap with 64 seeks; clean run 9 of 15; exact command not embedded",
+      "notes": "No embedded timestamp; clean raw run preserved verbatim; fixture:true."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-clean-10.json",
+      "sha256": "94b605a2f73694f602a502c78f91733b3a6c79432b7f7f390089b3cd6f6c4aff",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-clean-10.json",
+      "captured_at": null,
+      "command": "legacy Rune replay debug harness on rune-replay-bench.mcap with 64 seeks; clean run 10 of 15; exact command not embedded",
+      "notes": "No embedded timestamp; clean raw run preserved verbatim; fixture:true."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-clean-11.json",
+      "sha256": "1d8165c9f2bc372220ff2b4a785cdf69610a00305602f09824706e8c78aadb1b",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-clean-11.json",
+      "captured_at": null,
+      "command": "legacy Rune replay debug harness on rune-replay-bench.mcap with 64 seeks; clean run 11 of 15; exact command not embedded",
+      "notes": "No embedded timestamp; clean raw run preserved verbatim; fixture:true."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-clean-12.json",
+      "sha256": "c2a81538d631608c809472d2156b07ecddeb080bcd772bff84ddb8f81a04cd16",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-clean-12.json",
+      "captured_at": null,
+      "command": "legacy Rune replay debug harness on rune-replay-bench.mcap with 64 seeks; clean run 12 of 15; exact command not embedded",
+      "notes": "No embedded timestamp; clean raw run preserved verbatim; fixture:true."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-clean-13.json",
+      "sha256": "dde1bd76e990e9a6c5fa3b85b13ec894aaf768e4055822a7bd6a9d505505a2b1",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-clean-13.json",
+      "captured_at": null,
+      "command": "legacy Rune replay debug harness on rune-replay-bench.mcap with 64 seeks; clean run 13 of 15; exact command not embedded",
+      "notes": "No embedded timestamp; clean raw run preserved verbatim; fixture:true."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-clean-14.json",
+      "sha256": "f423cc4d9eddd452b4536d3ad60c83d93067c0c611a42c90a908ef47db4b32a6",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-clean-14.json",
+      "captured_at": null,
+      "command": "legacy Rune replay debug harness on rune-replay-bench.mcap with 64 seeks; clean run 14 of 15; exact command not embedded",
+      "notes": "No embedded timestamp; clean raw run preserved verbatim; fixture:true."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-clean-15.json",
+      "sha256": "fb0d8a58c743cb6c64dc277e45d6ed27dd723ab227ec5c22613ce1270ce51d59",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-clean-15.json",
+      "captured_at": null,
+      "command": "legacy Rune replay debug harness on rune-replay-bench.mcap with 64 seeks; clean run 15 of 15; exact command not embedded",
+      "notes": "No embedded timestamp; clean raw run preserved verbatim; fixture:true."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_before_blood",
+      "file": "replay-rune-median.json",
+      "sha256": "e79d67fa167b3b19b7bb8230be15ee9d233363ff4bd77b4625f99020bb1fa57c",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-current.json",
+      "captured_at": null,
+      "command": "median summary of replay-rune-clean-1..15.json (source file replay-current.json)",
+      "notes": "Preserved verbatim; no embedded timestamp; _runs:15; numeric medians equal recomputation from 15 raw clean runs."
+    },
+    {
+      "kind": "replay",
+      "cohort": "rune_with_blood",
+      "file": "superseded-hybrid/replay-blood-median.json",
+      "sha256": "0e5d0c0f31a3a10911354b82acb4055d22c20b7e5d772b4ba076c34c88d4ee93",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/replay-blood.json",
+      "captured_at": null,
+      "command": "target/blood-prophesee-capture --bench-replay <rune-replay-bench.mcap> <raw-run.json> 64; 15 runs; median writer /private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/run_blood_replay_bench.nu",
+      "notes": "Archived superseded hybrid cohort 3 evidence; 15-run median summary (_runs:15), per-run JSON not preserved, no embedded timestamp, raw fixture field false, open_ms excludes chunk decode (pure replay.blood scope)."
+    },
+    {
+      "kind": "event_render",
+      "cohort": "rune_before_blood",
+      "file": "event-render-rune.json",
+      "sha256": "5e16149eeb4edd340cd33b569cd7e666be84d0b296477b2d5cb92974268e9681",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/event-render.json",
+      "captured_at": null,
+      "command": "just rune-event-render-bench (RUNE_EVENT_BENCH_OUT=target/bench-evidence/event-render.json cargo test --locked --test rune_event_render_bench -- --ignored --nocapture --test-threads=1)",
+      "notes": "No embedded timestamp; file mtime not used. Measured on Rune pin 080b6271 (cohort 3 pin), not cohort 2 pin 8d5f857; accumulator + simulated queue only with events pre-generated outside timing."
+    },
+    {
+      "kind": "event_render",
+      "cohort": "rune_with_blood",
+      "file": "superseded-hybrid/event-render-blood.json",
+      "sha256": "d2afda754f94a432baef7236b2a56cebc73087d0d8cc1b20a6e28bb95e5aa1bc",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/blood-event-render.json",
+      "captured_at": null,
+      "command": "target/blood-prophesee-capture --bench-event-render <output.json> <screenshot.png> 60",
+      "notes": "Archived superseded hybrid cohort 3 evidence; no embedded timestamp; file mtime not used. Legacy hybrid backend + preview instrumentation; pure-Blood refresh pending."
+    },
+    {
+      "kind": "bundle",
+      "cohort": "rune_with_blood",
+      "file": "superseded-hybrid/bundle-blood.json",
+      "sha256": "1b83daaeb1d9e6b4aba75f5be6aefabbedca5652068d0ebf7800558bd3372ec3",
+      "source_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/bench-evidence/blood-bundle.json",
+      "captured_at": null,
+      "command": "nu --no-config-file /private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/make_blood_bundle.nu; measurements recorded in blood-bundle.json",
+      "notes": "Archived superseded hybrid cohort 3 evidence; ad-hoc signed minimal launch wrapper, not installer-packaged; bundle_bytes null and minimal_wrapper_bytes 4145152; no embedded timestamp."
+    },
+    {
+      "kind": "artifacts",
+      "cohort": null,
+      "file": "artifact-sizes.json",
+      "sha256": "439a2e344518d6e4b9a0d314032533835e295cf8a7be882c7e46ccb88587625c",
+      "source_path": "measured on 2026-12-23 from live evidence bundle/executable paths still present in /nix/store and temp blood-bundle",
+      "captured_at": "2026-12-23",
+      "command": "du -sk <app bundle>; stat -f %z <main executable>; du -k <main executable>; shasum -a 256 <main executable>",
+      "notes": "Normalized artifact measurements for all three cohorts with executable SHA-256, signature kind, helper-binary counts and embedded Rerun.app flags; raw Blood bundle values preserved in superseded-hybrid/bundle-blood.json."
+    }
+  ],
+  "audit_notes": [
+    "Cohort 3 hybrid evidence is archived separately under benchmarks/evidence/superseded-hybrid; pure-Blood live, replay and event-render reruns remain pending (pcap-w8j.13).",
+    "All 15 replay-rune-clean files are copied verbatim; replay-rune-median.json mirrors replay-current.json and its numeric medians equal the median of the 15 raw runs.",
+    "GPUI replay baseline is one frozen debug-profile run (n=1, no dispersion); Rune replay is median of 15 clean debug runs with recomputed ranges; Blood replay is a 15-run median summary without raw files or dispersion.",
+    "replay-blood-median.json raw fixture field is false and open_ms scope excludes chunk decode (legacy open_chunks_decoded absent; pure replay.blood reports 0); source bytes, event/trigger counts, batches and seeks match the shared synthetic replay fixture.",
+    "Live measurements are 5 independent trials per cohort (isolated HOME, not paired or blocked, not sandboxed); medians plus min/max/range; Blood trial 1 launch is an outlier at 1082 ms; campaigns span 2026-12-20 (GPUI, Rune) and 2026-12-23 (Blood).",
+    "Live window bounds differ: GPUI 990x750, Rune before Blood 990x720, Rune with Blood 1100x800; live launch/CPU/RSS are not viewport-matched.",
+    "GPUI/Rune live profiles are Nix packaged bundles with 5 binaries in Contents/MacOS plus embedded Rerun.app; Blood live profile is an ad-hoc signed minimal launch wrapper (1 binary, 4145152 B allocated, not installer-packaged); bundle/executable size comparison is asymmetric.",
+    "Rune native event-preview evidence was measured on Rune pin 080b6271 (cohort 3 pin) rather than cohort 2 pin 8d5f857.",
+    "Event preview harness scopes differ: Rune pre-generates 3M events outside timing and measures accumulator plus simulated queue (no upload/UI/present); Blood measures end-to-end UI loop with 50k-event generation and allocation inside the timed backend step; derived backend-p50 rate is not measured throughput.",
+    "Truth checks and performance are distinct scopes: 12-event truth fixture verifies coordinate/polarity/palette/readback pixels (mismatches 0); 3,000,000-event 60-frame run measures throughput only.",
+    "Event render uses a synthetic EVK4-shaped 1280x720 10 ms fixture (60 frames x 50,000 events = 3,000,000 events), not live EVK4 hardware.",
+    "App version 0.1.0 is distinct from Blood toolchain version 0.0.19; Blood ui package lock version is 0.1.0 at tag v0.0.19.",
+    "Only live JSON files embed measurement timestamps and GPUI frozen replay provenance embeds 2026-12-19; other evidence JSON has no embedded timestamp and file mtimes are not used.",
+    "Synthetic/replay benchmarks do not qualify live EVK4 acceptance, which remains gated until 2026-01-05."
+  ]
+}
