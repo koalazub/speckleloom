@@ -1,0 +1,611 @@
+namespace prophesee_capture
+
+pub const RESPONSIVE_CONTROL_HIT_HEIGHT_REM: f32 = 2.5
+pub const RESPONSIVE_CONTROL_HIT_PAD_Y_REM: f32 = 0.75
+pub const RESPONSIVE_TOOLBAR_ROW_HEIGHT_REM: f32 = 2.5
+pub const RESPONSIVE_TOOLBAR_PAD_Y_REM: f32 = 0.5
+pub const RESPONSIVE_TOOLBAR_GAP_REM: f32 = 0.5
+pub const RESPONSIVE_TOOLBAR_TITLE_WIDTH_REM: f32 = 9.5
+pub const RESPONSIVE_TOOLBAR_MODE_WIDTH_REM: f32 = 13.0
+pub const RESPONSIVE_TOOLBAR_DROPLET_WIDTH_REM: f32 = 8.5
+pub const RESPONSIVE_TOOLBAR_BUTTON_WIDTH_REM: f32 = 8.0
+pub const RESPONSIVE_PREVIEW_ASPECT_WIDTH: f32 = 16.0
+pub const RESPONSIVE_PREVIEW_ASPECT_HEIGHT: f32 = 9.0
+pub const RESPONSIVE_PREVIEW_FRAME_INSET_REM: f32 = 1.75
+pub const RESPONSIVE_PREVIEW_HEADER_HEIGHT_REM: f32 = 1.5
+pub const RESPONSIVE_PREVIEW_CLEARANCE_REM: f32 = 0.25
+pub const RESPONSIVE_RAIL_RECORDING_BUTTON_MIN_WIDTH_REM: f32 = 8.5
+pub const RESPONSIVE_PANE_MIN_HEIGHT_REM: f32 = 8.0
+pub const RESPONSIVE_PREVIEW_MIN_HEIGHT_REM: f32 = 16.0
+pub const RESPONSIVE_LEFT_RAIL_INTRINSIC_HEIGHT_REM: f32 = 26.0
+pub const RESPONSIVE_RIGHT_RAIL_INTRINSIC_HEIGHT_REM: f32 = 14.0
+
+@derive(Copy, Eq, Show)
+pub enum ResponsiveSizing {
+    Fixed { pt: f32 }
+    Hug
+    Fill
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResponsiveActionLayout {
+    Row
+    Stack
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResponsivePaneKind {
+    LeftRail
+    Preview
+    RightRail
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResponsiveWrapMetrics {
+    pub available_width_pts: f32
+    pub row_count: u64
+    pub item_count: u64
+    pub row_height_pts: f32
+    pub row_gap_pts: f32
+    pub pad_y_pts: f32
+    pub height_pts: f32
+    pub widest_row_pts: f32
+    pub overflow_pts: f32
+    pub fits: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResponsiveToolbarMetrics {
+    pub wrap: ResponsiveWrapMetrics
+    pub height_sizing: ResponsiveSizing
+    pub height_pts: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResponsiveRecordingActions {
+    pub arrangement: ResponsiveActionLayout
+    pub inner_width_pts: f32
+    pub button_width_pts: f32
+    pub button_height_pts: f32
+    pub gap_pts: f32
+    pub height_pts: f32
+    pub required_row_width_pts: f32
+    pub rail_threshold_pts: f32
+    pub fits: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResponsiveControlMetrics {
+    pub rem_size: f32
+    pub hit_height_pts: f32
+    pub pad_y_pts: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResponsivePaneMetrics {
+    pub kind: ResponsivePaneKind
+    pub width_pts: f32
+    pub height_pts: f32
+    pub min_height_pts: f32
+    pub width_sizing: ResponsiveSizing
+    pub height_sizing: ResponsiveSizing
+    pub inside_vertical_scroll: bool
+    pub non_shrinking: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResponsivePreviewMetrics {
+    pub available_width_pts: f32
+    pub available_height_pts: f32
+    pub image_width_pts: f32
+    pub image_height_pts: f32
+    pub pane_min_height_pts: f32
+    pub vertical_chrome_pts: f32
+    pub fits: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResponsiveLayoutPlan {
+    pub viewport_width_pts: f32
+    pub viewport_height_pts: f32
+    pub rem_size: f32
+    pub shell: ShellLayoutDecision
+    pub mode: ShellMode
+    pub toolbar: ResponsiveToolbarMetrics
+    pub body_height_pts: f32
+    pub body_inner_width_pts: f32
+    pub body_inner_height_pts: f32
+    pub body_scrolls: bool
+    pub body_scroll_content_height_pts: f32
+    pub body_scroll_extent_pts: f32
+    pub preview: ResponsivePreviewMetrics
+    pub left_rail: ResponsivePaneMetrics
+    pub preview_pane: ResponsivePaneMetrics
+    pub right_rail: ResponsivePaneMetrics
+    pub recording_actions: ResponsiveRecordingActions
+    pub controls: ResponsiveControlMetrics
+    pub fills_inside_scroll: bool
+    pub fits: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScrollContainmentState {
+    Idle
+    Direct
+    Momentum
+    Ended
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResponsiveWheelEvent {
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub phase: ui.ScrollPhase = ui.ScrollPhase.None
+    pub momentum_phase: ui.ScrollPhase = ui.ScrollPhase.None
+    pub precise: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScrollContainmentTransition {
+    pub state: ScrollContainmentState
+    pub consumed: bool
+    pub bubbles_to_ancestor: bool
+    pub forwarded: ResponsiveWheelEvent
+    pub horizontal_motion: bool
+    pub momentum: bool
+}
+
+priv fn responsive_finite_nonneg(value: f32) -> f32 {
+    if std.f32.is_finite(value) && value > 0.0 { value } else { 0.0 }
+}
+
+priv fn responsive_finite_signed(value: f32) -> f32 {
+    if std.f32.is_finite(value) { value } else { 0.0 }
+}
+
+priv fn responsive_safe_rem(rem: f32) -> f32 {
+    if std.f32.is_finite(rem) && rem > 0.0 { rem } else { MIN_REM }
+}
+
+priv fn responsive_preview_vertical_chrome_rem() -> f32 {
+    2.0 * PANE_PAD_REM
+        + RESPONSIVE_PREVIEW_HEADER_HEIGHT_REM
+        + RESPONSIVE_CONTROL_HIT_HEIGHT_REM
+        + 2.0 * PANE_GAP_REM
+        + RESPONSIVE_PREVIEW_CLEARANCE_REM
+}
+
+pub fn ResponsiveSizing.is_fill(sizing: ResponsiveSizing) -> bool {
+    match sizing {
+        ResponsiveSizing.Fill => true
+        _ => false
+    }
+}
+
+pub fn ResponsiveSizing.is_hug(sizing: ResponsiveSizing) -> bool {
+    match sizing {
+        ResponsiveSizing.Hug => true
+        _ => false
+    }
+}
+
+pub fn derive_scroll_pane_sizing(preferred: ResponsiveSizing, inside_vertical_scroll: bool) -> ResponsiveSizing {
+    if !inside_vertical_scroll { return preferred }
+    match preferred {
+        .Fixed { pt } => ResponsiveSizing.Fixed { pt: responsive_finite_nonneg(pt) }
+        .Hug => ResponsiveSizing.Hug
+        .Fill => ResponsiveSizing.Hug
+    }
+}
+
+pub fn responsive_preview_image_size(available_width_pts: f32, available_height_pts: f32) -> ui.Size {
+    let available_width: f32 = responsive_finite_nonneg(available_width_pts)
+    let available_height: f32 = responsive_finite_nonneg(available_height_pts)
+    if available_width <= 0.0 || available_height <= 0.0 {
+        return ui.Size { w: 0.0, h: 0.0 }
+    }
+    let width_from_height: f32 = available_height * RESPONSIVE_PREVIEW_ASPECT_WIDTH / RESPONSIVE_PREVIEW_ASPECT_HEIGHT
+    let width: f32 = if available_width < width_from_height { available_width } else { width_from_height }
+    let height: f32 = width * RESPONSIVE_PREVIEW_ASPECT_HEIGHT / RESPONSIVE_PREVIEW_ASPECT_WIDTH
+    ui.Size { w: width, h: height }
+}
+
+pub fn responsive_wrap_metrics(
+    available_width_pts: f32,
+    item_widths: [f32],
+    row_height_pts: f32,
+    gap_pts: f32,
+    pad_y_pts: f32,
+) -> ResponsiveWrapMetrics {
+    let available_width: f32 = responsive_finite_nonneg(available_width_pts)
+    let row_height: f32 = responsive_finite_nonneg(row_height_pts)
+    let gap: f32 = responsive_finite_nonneg(gap_pts)
+    let pad_y: f32 = responsive_finite_nonneg(pad_y_pts)
+    let item_count: u64 = item_widths.len()
+    if item_count == 0u64 {
+        return ResponsiveWrapMetrics {
+            available_width_pts: available_width
+            row_count: 0u64
+            item_count: 0u64
+            row_height_pts: row_height
+            row_gap_pts: gap
+            pad_y_pts: pad_y
+            height_pts: pad_y * 2.0
+            widest_row_pts: 0.0
+            overflow_pts: 0.0
+            fits: true
+        }
+    }
+    let rows: u64 = 1u64
+    let row_width: f32 = 0.0
+    let widest: f32 = 0.0
+    for raw_width in item_widths {
+        let width: f32 = responsive_finite_nonneg(raw_width)
+        let needed: f32 = if row_width > 0.0 { row_width + gap + width } else { width }
+        if row_width > 0.0 && needed > available_width {
+            if row_width > widest { widest = row_width }
+            rows = rows + 1u64
+            row_width = width
+        } else {
+            row_width = needed
+        }
+    }
+    if row_width > widest { widest = row_width }
+    let content_height: f32 = rows.to_f32() * row_height
+        + (rows - 1u64).to_f32() * gap
+        + pad_y * 2.0
+    let overflow: f32 = if widest > available_width { widest - available_width } else { 0.0 }
+    ResponsiveWrapMetrics {
+        available_width_pts: available_width
+        row_count: rows
+        item_count: item_count
+        row_height_pts: row_height
+        row_gap_pts: gap
+        pad_y_pts: pad_y
+        height_pts: content_height
+        widest_row_pts: widest
+        overflow_pts: overflow
+        fits: overflow <= 0.0001
+    }
+}
+
+pub fn responsive_toolbar_metrics(viewport_width_pts: f32, rem: f32) -> ResponsiveToolbarMetrics {
+    let safe_rem: f32 = responsive_safe_rem(rem)
+    let width: f32 = responsive_finite_nonneg(viewport_width_pts)
+    let horizontal_pad: f32 = VIEWPORT_INSET_REM * safe_rem
+    let available_width: f32 = if width > 2.0 * horizontal_pad { width - 2.0 * horizontal_pad } else { 0.0 }
+    let gap: f32 = RESPONSIVE_TOOLBAR_GAP_REM * safe_rem
+    let row_height: f32 = RESPONSIVE_TOOLBAR_ROW_HEIGHT_REM * safe_rem
+    let pad_y: f32 = RESPONSIVE_TOOLBAR_PAD_Y_REM * safe_rem
+    let title_width: f32 = RESPONSIVE_TOOLBAR_TITLE_WIDTH_REM * safe_rem
+    let mode_width: f32 = RESPONSIVE_TOOLBAR_MODE_WIDTH_REM * safe_rem
+    let droplet_width: f32 = RESPONSIVE_TOOLBAR_DROPLET_WIDTH_REM * safe_rem
+    let button_width: f32 = RESPONSIVE_TOOLBAR_BUTTON_WIDTH_REM * safe_rem
+    let item_widths: [f32; 7] = [
+        title_width,
+        mode_width,
+        droplet_width,
+        droplet_width,
+        droplet_width,
+        droplet_width,
+        button_width,
+    ]
+    let wrap: ResponsiveWrapMetrics = responsive_wrap_metrics(available_width, item_widths, row_height, gap, pad_y)
+    ResponsiveToolbarMetrics {
+        wrap: wrap
+        height_sizing: ResponsiveSizing.Hug
+        height_pts: wrap.height_pts
+    }
+}
+
+pub fn responsive_recording_action_row_min_width_rem() -> f32 {
+    2.0 * RESPONSIVE_RAIL_RECORDING_BUTTON_MIN_WIDTH_REM
+        + CONTROL_GAP_REM
+        + 2.0 * PANE_PAD_REM
+}
+
+pub fn responsive_recording_actions(rail_width_pts: f32, rem: f32) -> ResponsiveRecordingActions {
+    let safe_rem: f32 = responsive_safe_rem(rem)
+    let rail_width: f32 = responsive_finite_nonneg(rail_width_pts)
+    let horizontal_pad: f32 = PANE_PAD_REM * safe_rem
+    let inner_width: f32 = if rail_width > 2.0 * horizontal_pad { rail_width - 2.0 * horizontal_pad } else { 0.0 }
+    let button_height: f32 = RESPONSIVE_CONTROL_HIT_HEIGHT_REM * safe_rem
+    let min_button_width: f32 = RESPONSIVE_RAIL_RECORDING_BUTTON_MIN_WIDTH_REM * safe_rem
+    let gap: f32 = CONTROL_GAP_REM * safe_rem
+    let threshold_pts: f32 = responsive_recording_action_row_min_width_rem() * safe_rem
+    let required_row_width: f32 = 2.0 * min_button_width + gap
+    let should_stack: bool = rail_width < threshold_pts || required_row_width > inner_width
+    if should_stack {
+        return ResponsiveRecordingActions {
+            arrangement: ResponsiveActionLayout.Stack
+            inner_width_pts: inner_width
+            button_width_pts: inner_width
+            button_height_pts: button_height
+            gap_pts: gap
+            height_pts: 2.0 * button_height + gap
+            required_row_width_pts: required_row_width
+            rail_threshold_pts: threshold_pts
+            fits: inner_width >= min_button_width
+        }
+    }
+    let button_width: f32 = if inner_width > gap { (inner_width - gap) / 2.0 } else { 0.0 }
+    ResponsiveRecordingActions {
+        arrangement: ResponsiveActionLayout.Row
+        inner_width_pts: inner_width
+        button_width_pts: button_width
+        button_height_pts: button_height
+        gap_pts: gap
+        height_pts: button_height
+        required_row_width_pts: required_row_width
+        rail_threshold_pts: threshold_pts
+        fits: button_width >= min_button_width && 2.0 * button_width + gap <= inner_width
+    }
+}
+
+pub fn responsive_control_metrics(rem: f32) -> ResponsiveControlMetrics {
+    let safe_rem: f32 = responsive_safe_rem(rem)
+    ResponsiveControlMetrics {
+        rem_size: safe_rem
+        hit_height_pts: RESPONSIVE_CONTROL_HIT_HEIGHT_REM * safe_rem
+        pad_y_pts: RESPONSIVE_CONTROL_HIT_PAD_Y_REM * safe_rem
+    }
+}
+
+pub fn responsive_layout_plan(viewport_width_pts: f32, viewport_height_pts: f32) -> ResponsiveLayoutPlan {
+    let width: f32 = responsive_finite_nonneg(viewport_width_pts)
+    let height: f32 = responsive_finite_nonneg(viewport_height_pts)
+    let shell: ShellLayoutDecision = resolve_shell_layout(
+        width,
+        height,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+        RAIL_DEFAULT_WIDTH_REM,
+        false,
+    )
+    let rem: f32 = shell.rem_size
+    let toolbar: ResponsiveToolbarMetrics = responsive_toolbar_metrics(width, rem)
+    let controls: ResponsiveControlMetrics = responsive_control_metrics(rem)
+    let body_height: f32 = if height > toolbar.height_pts { height - toolbar.height_pts } else { 0.0 }
+    let inset_pts: f32 = VIEWPORT_INSET_REM * rem
+    let body_inner_width: f32 = if width > 2.0 * inset_pts { width - 2.0 * inset_pts } else { 0.0 }
+    let body_inner_height: f32 = if body_height > 2.0 * inset_pts { body_height - 2.0 * inset_pts } else { 0.0 }
+    let stacked: bool = shell.mode is .Stacked
+    let pane_min_height: f32 = RESPONSIVE_PANE_MIN_HEIGHT_REM * rem
+    let preview_min_height: f32 = RESPONSIVE_PREVIEW_MIN_HEIGHT_REM * rem
+    let preview_chrome_pts: f32 = responsive_preview_vertical_chrome_rem() * rem
+    let preview_horizontal_inset: f32 = RESPONSIVE_PREVIEW_FRAME_INSET_REM * rem
+    let gutter_pts: f32 = COLUMN_GUTTER_WIDTH_REM * rem
+    let left_width_pts: f32 = shell.left_width_pts
+    let preview_width_pts: f32 = shell.centre_width_pts
+    let right_width_pts: f32 = shell.right_width_pts
+    let height_sizing: ResponsiveSizing = derive_scroll_pane_sizing(ResponsiveSizing.Fill, stacked)
+    let left_width_sizing: ResponsiveSizing = if stacked {
+        ResponsiveSizing.Fill
+    } else {
+        ResponsiveSizing.Fixed { pt: left_width_pts }
+    }
+    let right_width_sizing: ResponsiveSizing = if stacked {
+        ResponsiveSizing.Fill
+    } else {
+        ResponsiveSizing.Fixed { pt: right_width_pts }
+    }
+    let left_height: f32 = body_inner_height
+    let preview_pane_height: f32 = body_inner_height
+    let right_height: f32 = body_inner_height
+    let available_width: f32 = 0.0
+    let available_height: f32 = 0.0
+    let image_width: f32 = 0.0
+    let image_height: f32 = 0.0
+    let scroll_content_height: f32 = body_inner_height
+    let scroll_extent: f32 = 0.0
+    if stacked {
+        let stacked_available_width: f32 = if preview_width_pts > preview_horizontal_inset {
+            preview_width_pts - preview_horizontal_inset
+        } else {
+            0.0
+        }
+        let stacked_image_height: f32 = stacked_available_width
+            * RESPONSIVE_PREVIEW_ASPECT_HEIGHT
+            / RESPONSIVE_PREVIEW_ASPECT_WIDTH
+        let required_preview_height: f32 = preview_chrome_pts + stacked_image_height
+        let left_intrinsic: f32 = RESPONSIVE_LEFT_RAIL_INTRINSIC_HEIGHT_REM * rem
+        let right_intrinsic: f32 = RESPONSIVE_RIGHT_RAIL_INTRINSIC_HEIGHT_REM * rem
+        left_height = if left_intrinsic > pane_min_height { left_intrinsic } else { pane_min_height }
+        right_height = if right_intrinsic > pane_min_height { right_intrinsic } else { pane_min_height }
+        preview_pane_height = if required_preview_height > preview_min_height {
+            required_preview_height
+        } else {
+            preview_min_height
+        }
+        available_width = stacked_available_width
+        available_height = preview_pane_height - preview_chrome_pts
+        image_width = stacked_available_width
+        image_height = stacked_image_height
+        let content_height: f32 = left_height + preview_pane_height + right_height + 2.0 * gutter_pts
+        scroll_content_height = content_height
+        scroll_extent = if content_height > body_inner_height { content_height - body_inner_height } else { 0.0 }
+    } else {
+        let rail_height: f32 = if body_inner_height > preview_min_height {
+            body_inner_height
+        } else {
+            preview_min_height
+        }
+        left_height = if body_inner_height > pane_min_height { body_inner_height } else { pane_min_height }
+        right_height = if body_inner_height > pane_min_height { body_inner_height } else { pane_min_height }
+        preview_pane_height = rail_height
+        let rails_available_width: f32 = if preview_width_pts > preview_horizontal_inset {
+            preview_width_pts - preview_horizontal_inset
+        } else {
+            0.0
+        }
+        let rails_available_height: f32 = if preview_pane_height > preview_chrome_pts {
+            preview_pane_height - preview_chrome_pts
+        } else {
+            0.0
+        }
+        let fitted: ui.Size = responsive_preview_image_size(rails_available_width, rails_available_height)
+        available_width = rails_available_width
+        available_height = rails_available_height
+        image_width = fitted.w
+        image_height = fitted.h
+        scroll_content_height = body_inner_height
+        scroll_extent = 0.0
+    }
+    let aspect_ok: bool = if image_width <= 0.0 || image_height <= 0.0 {
+        true
+    } else {
+        let aspect: f32 = image_width / image_height
+        aspect > 1.77 && aspect < 1.78
+    }
+    let preview_fits: bool = image_width >= 0.0
+        && image_height >= 0.0
+        && image_width <= available_width + 0.01
+        && image_height <= available_height + 0.01
+        && aspect_ok
+    let preview: ResponsivePreviewMetrics = ResponsivePreviewMetrics {
+        available_width_pts: available_width
+        available_height_pts: available_height
+        image_width_pts: image_width
+        image_height_pts: image_height
+        pane_min_height_pts: preview_min_height
+        vertical_chrome_pts: preview_chrome_pts
+        fits: preview_fits
+    }
+    let left_rail: ResponsivePaneMetrics = ResponsivePaneMetrics {
+        kind: ResponsivePaneKind.LeftRail
+        width_pts: left_width_pts
+        height_pts: left_height
+        min_height_pts: pane_min_height
+        width_sizing: left_width_sizing
+        height_sizing: height_sizing
+        inside_vertical_scroll: stacked
+        non_shrinking: true
+    }
+    let preview_pane: ResponsivePaneMetrics = ResponsivePaneMetrics {
+        kind: ResponsivePaneKind.Preview
+        width_pts: preview_width_pts
+        height_pts: preview_pane_height
+        min_height_pts: preview_min_height
+        width_sizing: ResponsiveSizing.Fill
+        height_sizing: height_sizing
+        inside_vertical_scroll: stacked
+        non_shrinking: true
+    }
+    let right_rail: ResponsivePaneMetrics = ResponsivePaneMetrics {
+        kind: ResponsivePaneKind.RightRail
+        width_pts: right_width_pts
+        height_pts: right_height
+        min_height_pts: pane_min_height
+        width_sizing: right_width_sizing
+        height_sizing: height_sizing
+        inside_vertical_scroll: stacked
+        non_shrinking: true
+    }
+    let recording_actions: ResponsiveRecordingActions = responsive_recording_actions(right_width_pts, rem)
+    let fills_inside_scroll: bool = stacked
+        && (left_rail.height_sizing.is_fill()
+            || preview_pane.height_sizing.is_fill()
+            || right_rail.height_sizing.is_fill())
+    let width_total: f32 = left_width_pts + preview_width_pts + right_width_pts + 2.0 * gutter_pts
+    let widths_fit: bool = if stacked {
+        left_width_pts <= body_inner_width + 0.01
+            && preview_width_pts <= body_inner_width + 0.01
+            && right_width_pts <= body_inner_width + 0.01
+    } else {
+        width_total <= body_inner_width + 0.01
+    }
+    let heights_fit: bool = if stacked {
+        left_height >= left_rail.min_height_pts
+            && preview_pane_height >= preview_pane.min_height_pts
+            && right_height >= right_rail.min_height_pts
+    } else {
+        left_height <= body_inner_height + 0.01
+            && preview_pane_height <= body_inner_height + 0.01
+            && right_height <= body_inner_height + 0.01
+            && body_inner_height >= pane_min_height
+            && body_inner_height >= preview_min_height
+    }
+    let fits: bool = toolbar.wrap.fits
+        && preview.fits
+        && recording_actions.fits
+        && widths_fit
+        && heights_fit
+        && !fills_inside_scroll
+    ResponsiveLayoutPlan {
+        viewport_width_pts: width
+        viewport_height_pts: height
+        rem_size: rem
+        shell: shell
+        mode: shell.mode
+        toolbar: toolbar
+        body_height_pts: body_height
+        body_inner_width_pts: body_inner_width
+        body_inner_height_pts: body_inner_height
+        body_scrolls: stacked
+        body_scroll_content_height_pts: scroll_content_height
+        body_scroll_extent_pts: scroll_extent
+        preview: preview
+        left_rail: left_rail
+        preview_pane: preview_pane
+        right_rail: right_rail
+        recording_actions: recording_actions
+        controls: controls
+        fills_inside_scroll: fills_inside_scroll
+        fits: fits
+    }
+}
+
+priv fn scroll_phase_active(phase: ui.ScrollPhase) -> bool {
+    match phase {
+        ui.ScrollPhase.MayBegin | ui.ScrollPhase.Began | ui.ScrollPhase.Changed | ui.ScrollPhase.Stationary => true
+        ui.ScrollPhase.None | ui.ScrollPhase.Ended | ui.ScrollPhase.Cancelled => false
+    }
+}
+
+priv fn scroll_phase_terminal(phase: ui.ScrollPhase) -> bool {
+    match phase {
+        ui.ScrollPhase.Ended | ui.ScrollPhase.Cancelled => true
+        _ => false
+    }
+}
+
+pub fn contain_nested_scroll_wheel(
+    state: ScrollContainmentState,
+    event: ResponsiveWheelEvent,
+) -> ScrollContainmentTransition {
+    let dx: f32 = responsive_finite_signed(event.dx)
+    let dy: f32 = responsive_finite_signed(event.dy)
+    let forwarded: ResponsiveWheelEvent = ResponsiveWheelEvent {
+        dx: dx
+        dy: dy
+        phase: event.phase
+        momentum_phase: event.momentum_phase
+        precise: event.precise
+    }
+    let direct_active: bool = scroll_phase_active(event.phase)
+    let momentum_active: bool = scroll_phase_active(event.momentum_phase)
+    let has_delta: bool = dx != 0.0 || dy != 0.0
+    let next_state: ScrollContainmentState = if momentum_active {
+        ScrollContainmentState.Momentum
+    } else if direct_active {
+        ScrollContainmentState.Direct
+    } else if scroll_phase_terminal(event.phase) || scroll_phase_terminal(event.momentum_phase) {
+        ScrollContainmentState.Ended
+    } else if has_delta {
+        if state is .Idle || state is .Ended { ScrollContainmentState.Direct } else { state }
+    } else {
+        state
+    }
+    let momentum_event: bool = momentum_active
+        || event.momentum_phase is .Ended
+        || event.momentum_phase is .Cancelled
+        || state is .Momentum
+    ScrollContainmentTransition {
+        state: next_state
+        consumed: true
+        bubbles_to_ancestor: false
+        forwarded: forwarded
+        horizontal_motion: dx != 0.0
+        momentum: momentum_event
+    }
+}
