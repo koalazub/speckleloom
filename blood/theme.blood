@@ -1,0 +1,334 @@
+namespace prophesee_capture
+
+@derive(Copy, Eq, Show)
+pub enum ShellPaletteKind { Dark, Light, ContrastDark, ContrastLight }
+
+@derive(Eq, Show)
+pub struct ShellRgb {
+    pub bg: u32
+    pub surface: u32
+    pub border: u32
+    pub text: u32
+    pub muted: u32
+    pub brand: u32
+    pub brand_fill: u32
+    pub brand_hover: u32
+    pub brand_pressed: u32
+    pub brand_ink: u32
+    pub control_fill: u32
+    pub control_hover: u32
+    pub control_pressed: u32
+    pub danger: u32
+    pub danger_fill: u32
+    pub danger_hover: u32
+    pub danger_pressed: u32
+    pub danger_ink: u32
+    pub hazard: u32
+    pub hazard_fill: u32
+    pub hazard_ink: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum WavegenStatusTone { Calm, Warning, Hazard, Fault }
+
+pub fn shell_rgb(kind: ShellPaletteKind) -> ShellRgb {
+    match kind {
+        ShellPaletteKind.Dark => ShellRgb {
+            bg: 0x111113u32
+            surface: 0x18181bu32
+            border: 0x6b6b78u32
+            text: 0xf4f4f5u32
+            muted: 0xb8b8c2u32
+            brand: 0x7ab7ffu32
+            brand_fill: 0x223b5cu32
+            brand_hover: 0x2b4a73u32
+            brand_pressed: 0x345a8cu32
+            brand_ink: 0xffffffu32
+            control_fill: 0x111113u32
+            control_hover: 0x23232au32
+            control_pressed: 0x2b4a73u32
+            danger: 0xff8a80u32
+            danger_fill: 0xb3261eu32
+            danger_hover: 0xa3221bu32
+            danger_pressed: 0x8f1d17u32
+            danger_ink: 0xffffffu32
+            hazard: 0xffb454u32
+            hazard_fill: 0x4a2a00u32
+            hazard_ink: 0xffe0b2u32
+        }
+        ShellPaletteKind.Light => ShellRgb {
+            bg: 0xffffffu32
+            surface: 0xf4f4f5u32
+            border: 0x70707cu32
+            text: 0x18181bu32
+            muted: 0x4b4b55u32
+            brand: 0x0b57d0u32
+            brand_fill: 0xdce8ffu32
+            brand_hover: 0xc6dcffu32
+            brand_pressed: 0xaecbffu32
+            brand_ink: 0x0a2a5cu32
+            control_fill: 0xffffffu32
+            control_hover: 0xe9e9eeu32
+            control_pressed: 0xc6dcffu32
+            danger: 0xb3261eu32
+            danger_fill: 0xb3261eu32
+            danger_hover: 0xa3221bu32
+            danger_pressed: 0x8f1d17u32
+            danger_ink: 0xffffffu32
+            hazard: 0x8a4b00u32
+            hazard_fill: 0xffe3bfu32
+            hazard_ink: 0x4a2800u32
+        }
+        ShellPaletteKind.ContrastDark => ShellRgb {
+            bg: 0x000000u32
+            surface: 0x0a0a0au32
+            border: 0xb8b8c4u32
+            text: 0xffffffu32
+            muted: 0xe2e2eau32
+            brand: 0x9fcaffu32
+            brand_fill: 0x15345cu32
+            brand_hover: 0x1f467au32
+            brand_pressed: 0x285c9eu32
+            brand_ink: 0xffffffu32
+            control_fill: 0x000000u32
+            control_hover: 0x1c1c22u32
+            control_pressed: 0x1f467au32
+            danger: 0xffb3abu32
+            danger_fill: 0xb3261eu32
+            danger_hover: 0xa3221bu32
+            danger_pressed: 0x8f1d17u32
+            danger_ink: 0xffffffu32
+            hazard: 0xffc56bu32
+            hazard_fill: 0x4a2a00u32
+            hazard_ink: 0xffe0b2u32
+        }
+        ShellPaletteKind.ContrastLight => ShellRgb {
+            bg: 0xffffffu32
+            surface: 0xf8f8f8u32
+            border: 0x3a3a44u32
+            text: 0x000000u32
+            muted: 0x26262eu32
+            brand: 0x003d99u32
+            brand_fill: 0xcfe0ffu32
+            brand_hover: 0xb8d2ffu32
+            brand_pressed: 0x9fc4ffu32
+            brand_ink: 0x001d3du32
+            control_fill: 0xffffffu32
+            control_hover: 0xe4e4eau32
+            control_pressed: 0xb8d2ffu32
+            danger: 0x8f1d17u32
+            danger_fill: 0x8f1d17u32
+            danger_hover: 0x75150fu32
+            danger_pressed: 0x5c0f0bu32
+            danger_ink: 0xffffffu32
+            hazard: 0x6f3a00u32
+            hazard_fill: 0xffe0b0u32
+            hazard_ink: 0x351a00u32
+        }
+    }
+}
+
+pub fn palette_kind(theme: ui.Theme) -> ShellPaletteKind {
+    if theme.bg == ui.Color.from_rgb(0x000000u32, 1.0) {
+        return ShellPaletteKind.ContrastDark
+    }
+    if theme.surface == ui.Color.from_rgb(0xf8f8f8u32, 1.0) && theme.bg == ui.Color.from_rgb(0xffffffu32, 1.0) {
+        return ShellPaletteKind.ContrastLight
+    }
+    if theme.bg == ui.Theme.light().bg {
+        return ShellPaletteKind.Light
+    }
+    ShellPaletteKind.Dark
+}
+
+pub fn shell_theme(light: bool, increase_contrast: bool) -> ui.Theme {
+    let kind: ShellPaletteKind = if light {
+        if increase_contrast { ShellPaletteKind.ContrastLight } else { ShellPaletteKind.Light }
+    } else {
+        if increase_contrast { ShellPaletteKind.ContrastDark } else { ShellPaletteKind.Dark }
+    }
+    let c = shell_rgb(kind)
+    ui.Theme {
+        bg: ui.Color.from_rgb(c.bg, 1.0)
+        surface: ui.Color.from_rgb(c.surface, 1.0)
+        border: ui.Color.from_rgb(c.border, 1.0)
+        text: ui.Color.from_rgb(c.text, 1.0)
+        muted: ui.Color.from_rgb(c.muted, 1.0)
+        subtle: ui.Color.from_rgb(c.border, 1.0)
+        accent: ui.Color.from_rgb(c.brand, 1.0)
+    }
+}
+
+pub fn theme_is_light(theme: ui.Theme) -> bool {
+    match palette_kind(theme) {
+        ShellPaletteKind.Light | ShellPaletteKind.ContrastLight => true
+        ShellPaletteKind.Dark | ShellPaletteKind.ContrastDark => false
+    }
+}
+
+pub fn theme_is_high_contrast(theme: ui.Theme) -> bool {
+    match palette_kind(theme) {
+        ShellPaletteKind.ContrastDark | ShellPaletteKind.ContrastLight => true
+        ShellPaletteKind.Dark | ShellPaletteKind.Light => false
+    }
+}
+
+pub fn background_color(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).bg, 1.0)
+}
+
+pub fn surface_color(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).surface, 1.0)
+}
+
+pub fn boundary_color(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).border, 1.0)
+}
+
+pub fn text_color(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).text, 1.0)
+}
+
+pub fn muted_color(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).muted, 1.0)
+}
+
+pub fn brand_accent(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).brand, 1.0)
+}
+
+pub fn brand_fill(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).brand_fill, 1.0)
+}
+
+pub fn brand_hover_fill(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).brand_hover, 1.0)
+}
+
+pub fn brand_pressed_fill(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).brand_pressed, 1.0)
+}
+
+pub fn brand_ink(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).brand_ink, 1.0)
+}
+
+pub fn control_fill(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).control_fill, 1.0)
+}
+
+pub fn control_hover_fill(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).control_hover, 1.0)
+}
+
+pub fn control_pressed_fill(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).control_pressed, 1.0)
+}
+
+pub fn danger_accent(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).danger, 1.0)
+}
+
+pub fn danger_fill(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).danger_fill, 1.0)
+}
+
+pub fn danger_hover_fill(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).danger_hover, 1.0)
+}
+
+pub fn danger_pressed_fill(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).danger_pressed, 1.0)
+}
+
+pub fn danger_ink(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).danger_ink, 1.0)
+}
+
+pub fn hazard_accent(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).hazard, 1.0)
+}
+
+pub fn hazard_fill(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).hazard_fill, 1.0)
+}
+
+pub fn hazard_ink(theme: ui.Theme) -> ui.Color {
+    ui.Color.from_rgb(shell_rgb(palette_kind(theme)).hazard_ink, 1.0)
+}
+
+pub fn wavegen_status_tone(state: WavegenDisplayState) -> WavegenStatusTone {
+    match state {
+        WavegenDisplayState.Unknown => WavegenStatusTone.Warning
+        WavegenDisplayState.ConfirmedOff => WavegenStatusTone.Calm
+        WavegenDisplayState.ConfirmedOn => WavegenStatusTone.Hazard
+        WavegenDisplayState.DisarmPending => WavegenStatusTone.Warning
+        WavegenDisplayState.Faulted => WavegenStatusTone.Fault
+    }
+}
+
+pub fn wavegen_status_fill(theme: ui.Theme, state: WavegenDisplayState) -> ui.Color {
+    match wavegen_status_tone(state) {
+        WavegenStatusTone.Calm | WavegenStatusTone.Warning => control_fill(theme)
+        WavegenStatusTone.Hazard => hazard_fill(theme)
+        WavegenStatusTone.Fault => danger_fill(theme)
+    }
+}
+
+pub fn wavegen_status_ink(theme: ui.Theme, state: WavegenDisplayState) -> ui.Color {
+    match wavegen_status_tone(state) {
+        WavegenStatusTone.Calm => muted_color(theme)
+        WavegenStatusTone.Warning => hazard_accent(theme)
+        WavegenStatusTone.Hazard => hazard_ink(theme)
+        WavegenStatusTone.Fault => danger_ink(theme)
+    }
+}
+
+pub fn shell_transition(reduce_motion: bool) -> ui.Transition {
+    if reduce_motion { ui.Transition.Snap } else { ui.Transition.Inherit }
+}
+
+priv fn linearize_srgb(channel: u8) -> f64 {
+    let s: f64 = channel.to_f64() / 255.0
+    if s <= 0.04045 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+pub fn relative_luminance_rgb(rgb: u32) -> f64 {
+    let r: u8 = ((rgb >> 16u32) & 255u32).to_u8()
+    let g: u8 = ((rgb >> 8u32) & 255u32).to_u8()
+    let b: u8 = (rgb & 255u32).to_u8()
+    0.2126 * linearize_srgb(r) + 0.7152 * linearize_srgb(g) + 0.0722 * linearize_srgb(b)
+}
+
+pub fn contrast_ratio_rgb(first: u32, second: u32) -> f64 {
+    let a: f64 = relative_luminance_rgb(first)
+    let b: f64 = relative_luminance_rgb(second)
+    let hi: f64 = if a >= b { a } else { b }
+    let lo: f64 = if a >= b { b } else { a }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub fn focus_ring_contrast_rgb(text_rgb: u32, background_rgb: u32) -> f64 {
+    let ring_alpha: f64 = 0.80
+    let bg_lum: f64 = relative_luminance_rgb(background_rgb)
+    let tr: f64 = linearize_srgb(((text_rgb >> 16u32) & 255u32).to_u8())
+    let tg: f64 = linearize_srgb(((text_rgb >> 8u32) & 255u32).to_u8())
+    let tb: f64 = linearize_srgb((text_rgb & 255u32).to_u8())
+    let br: f64 = linearize_srgb(((background_rgb >> 16u32) & 255u32).to_u8())
+    let bg: f64 = linearize_srgb(((background_rgb >> 8u32) & 255u32).to_u8())
+    let bb: f64 = linearize_srgb((background_rgb & 255u32).to_u8())
+    let ring_lum: f64 = 0.2126 * (tr * ring_alpha + br * (1.0 - ring_alpha))
+        + 0.7152 * (tg * ring_alpha + bg * (1.0 - ring_alpha))
+        + 0.0722 * (tb * ring_alpha + bb * (1.0 - ring_alpha))
+    let hi: f64 = if ring_lum >= bg_lum { ring_lum } else { bg_lum }
+    let lo: f64 = if ring_lum >= bg_lum { bg_lum } else { ring_lum }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub fn meets_text_contrast(first: u32, second: u32) -> bool {
+    contrast_ratio_rgb(first, second) >= 4.5
+}
+
+pub fn meets_ui_contrast(first: u32, second: u32) -> bool {
+    contrast_ratio_rgb(first, second) >= 3.0
+}

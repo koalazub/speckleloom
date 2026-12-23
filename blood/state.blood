@@ -4,7 +4,7 @@ namespace prophesee_capture
 pub enum HardwareState { Unknown, Ready, Unavailable }
 
 @derive(Copy, Eq, Show)
-pub enum WavegenOutputState { Unknown, ConfirmedOn, ConfirmedOff }
+pub enum WavegenDisplayState { Unknown, ConfirmedOff, ConfirmedOn, DisarmPending, Faulted }
 
 @derive(Copy, Eq, Show)
 pub enum RecordingPhase { Idle, Starting, Recording, Flushing, Completed, Failed }
@@ -32,16 +32,24 @@ pub enum ReplayDataState { Unavailable, Empty }
 @derive(Copy, Eq)
 pub enum Msg {
     ToggleTheme
+    ToggleFocusView
+    SetReduceMotion(bool)
+    SetIncreaseContrast(bool)
     SelectSource(u64)
     SelectBenchTab(u64)
     DismissNotification
     BridgeRequired
+    DisarmShaker
+    WavegenOutputReported(WavegenDisplayState)
     SelectSurface(ShellSurface)
     SelectReplaySection(ReplaySection)
 }
 
 pub struct AppState {
     pub theme_light: bool = false
+    pub reduce_motion: bool = false
+    pub increase_contrast: bool = false
+    pub focus_view: bool = false
     pub selected_source: u64 = 0u64
     pub bench_tab: BenchTab = BenchTab.Source
     pub recording_phase: RecordingPhase = RecordingPhase.Idle
@@ -62,9 +70,10 @@ pub struct AppState {
     pub camera_state: HardwareState = HardwareState.Unknown
     pub piezo_state: HardwareState = HardwareState.Unknown
     pub wavegen_state: HardwareState = HardwareState.Unknown
-    pub wavegen_output: WavegenOutputState = WavegenOutputState.Unknown
+    pub wavegen_output: WavegenDisplayState = WavegenDisplayState.Unknown
+    pub disarm_generation: u64 = 0u64
     pub scope_state: HardwareState = HardwareState.Unknown
-    pub notice: str = "This action requires the native supervisor; no hardware action was taken."
+    pub notice: str = "This action requires the live hardware supervisor; no hardware action was taken."
     pub show_notice: bool = false
 }
 
@@ -123,19 +132,44 @@ pub fn HardwareState.label(state: HardwareState) -> str {
     }
 }
 
-pub fn WavegenOutputState.label(state: WavegenOutputState) -> str {
+pub fn WavegenDisplayState.label(state: WavegenDisplayState) -> str {
     match state {
-        WavegenOutputState.Unknown => "Unknown"
-        WavegenOutputState.ConfirmedOn => "ON"
-        WavegenOutputState.ConfirmedOff => "OFF"
+        WavegenDisplayState.Unknown => "Unknown"
+        WavegenDisplayState.ConfirmedOff => "OFF"
+        WavegenDisplayState.ConfirmedOn => "ON"
+        WavegenDisplayState.DisarmPending => "Disarm Pending"
+        WavegenDisplayState.Faulted => "Faulted"
     }
 }
 
-pub fn WavegenOutputState.amplifier_caption(state: WavegenOutputState) -> str {
+pub fn WavegenDisplayState.amplifier_caption(state: WavegenDisplayState) -> str {
     match state {
-        WavegenOutputState.Unknown => "Wavegen output: Unknown"
-        WavegenOutputState.ConfirmedOn => "Wavegen output: ON"
-        WavegenOutputState.ConfirmedOff => "Wavegen output: OFF"
+        WavegenDisplayState.Unknown => "Wavegen output: Unknown (link unavailable — verify amplifier physically)"
+        WavegenDisplayState.ConfirmedOff => "Wavegen output: OFF (confirmed by readback)"
+        WavegenDisplayState.ConfirmedOn => "SHAKER LIVE · OUTPut ON (confirmed by readback)"
+        WavegenDisplayState.DisarmPending => "Wavegen output: Disarm pending (awaiting readback confirmation)"
+        WavegenDisplayState.Faulted => "Wavegen output: Faulted — verify amplifier physically"
+    }
+}
+
+pub fn WavegenDisplayState.badge_caption(state: WavegenDisplayState) -> str {
+    match state {
+        WavegenDisplayState.Unknown => "Wavegen: Unknown — verify rig"
+        WavegenDisplayState.ConfirmedOff => "Wavegen: OFF confirmed"
+        WavegenDisplayState.ConfirmedOn => "SHAKER LIVE · OUTPut ON"
+        WavegenDisplayState.DisarmPending => "Wavegen: disarming…"
+        WavegenDisplayState.Faulted => "Wavegen: FAULTED — verify rig"
+    }
+}
+
+pub fn WavegenDisplayState.is_energized(state: WavegenDisplayState) -> bool {
+    state is WavegenDisplayState.ConfirmedOn
+}
+
+pub fn WavegenDisplayState.requires_physical_verification(state: WavegenDisplayState) -> bool {
+    match state {
+        WavegenDisplayState.Unknown | WavegenDisplayState.DisarmPending | WavegenDisplayState.Faulted => true
+        WavegenDisplayState.ConfirmedOff | WavegenDisplayState.ConfirmedOn => false
     }
 }
 
@@ -147,9 +181,21 @@ pub fn BenchTab.label(tab: BenchTab) -> str {
     }
 }
 
+pub fn AppState.request_disarm(mut s: AppState) {
+    s.disarm_generation = std.u64.saturating_add(s.disarm_generation, 1u64)
+    s.wavegen_output = WavegenDisplayState.DisarmPending
+}
+
+pub fn AppState.report_wavegen_output(mut s: AppState, state: WavegenDisplayState) {
+    s.wavegen_output = state
+}
+
 pub fn AppState.on(mut s: AppState, move msg: Msg) {
     match msg {
         Msg.ToggleTheme => s.theme_light = !s.theme_light
+        Msg.ToggleFocusView => s.focus_view = !s.focus_view
+        Msg.SetReduceMotion(enabled) => s.reduce_motion = enabled
+        Msg.SetIncreaseContrast(enabled) => s.increase_contrast = enabled
         Msg.SelectSource(index) => {
             if index <= 2u64 { s.selected_source = index }
         }
@@ -162,6 +208,8 @@ pub fn AppState.on(mut s: AppState, move msg: Msg) {
         }
         Msg.DismissNotification => s.show_notice = false
         Msg.BridgeRequired => s.show_notice = true
+        Msg.DisarmShaker => s.request_disarm()
+        Msg.WavegenOutputReported(state) => s.report_wavegen_output(state)
         Msg.SelectSurface(surface) => s.surface = surface
         Msg.SelectReplaySection(section) => s.replay_section = section
     }
