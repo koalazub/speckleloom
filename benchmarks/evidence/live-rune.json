@@ -1,0 +1,68 @@
+{
+  "cpu_window_seconds" : 4,
+  "samples" : [
+    {
+      "bundle" : "\/nix\/store\/hfsjx2wxvyj3xgab8774741hsf5pd1b2-prophesee-capture-0.1.0\/Applications\/Prophesee Capture.app",
+      "executable" : "\/nix\/store\/hfsjx2wxvyj3xgab8774741hsf5pd1b2-prophesee-capture-0.1.0\/Applications\/Prophesee Capture.app\/Contents\/MacOS\/prophesee-capture",
+      "idle_cpu_percent" : 110.99999999999999,
+      "idle_rss_kib" : 92592,
+      "label" : "Rune after",
+      "launch_to_first_window_ms" : 319.738834,
+      "revision" : "3fadaf10",
+      "trial" : 1,
+      "window_height" : 720,
+      "window_width" : 990
+    },
+    {
+      "bundle" : "\/nix\/store\/hfsjx2wxvyj3xgab8774741hsf5pd1b2-prophesee-capture-0.1.0\/Applications\/Prophesee Capture.app",
+      "executable" : "\/nix\/store\/hfsjx2wxvyj3xgab8774741hsf5pd1b2-prophesee-capture-0.1.0\/Applications\/Prophesee Capture.app\/Contents\/MacOS\/prophesee-capture",
+      "idle_cpu_percent" : 111.24999999999999,
+      "idle_rss_kib" : 92496,
+      "label" : "Rune after",
+      "launch_to_first_window_ms" : 327.537833,
+      "revision" : "3fadaf10",
+      "trial" : 2,
+      "window_height" : 720,
+      "window_width" : 990
+    },
+    {
+      "bundle" : "\/nix\/store\/hfsjx2wxvyj3xgab8774741hsf5pd1b2-prophesee-capture-0.1.0\/Applications\/Prophesee Capture.app",
+      "executable" : "\/nix\/store\/hfsjx2wxvyj3xgab8774741hsf5pd1b2-prophesee-capture-0.1.0\/Applications\/Prophesee Capture.app\/Contents\/MacOS\/prophesee-capture",
+      "idle_cpu_percent" : 111.24999999999999,
+      "idle_rss_kib" : 92512,
+      "label" : "Rune after",
+      "launch_to_first_window_ms" : 321.24575,
+      "revision" : "3fadaf10",
+      "trial" : 3,
+      "window_height" : 720,
+      "window_width" : 990
+    },
+    {
+      "bundle" : "\/nix\/store\/hfsjx2wxvyj3xgab8774741hsf5pd1b2-prophesee-capture-0.1.0\/Applications\/Prophesee Capture.app",
+      "executable" : "\/nix\/store\/hfsjx2wxvyj3xgab8774741hsf5pd1b2-prophesee-capture-0.1.0\/Applications\/Prophesee Capture.app\/Contents\/MacOS\/prophesee-capture",
+      "idle_cpu_percent" : 111.75,
+      "idle_rss_kib" : 92240,
+      "label" : "Rune after",
+      "launch_to_first_window_ms" : 255.922083,
+      "revision" : "3fadaf10",
+      "trial" : 4,
+      "window_height" : 720,
+      "window_width" : 990
+    },
+    {
+      "bundle" : "\/nix\/store\/hfsjx2wxvyj3xgab8774741hsf5pd1b2-prophesee-capture-0.1.0\/Applications\/Prophesee Capture.app",
+      "executable" : "\/nix\/store\/hfsjx2wxvyj3xgab8774741hsf5pd1b2-prophesee-capture-0.1.0\/Applications\/Prophesee Capture.app\/Contents\/MacOS\/prophesee-capture",
+      "idle_cpu_percent" : 109.75000000000001,
+      "idle_rss_kib" : 92336,
+      "label" : "Rune after",
+      "launch_to_first_window_ms" : 315.152458,
+      "revision" : "3fadaf10",
+      "trial" : 5,
+      "window_height" : 720,
+      "window_width" : 990
+    }
+  ],
+  "settle_seconds" : 2,
+  "timestamp" : "2026-12-20T06:33:30Z",
+  "trials" : 5
+}
