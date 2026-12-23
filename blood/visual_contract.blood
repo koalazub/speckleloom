@@ -1,0 +1,390 @@
+namespace prophesee_capture
+
+pub const WCAG_AA_TEXT_MIN: f32 = 4.5
+pub const WCAG_AA_UI_MIN: f32 = 3.0
+pub const MIN_CONTROL_HEIGHT_PT: f32 = 24.0
+pub const MACOS_TRAFFIC_LIGHT_CLEARANCE_PT: f32 = 72.0
+pub const MACOS_TRAFFIC_LIGHT_HEIGHT_PT: f32 = 32.0
+pub const TITLEBAR_LEADING_INSET_REM: f32 = 5.5
+pub const STACKED_PREVIEW_MIN_HEIGHT_PT: f32 = 160.0
+pub const PREVIEW_ASPECT_MIN: f32 = 1.77
+pub const PREVIEW_ASPECT_MAX: f32 = 1.78
+
+@derive(Eq, Copy, Show)
+pub enum VisualThemeMode { Dark, Light }
+
+pub fn VisualThemeMode.label(mode: VisualThemeMode) -> str {
+    match mode {
+        VisualThemeMode.Dark => "dark"
+        VisualThemeMode.Light => "light"
+    }
+}
+
+pub fn VisualThemeMode.theme(mode: VisualThemeMode) -> ui.tokens.Theme {
+    match mode {
+        VisualThemeMode.Dark => ui.tokens.Theme.Dark
+        VisualThemeMode.Light => ui.tokens.Theme.Light
+    }
+}
+
+@derive(Eq, Copy, Show)
+pub struct VisualPalette {
+    pub mode: VisualThemeMode
+    pub bg: u32
+    pub surface: u32
+    pub border: u32
+    pub text: u32
+    pub muted: u32
+    pub accent: u32
+    pub accent_ink: u32
+    pub focus: u32
+}
+
+pub fn VisualPalette.canonical(mode: VisualThemeMode) -> VisualPalette {
+    match mode {
+        VisualThemeMode.Dark => VisualPalette {
+            mode: VisualThemeMode.Dark
+            bg: 0x0b0d10u32
+            surface: 0x151a21u32
+            border: 0x7c8899u32
+            text: 0xf2f5f8u32
+            muted: 0xb9c2cfu32
+            accent: 0x7ab7ffu32
+            accent_ink: 0x08111fu32
+            focus: 0x7ab7ffu32
+        }
+        VisualThemeMode.Light => VisualPalette {
+            mode: VisualThemeMode.Light
+            bg: 0xffffffu32
+            surface: 0xf1f4f8u32
+            border: 0x6b7280u32
+            text: 0x111827u32
+            muted: 0x4b5563u32
+            accent: 0x1d4ed8u32
+            accent_ink: 0xffffffu32
+            focus: 0x1d4ed8u32
+        }
+    }
+}
+
+pub fn VisualPalette.text_aa(p: VisualPalette) -> bool {
+    ui.tokens.meets_aa(p.text, p.bg)
+        && ui.tokens.meets_aa(p.text, p.surface)
+        && ui.tokens.meets_aa(p.muted, p.bg)
+        && ui.tokens.meets_aa(p.muted, p.surface)
+        && ui.tokens.meets_aa(p.accent_ink, p.accent)
+}
+
+pub fn VisualPalette.ui_aa(p: VisualPalette) -> bool {
+    ui.tokens.meets_aa_large(p.border, p.bg)
+        && ui.tokens.meets_aa_large(p.border, p.surface)
+        && ui.tokens.meets_aa_large(p.accent, p.bg)
+        && ui.tokens.meets_aa_large(p.accent, p.surface)
+        && ui.tokens.meets_aa_large(p.focus, p.bg)
+        && ui.tokens.meets_aa_large(p.focus, p.surface)
+}
+
+pub fn VisualPalette.polarity_ok(p: VisualPalette) -> bool {
+    let bg_l = ui.tokens.relative_luminance(p.bg)
+    let surface_l = ui.tokens.relative_luminance(p.surface)
+    match p.mode {
+        VisualThemeMode.Dark => bg_l <= 0.05 && surface_l <= 0.08 && bg_l <= surface_l
+        VisualThemeMode.Light => bg_l >= 0.80 && surface_l >= 0.70 && surface_l <= bg_l
+    }
+}
+
+pub fn VisualPalette.compliant(p: VisualPalette) -> bool {
+    p.text_aa() && p.ui_aa() && p.polarity_ok()
+}
+
+pub fn VisualPalette.contrast_summary(p: VisualPalette) -> str {
+    "${p.mode.label()}:text_bg=${ui.tokens.meets_aa(p.text, p.bg)},muted_surface=${ui.tokens.meets_aa(p.muted, p.surface)},border_surface=${ui.tokens.meets_aa_large(p.border, p.surface)},accent_ink=${ui.tokens.meets_aa(p.accent_ink, p.accent)},polarity=${p.polarity_ok()}"
+}
+
+pub fn color_packed(c: ui.Color) -> u32 {
+    let r: u32 = ui.linear_to_srgb_u8(c.r).to_u32()
+    let g: u32 = ui.linear_to_srgb_u8(c.g).to_u32()
+    let b: u32 = ui.linear_to_srgb_u8(c.b).to_u32()
+    r * 65536u32 + g * 256u32 + b
+}
+
+pub fn color_luminance(c: ui.Color) -> f32 {
+    ui.tokens.relative_luminance(color_packed(c))
+}
+
+pub fn color_contrast(a: ui.Color, b: ui.Color) -> f32 {
+    ui.tokens.contrast_ratio(color_packed(a), color_packed(b))
+}
+
+pub fn color_over(bg: ui.Color, fg: ui.Color) -> ui.Color {
+    ui.Color.over_srgb(bg, fg, fg.a)
+}
+
+pub fn color_meets_text_aa(fg: ui.Color, bg: ui.Color) -> bool {
+    color_contrast(fg, bg) >= WCAG_AA_TEXT_MIN
+}
+
+pub fn color_meets_ui_aa(fg: ui.Color, bg: ui.Color) -> bool {
+    color_contrast(fg, bg) >= WCAG_AA_UI_MIN
+}
+
+pub fn ui_theme_matches_mode(theme: ui.Theme, mode: VisualThemeMode) -> bool {
+    let bg_l = color_luminance(theme.bg)
+    let surface_l = color_luminance(theme.surface)
+    let text_l = color_luminance(theme.text)
+    match mode {
+        VisualThemeMode.Dark => bg_l <= 0.05 && surface_l <= 0.08 && text_l >= 0.50
+        VisualThemeMode.Light => bg_l >= 0.80 && surface_l >= 0.70 && text_l <= 0.20
+    }
+}
+
+@derive(Eq, Copy, Show)
+pub enum CaptureEncoding { Srgb8Bit, Hdr16Bit }
+
+pub fn CaptureEncoding.label(encoding: CaptureEncoding) -> str {
+    match encoding {
+        CaptureEncoding.Srgb8Bit => "srgb8"
+        CaptureEncoding.Hdr16Bit => "hdr16"
+    }
+}
+
+pub fn CaptureEncoding.bit_depth(encoding: CaptureEncoding) -> u16 {
+    match encoding {
+        CaptureEncoding.Srgb8Bit => 8u16
+        CaptureEncoding.Hdr16Bit => 16u16
+    }
+}
+
+pub fn CaptureEncoding.clean_capture(encoding: CaptureEncoding) -> bool {
+    encoding is .Srgb8Bit
+}
+
+@derive(Eq, Copy, Show)
+pub struct CaptureFormat {
+    pub encoding: CaptureEncoding
+    pub channels: u8
+    pub srgb_swapchain: bool
+    pub nearest_filter: bool
+    pub double_outline: bool
+}
+
+pub fn clean_capture_format() -> CaptureFormat {
+    CaptureFormat {
+        encoding: CaptureEncoding.Srgb8Bit
+        channels: 4u8
+        srgb_swapchain: true
+        nearest_filter: true
+        double_outline: false
+    }
+}
+
+pub fn CaptureFormat.clean(format: CaptureFormat) -> bool {
+    format.encoding.clean_capture()
+        && format.encoding.bit_depth() == 8u16
+        && format.channels == 4u8
+        && format.srgb_swapchain
+        && format.nearest_filter
+        && !format.double_outline
+}
+
+pub fn traffic_light_rect() -> ui.Rect {
+    ui.Rect.new(0.0, 0.0, MACOS_TRAFFIC_LIGHT_CLEARANCE_PT, MACOS_TRAFFIC_LIGHT_HEIGHT_PT)
+}
+
+pub fn titlebar_inset_pt(rem: f32) -> f32 {
+    if !std.f32.is_finite(rem) || rem <= 0.0 { 0.0 } else { rem * TITLEBAR_LEADING_INSET_REM }
+}
+
+pub fn rects_overlap(a: ui.Rect, b: ui.Rect) -> bool {
+    let ar = a.x + a.w
+    let ab = a.y + a.h
+    let br = b.x + b.w
+    let bb = b.y + b.h
+    a.x < br && b.x < ar && a.y < bb && b.y < ab
+}
+
+pub fn titlebar_clearance_ok(title: ui.Rect, _rem: f32) -> bool {
+    title.w > 0.0 && title.h > 0.0 && !rects_overlap(title, traffic_light_rect())
+}
+
+pub fn preview_fits_viewport(image: ui.Rect, viewport: ui.Rect) -> bool {
+    image.w > 0.0
+        && image.h > 0.0
+        && image.x >= viewport.x - 1.0
+        && image.y >= viewport.y - 1.0
+        && image.x + image.w <= viewport.x + viewport.w + 1.0
+        && image.y + image.h <= viewport.y + viewport.h + 1.0
+}
+
+pub fn preview_aspect_ok(image: ui.Rect) -> bool {
+    if !(image.w > 0.0) || !(image.h > 0.0) { return false }
+    let aspect = image.w / image.h
+    aspect >= PREVIEW_ASPECT_MIN && aspect <= PREVIEW_ASPECT_MAX
+}
+
+@derive(Eq, Copy, Show)
+pub enum PreviewSourceKind { Camera, Synthetic, Replay }
+
+pub fn PreviewSourceKind.label(source: PreviewSourceKind) -> str {
+    match source {
+        PreviewSourceKind.Camera => "Camera"
+        PreviewSourceKind.Synthetic => "Synthetic"
+        PreviewSourceKind.Replay => "Replay"
+    }
+}
+
+pub fn preview_badge_label(source: PreviewSourceKind, has_frame: bool) -> str {
+    if !has_frame { return "No preview frame yet" }
+    match source {
+        PreviewSourceKind.Camera => "Live"
+        PreviewSourceKind.Synthetic => "Synthetic"
+        PreviewSourceKind.Replay => "Replay"
+    }
+}
+
+@derive(Eq, Copy, Show)
+pub enum PlotKind { NeedlePosition, LvdtVoltage, PiezoContact, ShakerWaveform, EventRate }
+
+pub fn PlotKind.slug(kind: PlotKind) -> str {
+    match kind {
+        PlotKind.NeedlePosition => "needle_position"
+        PlotKind.LvdtVoltage => "lvdt_voltage"
+        PlotKind.PiezoContact => "piezo_contact"
+        PlotKind.ShakerWaveform => "shaker_waveform"
+        PlotKind.EventRate => "event_rate"
+    }
+}
+
+pub fn PlotKind.unit_label(kind: PlotKind) -> str {
+    match kind {
+        PlotKind.NeedlePosition => "µm"
+        PlotKind.LvdtVoltage => "V"
+        PlotKind.PiezoContact => "mV"
+        PlotKind.ShakerWaveform => "Vpp"
+        PlotKind.EventRate => "Mev/s"
+    }
+}
+
+pub fn PlotKind.axis_label(kind: PlotKind) -> str {
+    match kind {
+        PlotKind.NeedlePosition => "Time (ms) / Needle position (µm)"
+        PlotKind.LvdtVoltage => "Time (ms) / LVDT voltage (V)"
+        PlotKind.PiezoContact => "Time (ms) / Piezo signal (mV)"
+        PlotKind.ShakerWaveform => "Time (ms) / Wavegen drive (Vpp)"
+        PlotKind.EventRate => "Time (ms) / Event rate (Mev/s)"
+    }
+}
+
+pub fn PlotKind.legend_label(kind: PlotKind) -> str {
+    match kind {
+        PlotKind.NeedlePosition => "Needle position"
+        PlotKind.LvdtVoltage => "LVDT voltage"
+        PlotKind.PiezoContact => "Piezo contact"
+        PlotKind.ShakerWaveform => "Shaker command"
+        PlotKind.EventRate => "Event rate"
+    }
+}
+
+@derive(Eq, Copy, Show)
+pub enum PlotProvenance { Live, Synthetic, Replay, Unknown }
+
+pub fn PlotProvenance.badge(provenance: PlotProvenance) -> str {
+    match provenance {
+        PlotProvenance.Live => "Live"
+        PlotProvenance.Synthetic => "Synthetic"
+        PlotProvenance.Replay => "Replay"
+        PlotProvenance.Unknown => "Unknown"
+    }
+}
+
+@derive(Eq, Copy, Show)
+pub struct PlotContract {
+    pub kind: PlotKind
+    pub provenance: PlotProvenance
+    pub has_axes: bool
+    pub has_units: bool
+    pub has_legend: bool
+    pub has_badge: bool
+}
+
+pub fn PlotContract.required(kind: PlotKind, provenance: PlotProvenance) -> PlotContract {
+    PlotContract {
+        kind
+        provenance
+        has_axes: true
+        has_units: true
+        has_legend: true
+        has_badge: true
+    }
+}
+
+pub fn PlotContract.complete(contract: PlotContract) -> bool {
+    contract.has_axes
+        && contract.has_units
+        && contract.has_legend
+        && contract.has_badge
+        && contract.kind.axis_label().len() > 0u64
+        && contract.kind.unit_label().len() > 0u64
+        && contract.kind.legend_label().len() > 0u64
+        && contract.provenance.badge().len() > 0u64
+}
+
+pub fn plot_contract_summary() -> str {
+    let out: str = ""
+    for kind in [PlotKind.NeedlePosition, PlotKind.LvdtVoltage, PlotKind.PiezoContact, PlotKind.ShakerWaveform, PlotKind.EventRate] {
+        let contract = PlotContract.required(kind, PlotProvenance.Live)
+        out.push("${kind.slug()}|axes=${kind.axis_label()}|unit=${kind.unit_label()}|legend=${kind.legend_label()}|badge=${contract.provenance.badge()}|ok=${contract.complete()}\n")
+    }
+    out
+}
+
+pub fn control_contract_ok(label: str, focus_for: ui.Id, height_pt: f32, disabled: bool, reason: str) -> bool {
+    label.trim().len() > 0u64
+        && height_pt + 0.01 >= MIN_CONTROL_HEIGHT_PT
+        && focus_for != ui.NO_KEY
+        && (!disabled || reason.trim().len() > 0u64)
+}
+
+pub fn diagnostic_row_labeled(label: str, value: str) -> bool {
+    label.trim().len() > 0u64 && value.trim().len() > 0u64
+}
+
+pub fn sources_contain_stale_ui_copy(source: str) -> bool {
+    source.contains("Rust")
+        || source.contains("Rune")
+        || source.contains("winit")
+        || source.contains("wgpu")
+        || source.contains("naga")
+        || source.contains("accesskit")
+}
+
+pub fn source_has_numeric_after(source: str, needle: str) -> bool {
+    let parts = source.split(needle)
+    let first = true
+    for part in parts {
+        if first {
+            first = false
+            continue
+        }
+        if part.len() > 0u64 {
+            let b: u8 = part.byte(0u64)
+            if (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 45u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn source_has_hardcoded_style_literal(source: str) -> bool {
+    source_has_numeric_after(source, "rem * ") || source.contains("px(")
+}
+
+pub fn visual_contract_summary() -> str {
+    let format = clean_capture_format()
+    let dark = VisualPalette.canonical(VisualThemeMode.Dark)
+    let light = VisualPalette.canonical(VisualThemeMode.Light)
+    let title = titlebar_clearance_ok(ui.Rect.new(titlebar_inset_pt(MIN_REM), 8.0, 160.0, 20.0), MIN_REM)
+    let collisions = titlebar_clearance_ok(ui.Rect.new(12.0, 8.0, 160.0, 20.0), MIN_REM)
+    "titlebar_safe=${title}\ntitlebar_collision_rejected=${!collisions}\ncapture=${format.encoding.label()}|bits=${format.encoding.bit_depth()}|clean=${format.clean()}\ndark=${dark.contrast_summary()}\nlight=${light.contrast_summary()}\npreview_live=${preview_badge_label(PreviewSourceKind.Camera, true)}\npreview_synthetic=${preview_badge_label(PreviewSourceKind.Synthetic, true)}\n"
+}
