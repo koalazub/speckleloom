@@ -1,6 +1,100 @@
 import AppKit
 import Darwin
 import Foundation
+import Synchronization
+
+enum ProcessLiveness: Equatable, Sendable {
+    case running
+    case exited
+    case permissionDenied
+    case inspectionFailed(code: Int32)
+}
+
+enum ProcessExitPolicy {
+    static let defaultTimeoutSeconds: TimeInterval = 10.0
+
+    static func classify(killResult: Int32, errorCode: Int32) -> ProcessLiveness {
+        if killResult == 0 {
+            return .running
+        }
+        switch errorCode {
+        case ESRCH:
+            return .exited
+        case EPERM:
+            return .permissionDenied
+        default:
+            return .inspectionFailed(code: errorCode)
+        }
+    }
+
+    static func timeoutNanoseconds(
+        _ timeoutSeconds: TimeInterval
+    ) throws(ApplicationControlError) -> UInt64 {
+        guard timeoutSeconds.isFinite, timeoutSeconds > 0 else {
+            throw .invalidTimeout
+        }
+        let raw = (timeoutSeconds * 1_000_000_000.0).rounded(.up)
+        guard raw.isFinite, raw < Double(UInt64.max) else {
+            return UInt64.max
+        }
+        let nanoseconds = UInt64(raw)
+        return nanoseconds > 0 ? nanoseconds : 1
+    }
+
+    static func deadline(
+        nowNanoseconds: UInt64,
+        timeoutNanoseconds: UInt64
+    ) -> UInt64 {
+        let (deadline, overflow) = nowNanoseconds.addingReportingOverflow(timeoutNanoseconds)
+        return overflow ? UInt64.max : deadline
+    }
+}
+
+private final class ProcessExitLatch: Sendable {
+    private struct State: Sendable {
+        var completed: Set<Int>
+        var signaled: Bool
+    }
+
+    private let total: Int
+    private let semaphore = DispatchSemaphore(value: 0)
+    private let state: Mutex<State>
+
+    init(total: Int) {
+        self.total = total
+        self.state = Mutex(State(completed: [], signaled: false))
+    }
+
+    func complete(_ index: Int) {
+        let shouldSignal = state.withLock { state -> Bool in
+            guard !state.signaled else {
+                return false
+            }
+            state.completed.insert(index)
+            guard state.completed.count == total else {
+                return false
+            }
+            state.signaled = true
+            return true
+        }
+        if shouldSignal {
+            semaphore.signal()
+        }
+    }
+
+    func wait(until deadline: DispatchTime) -> Bool {
+        if state.withLock({ $0.completed.count == total }) {
+            return true
+        }
+        let result = semaphore.wait(timeout: deadline)
+        switch result {
+        case .success:
+            return true
+        case .timedOut:
+            return state.withLock({ $0.completed.count == total })
+        }
+    }
+}
 
 @MainActor
 enum ApplicationWorkspace {
@@ -16,49 +110,96 @@ enum ApplicationWorkspace {
         identifier: BundleIdentifier,
         timeoutSeconds: TimeInterval = 10.0
     ) throws(ApplicationControlError) -> Int {
+        _ = try ProcessExitPolicy.timeoutNanoseconds(timeoutSeconds)
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: identifier.value)
-        if running.isEmpty {
+        guard !running.isEmpty else {
             return 0
         }
-        for application in running {
+        let active = running.filter { !$0.isTerminated }
+        let pids = active.map(\.processIdentifier).filter { $0 > 0 }
+        for application in active {
             _ = application.terminate()
         }
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while Date() < deadline {
-            let remaining = NSRunningApplication
-                .runningApplications(withBundleIdentifier: identifier.value)
-                .filter { !$0.isTerminated }
-            if remaining.isEmpty {
-                return running.count
+        guard !pids.isEmpty else {
+            let remaining = active.filter { !$0.isTerminated }
+            guard remaining.isEmpty else {
+                throw .terminationTimedOut(identifier: identifier.value)
             }
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            return running.count
         }
-        let remaining = NSRunningApplication
-            .runningApplications(withBundleIdentifier: identifier.value)
-            .filter { !$0.isTerminated }
-        if !remaining.isEmpty {
-            throw .terminationTimedOut(identifier: identifier.value)
+        do {
+            _ = try waitForProcessExits(pids: pids, timeoutSeconds: timeoutSeconds)
+        } catch {
+            switch error {
+            case .processWaitTimedOut:
+                throw .terminationTimedOut(identifier: identifier.value)
+            default:
+                throw error
+            }
         }
         return running.count
     }
 
-    nonisolated static func waitForProcessExits(pids: [Int32]) -> Int {
-        let exited = DispatchSemaphore(value: 0)
+    nonisolated static func waitForProcessExits(
+        pids: [Int32],
+        timeoutSeconds: TimeInterval = ProcessExitPolicy.defaultTimeoutSeconds
+    ) throws(ApplicationControlError) -> Int {
+        let timeoutNanoseconds = try ProcessExitPolicy.timeoutNanoseconds(timeoutSeconds)
+        guard !pids.isEmpty else {
+            return 0
+        }
+        for pid in pids where pid <= 0 {
+            throw .invalidProcessIdentifier(pid)
+        }
+        let latch = ProcessExitLatch(total: pids.count)
+        let queue = DispatchQueue(
+            label: "dev.prophesee.application-control.process-exit",
+            qos: .userInitiated
+        )
         var sources: [DispatchSourceProcess] = []
-        for pid in pids {
-            if kill(pid, 0) == -1 && errno == ESRCH {
-                continue
-            }
-            let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit)
+        for (index, pid) in pids.enumerated() {
+            let source = DispatchSource.makeProcessSource(
+                identifier: pid_t(pid),
+                eventMask: .exit,
+                queue: queue
+            )
             source.setEventHandler {
-                exited.signal()
+                latch.complete(index)
             }
-            sources.append(source)
             source.resume()
+            sources.append(source)
+            let killResult = kill(pid, 0)
+            let errorCode = errno
+            switch ProcessExitPolicy.classify(killResult: killResult, errorCode: errorCode) {
+            case .running:
+                continue
+            case .exited:
+                latch.complete(index)
+            case .permissionDenied:
+                for candidate in sources {
+                    candidate.cancel()
+                }
+                throw .processPermissionDenied(pid: pid)
+            case .inspectionFailed(let code):
+                for candidate in sources {
+                    candidate.cancel()
+                }
+                throw .processInspectionFailed(pid: pid, code: code)
+            }
         }
-        for _ in sources {
-            exited.wait()
+        let deadlineNanoseconds = ProcessExitPolicy.deadline(
+            nowNanoseconds: DispatchTime.now().uptimeNanoseconds,
+            timeoutNanoseconds: timeoutNanoseconds
+        )
+        let completed = latch.wait(
+            until: DispatchTime(uptimeNanoseconds: deadlineNanoseconds)
+        )
+        for source in sources {
+            source.cancel()
         }
-        return pids.count
+        if completed {
+            return pids.count
+        }
+        throw .processWaitTimedOut(pids: pids)
     }
 }
