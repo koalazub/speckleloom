@@ -1,0 +1,1625 @@
+namespace prophesee_capture
+
+priv fn supervisor_tests_invalid_source(result: Result<(), RuntimeError>) -> bool {
+    match result {
+        .Ok(_) => false
+        .Err(error) => match error {
+            RuntimeError.InvalidSourceTransition { .. } => true
+            _ => false
+        }
+    }
+}
+
+priv fn supervisor_tests_invalid_preview(result: Result<(), RuntimeError>) -> bool {
+    match result {
+        .Ok(_) => false
+        .Err(error) => match error {
+            RuntimeError.InvalidPreviewTransition { .. } => true
+            _ => false
+        }
+    }
+}
+
+priv fn supervisor_tests_invalid_recording(result: Result<(), RuntimeError>) -> bool {
+    match result {
+        .Ok(_) => false
+        .Err(error) => match error {
+            RuntimeError.InvalidRecordingTransition { .. } => true
+            _ => false
+        }
+    }
+}
+
+priv fn supervisor_tests_invalid_replay(result: Result<(), RuntimeError>) -> bool {
+    match result {
+        .Ok(_) => false
+        .Err(error) => match error {
+            RuntimeError.InvalidReplayTransition { .. } => true
+            _ => false
+        }
+    }
+}
+
+priv fn supervisor_tests_invalid_spool(result: Result<(), RuntimeError>) -> bool {
+    match result {
+        .Ok(_) => false
+        .Err(error) => match error {
+            RuntimeError.InvalidSpoolTransition { .. } => true
+            _ => false
+        }
+    }
+}
+
+priv fn supervisor_tests_invalid_derived(result: Result<(), RuntimeError>) -> bool {
+    match result {
+        .Ok(_) => false
+        .Err(error) => match error {
+            RuntimeError.InvalidDerivedOutputTransition { .. } => true
+            _ => false
+        }
+    }
+}
+
+priv fn supervisor_tests_invalid_rerun(result: Result<(), RuntimeError>) -> bool {
+    match result {
+        .Ok(_) => false
+        .Err(error) => match error {
+            RuntimeError.InvalidRerunTransition { .. } => true
+            _ => false
+        }
+    }
+}
+
+priv fn supervisor_tests_is_stale(result: Result<(), RuntimeError>) -> bool {
+    match result {
+        .Ok(_) => false
+        .Err(error) => match error {
+            RuntimeError.StaleGeneration { .. } => true
+            _ => false
+        }
+    }
+}
+
+priv fn supervisor_tests_reconcile_is_stale(
+    result: Result<ReconcileAction, ReconcileError>,
+) -> bool {
+    match result {
+        .Ok(_) => false
+        .Err(error) => match error {
+            ReconcileError.StaleGeneration { .. } => true
+            _ => false
+        }
+    }
+}
+
+priv fn supervisor_tests_reconcile_is_unknown_candidate(
+    result: Result<ReconcileAction, ReconcileError>,
+) -> bool {
+    match result {
+        .Ok(_) => false
+        .Err(error) => match error {
+            ReconcileError.UnknownCandidate { .. } => true
+            _ => false
+        }
+    }
+}
+
+priv fn supervisor_tests_reconcile_is_not_ambiguous(
+    result: Result<ReconcileAction, ReconcileError>,
+) -> bool {
+    match result {
+        .Ok(_) => false
+        .Err(error) => match error {
+            ReconcileError.NotAmbiguous => true
+            _ => false
+        }
+    }
+}
+
+priv fn supervisor_tests_identity(model: HardwareModel, token: u64) -> HardwareIdentity {
+    HardwareIdentity {
+        provider: HardwareProvider.Prophesee
+        model
+        selector: HardwareSelector.SerialToken { token }
+    }
+}
+
+priv fn supervisor_tests_candidate(
+    physical_key: u64,
+    alias: NodeAlias,
+    identity: HardwareIdentity,
+    support: DeviceSupport,
+) -> DeviceCandidate {
+    DeviceCandidate {
+        physical_key
+        alias
+        identity
+        support
+    }
+}
+
+priv fn supervisor_tests_single_camera_topology() -> EnumeratedTopology {
+    let topology = EnumeratedTopology.empty()
+    topology.push(DeviceCandidate {
+        physical_key: 7u64
+        alias: NodeAlias.Callout
+        identity: supervisor_tests_identity(HardwareModel.Evk4, 77u64)
+        support: DeviceSupport.Supported
+    })
+    topology
+}
+
+test "acquisition and preview transitions are legal and transactional" {
+    let runtime = Runtime.new()
+    assert runtime.acquisition is .Closed
+    assert runtime.preview is .Stopped
+
+    let opened = runtime.open_source(Source.Synthetic, 1u64)
+    assert opened.is_ok()
+    match runtime.acquisition {
+        SourceLifecycle.Synthetic { stream_generation } => {
+            assert stream_generation == 1u64
+        }
+        _ => assert false
+    }
+
+    let before = runtime
+    let duplicate_open = runtime.open_source(Source.Camera, 2u64)
+    assert supervisor_tests_invalid_source(duplicate_open)
+    assert runtime == before
+
+    assert runtime.start_preview().is_ok()
+    assert runtime.preview is .Running
+    assert runtime.pause_preview().is_ok()
+    assert runtime.preview is .Paused
+
+    let paused = runtime
+    assert supervisor_tests_invalid_preview(runtime.pause_preview())
+    assert runtime == paused
+    assert supervisor_tests_invalid_preview(runtime.start_preview())
+    assert runtime == paused
+
+    assert runtime.resume_preview().is_ok()
+    assert runtime.preview is .Running
+    assert runtime.stop_preview().is_ok()
+    assert runtime.preview is .Stopped
+    assert supervisor_tests_invalid_preview(runtime.stop_preview())
+    assert runtime.preview is .Stopped
+
+    let camera = Runtime.new()
+    assert camera.open_source(Source.Camera, 4u64).is_ok()
+    match camera.acquisition {
+        SourceLifecycle.Camera { stream_generation, readiness } => {
+            assert stream_generation == 4u64
+            assert readiness is .Pending
+        }
+        _ => assert false
+    }
+    let pending_camera = camera
+    match camera.start_preview() {
+        .Err(error) => match error {
+            RuntimeError.CameraNotReady => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert camera == pending_camera
+    assert camera.mark_camera_ready(4u64).is_ok()
+    assert camera.start_preview().is_ok()
+    assert camera.preview is .Running
+    let stale_ready = camera.mark_camera_ready(3u64)
+    assert supervisor_tests_is_stale(stale_ready)
+    assert camera.mark_camera_ready(4u64).is_ok()
+
+    assert camera.fail_preview(PreviewFault.Frame).is_ok()
+    match camera.preview {
+        PreviewLifecycle.Failed { failure } => assert failure is .Frame
+        _ => assert false
+    }
+    let failed_preview = camera
+    assert supervisor_tests_invalid_preview(camera.retry_preview())
+    assert camera == failed_preview
+    assert camera.reset_preview().is_ok()
+    assert camera.preview is .Stopped
+    assert camera.start_preview().is_ok()
+    assert camera.preview is .Running
+
+    assert camera.close_source().is_ok()
+    assert camera.acquisition is .Closed
+    assert camera.preview is .Stopped
+    match camera.start_preview() {
+        .Err(error) => match error {
+            RuntimeError.SourceClosed => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "recording lifecycle enforces legality, contexts, and stale generations" {
+    let runtime = Runtime.new()
+    assert runtime.open_source(Source.Synthetic, 1u64).is_ok()
+
+    let declaration = RecordingDeclaration {
+        intent: RecordingLockIntent.ResearchDeclared
+        loading: RecordingLoading.Pressure
+        calibration: RecordingCalibration.Uncalibrated
+    }
+    assert runtime.update_recording_declaration(declaration).is_ok()
+    match runtime.recording {
+        RecordingLifecycle.Idle { declaration: current } => {
+            assert current == declaration
+        }
+        _ => assert false
+    }
+
+    assert runtime.start_recording(declaration, 1u64).is_ok()
+    match runtime.recording {
+        RecordingLifecycle.Starting { generation, declaration: current } => {
+            assert generation == 1u64
+            assert current == declaration
+        }
+        _ => assert false
+    }
+    let starting = runtime
+    assert supervisor_tests_invalid_recording(runtime.stop_recording())
+    assert runtime == starting
+    assert supervisor_tests_invalid_recording(
+        runtime.update_recording_declaration(RecordingDeclaration {})
+    )
+    assert runtime == starting
+    let stale_confirm = runtime.confirm_recording_started(2u64)
+    assert supervisor_tests_is_stale(stale_confirm)
+    assert runtime == starting
+    assert runtime.confirm_recording_started(1u64).is_ok()
+    match runtime.recording {
+        RecordingLifecycle.Recording { generation, .. } => assert generation == 1u64
+        _ => assert false
+    }
+    let recording = runtime
+    assert supervisor_tests_invalid_recording(runtime.confirm_recording_started(1u64))
+    assert runtime == recording
+    assert runtime.stop_recording().is_ok()
+    assert runtime.recording is .Flushing { .. }
+    let flushing = runtime
+    assert supervisor_tests_invalid_recording(runtime.stop_recording())
+    assert runtime == flushing
+    assert supervisor_tests_is_stale(runtime.complete_recording(9u64))
+    assert runtime == flushing
+    assert runtime.complete_recording(1u64).is_ok()
+    match runtime.recording {
+        RecordingLifecycle.Completed { declaration: current, generation } => {
+            assert current == declaration
+            assert generation == 1u64
+        }
+        _ => assert false
+    }
+
+    let completed = runtime
+    assert supervisor_tests_is_stale(runtime.start_recording(declaration, 1u64))
+    assert runtime == completed
+    assert runtime.reset_recording().is_ok()
+    assert runtime.recording is .Idle { .. }
+
+    assert runtime.start_recording(declaration, 2u64).is_ok()
+    assert runtime.confirm_recording_started(2u64).is_ok()
+    assert runtime.fail_recording(2u64, RecordingFault.Storage).is_ok()
+    match runtime.recording {
+        RecordingLifecycle.Failed { generation, stage, fault, declaration: current } => {
+            assert generation == 2u64
+            assert stage is .Recording
+            assert fault is .Storage
+            assert current == declaration
+        }
+        _ => assert false
+    }
+    let failed = runtime
+    match runtime.start_recording(declaration, 3u64) {
+        .Err(error) => match error {
+            RuntimeError.RecordingNotRetryable => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert runtime == failed
+    assert runtime.reset_recording().is_ok()
+    match runtime.recording {
+        RecordingLifecycle.Idle { declaration: current } => assert current == declaration
+        _ => assert false
+    }
+    assert runtime.start_recording(declaration, 3u64).is_ok()
+    assert runtime.confirm_recording_started(3u64).is_ok()
+    assert runtime.start_recording(declaration, 3u64).is_ok()
+    assert runtime.confirm_recording_started(3u64).is_ok()
+    assert runtime.fail_recording(3u64, RecordingFault.WorkerExited).is_ok()
+    assert runtime.recording is .Failed { .. }
+    assert runtime.start_recording(declaration, 5u64).is_ok()
+    assert runtime.confirm_recording_started(5u64).is_ok()
+    assert runtime.recording is .Recording { .. }
+    assert runtime.fail_recording(5u64, RecordingFault.SubmitFailed).is_ok()
+    assert runtime.start_recording(declaration, 6u64).is_err()
+}
+
+test "recording preparation stages advance and timeout fences the attempt" {
+    let runtime = Runtime.new()
+    assert runtime.open_source(Source.Synthetic, 1u64).is_ok()
+    let plan = CapturePreparationPlan {
+        calibrate_hot_pixels: true
+        darken_displays: true
+        arm_bench: true
+    }
+    assert runtime
+        .prepare_recording(RecordingDeclaration {}, 1u64, plan, 100u64)
+        .is_ok()
+    match runtime.recording {
+        RecordingLifecycle.Preparing { generation, stage, deadline_ms, .. } => {
+            assert generation == 1u64
+            assert stage is .CalibrateHotPixels
+            assert deadline_ms == 100u64 + CALIBRATION_PREPARATION_TIMEOUT_MS
+        }
+        _ => assert false
+    }
+    assert runtime.advance_preparation(200u64).is_ok()
+    match runtime.recording {
+        RecordingLifecycle.Preparing { stage, deadline_ms, .. } => {
+            assert stage is .DarkenDisplays
+            assert deadline_ms == 200u64 + DISPLAY_DARKEN_TIMEOUT_MS
+        }
+        _ => assert false
+    }
+    assert runtime.advance_preparation(300u64).is_ok()
+    match runtime.recording {
+        RecordingLifecycle.Preparing { stage, deadline_ms, .. } => {
+            assert stage is .ArmBench
+            assert deadline_ms == 300u64 + BENCH_ARM_TIMEOUT_MS
+        }
+        _ => assert false
+    }
+    assert runtime.advance_preparation(400u64).is_ok()
+    assert runtime.recording is .Starting { .. }
+    assert runtime.confirm_recording_started(1u64).is_ok()
+    assert runtime.recording is .Recording { .. }
+
+    let timeout_runtime = Runtime.new()
+    assert timeout_runtime.open_source(Source.Synthetic, 1u64).is_ok()
+    let darken = CapturePreparationPlan { darken_displays: true }
+    assert timeout_runtime
+        .prepare_recording(RecordingDeclaration {}, 1u64, darken, 500u64)
+        .is_ok()
+    let preparing = timeout_runtime
+    match timeout_runtime.expire_preparation(600u64) {
+        .Err(error) => match error {
+            RuntimeError.RecordingDeadlineNotReached { deadline_ms, now_ms } => {
+                assert deadline_ms == 500u64 + DISPLAY_DARKEN_TIMEOUT_MS
+                assert now_ms == 600u64
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert timeout_runtime == preparing
+    assert timeout_runtime
+        .advance_preparation(500u64 + DISPLAY_DARKEN_TIMEOUT_MS)
+        .is_ok()
+    match timeout_runtime.recording {
+        RecordingLifecycle.Failed { stage, fault, generation, .. } => {
+            assert stage is .Preparing
+            assert fault is .PreparationTimedOut
+            assert generation == 1u64
+        }
+        _ => assert false
+    }
+    assert timeout_runtime.reset_recording().is_ok()
+    assert timeout_runtime
+        .prepare_recording(RecordingDeclaration {}, 2u64, darken, 1_000u64)
+        .is_ok()
+    assert timeout_runtime.cancel_preparation().is_ok()
+    assert timeout_runtime.recording is .Idle { .. }
+    assert timeout_runtime
+        .prepare_recording(RecordingDeclaration {}, 3u64, CapturePreparationPlan {}, 2_000u64)
+        .is_ok()
+    assert timeout_runtime.recording is .Starting { .. }
+}
+
+test "recording and preview pause and resume are independent on one open stream" {
+    let runtime = Runtime.new()
+    assert runtime.open_source(Source.Synthetic, 1u64).is_ok()
+    assert runtime.start_preview().is_ok()
+    assert runtime.start_recording(RecordingDeclaration {}, 1u64).is_ok()
+    assert runtime.confirm_recording_started(1u64).is_ok()
+    assert runtime.recording is .Recording { .. }
+    assert runtime.pause_preview().is_ok()
+    assert runtime.preview is .Paused
+    assert runtime.recording is .Recording { .. }
+    assert runtime.resume_preview().is_ok()
+    assert runtime.preview is .Running
+    assert runtime.stop_recording().is_ok()
+    assert runtime.preview is .Running
+    assert runtime.complete_recording(1u64).is_ok()
+    assert runtime.preview is .Running
+
+    assert runtime.start_recording(RecordingDeclaration {}, 2u64).is_ok()
+    assert runtime.confirm_recording_started(2u64).is_ok()
+    assert runtime.fail_preview(PreviewFault.Frame).is_ok()
+    assert runtime.preview is .Failed { .. }
+    assert runtime.recording is .Recording { .. }
+    assert runtime.stop_recording().is_ok()
+    assert runtime.complete_recording(2u64).is_ok()
+    match runtime.recording {
+        RecordingLifecycle.Completed { generation, .. } => assert generation == 2u64
+        _ => assert false
+    }
+
+    let replay_runtime = Runtime.new()
+    assert replay_runtime.load_replay(1u64).is_ok()
+    assert replay_runtime.replay_ready(1u64).is_ok()
+    assert replay_runtime.open_source(Source.Replay, 1u64).is_ok()
+    let before = replay_runtime
+    match replay_runtime.start_recording(RecordingDeclaration {}, 1u64) {
+        .Err(error) => match error {
+            RuntimeError.RecordingUnavailableForSource { source } => {
+                assert source is .Replay
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert replay_runtime == before
+}
+
+test "raw spool, derived output, and rerun fail independently from recording and preview" {
+    let runtime = Runtime.new()
+    assert runtime.open_source(Source.Synthetic, 1u64).is_ok()
+    assert runtime.start_preview().is_ok()
+    assert runtime.start_spool(1u64).is_ok()
+    assert runtime.start_recording(RecordingDeclaration {}, 1u64).is_ok()
+    assert runtime.confirm_recording_started(1u64).is_ok()
+    assert runtime.start_derived_output(1u64).is_ok()
+    assert runtime.begin_derived_writing(1u64).is_ok()
+    assert runtime.enable_rerun(1u64).is_ok()
+    assert runtime.rerun_connected(1u64).is_ok()
+
+    assert runtime.fail_derived_output(1u64, DerivedFault.OutputWrite).is_ok()
+    match runtime.derived_output {
+        DerivedOutputLifecycle.Failed { fault, generation } => {
+            assert fault is .OutputWrite
+            assert generation == 1u64
+        }
+        _ => assert false
+    }
+    assert runtime.recording is .Recording { .. }
+    assert runtime.preview is .Running
+    assert runtime.raw_spool is .Spooling { .. }
+    assert runtime.rerun is .Connected { .. }
+
+    assert runtime.fail_rerun(1u64, DerivedFault.RerunDisconnected).is_ok()
+    assert runtime.rerun is .Failed { .. }
+    assert runtime.recording is .Recording { .. }
+    assert runtime.preview is .Running
+    assert runtime.raw_spool is .Spooling { .. }
+
+    assert runtime.fail_recording(1u64, RecordingFault.Storage).is_ok()
+    assert runtime.recording is .Failed { .. }
+    assert runtime.preview is .Running
+    assert runtime.raw_spool is .Spooling { .. }
+    assert runtime.complete_spool(1u64).is_ok()
+    assert runtime.raw_spool is .Completed { .. }
+    assert runtime.complete_spool(2u64).is_err()
+
+    assert runtime.disable_rerun().is_ok()
+    assert runtime.rerun is .Disabled
+    assert runtime.start_derived_output(2u64).is_ok()
+    assert runtime.begin_derived_writing(2u64).is_ok()
+    assert runtime.begin_derived_finalizing(2u64).is_ok()
+    assert runtime.complete_derived_output(2u64).is_ok()
+    assert runtime.derived_output is .Completed { .. }
+
+    let closing = Runtime.new()
+    assert closing.open_source(Source.Synthetic, 1u64).is_ok()
+    assert closing.start_spool(1u64).is_ok()
+    let spooling = closing
+    match closing.close_source() {
+        .Err(error) => match error {
+            RuntimeError.SourceClosingBlockedBySpool => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert closing == spooling
+    assert closing.complete_spool(1u64).is_ok()
+    assert closing.close_source().is_ok()
+    assert closing.acquisition is .Closed
+
+    let recording_close = Runtime.new()
+    assert recording_close.open_source(Source.Synthetic, 1u64).is_ok()
+    assert recording_close.start_recording(RecordingDeclaration {}, 1u64).is_ok()
+    let active = recording_close
+    match recording_close.close_source() {
+        .Err(error) => match error {
+            RuntimeError.SourceClosingBlockedByRecording => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert recording_close == active
+    assert supervisor_tests_invalid_spool(
+        recording_close.complete_spool(1u64)
+    )
+    assert supervisor_tests_invalid_derived(
+        recording_close.complete_derived_output(1u64)
+    )
+    assert supervisor_tests_invalid_rerun(recording_close.rerun_connected(1u64))
+}
+
+test "source failure latches channels without disabling independent derived state" {
+    let runtime = Runtime.new()
+    assert runtime.open_source(Source.Synthetic, 1u64).is_ok()
+    assert runtime.start_preview().is_ok()
+    assert runtime.start_spool(1u64).is_ok()
+    assert runtime.start_recording(RecordingDeclaration {}, 1u64).is_ok()
+    assert runtime.confirm_recording_started(1u64).is_ok()
+    assert runtime.enable_rerun(1u64).is_ok()
+    assert runtime.rerun_connected(1u64).is_ok()
+    assert runtime.start_derived_output(1u64).is_ok()
+    assert runtime.begin_derived_writing(1u64).is_ok()
+
+    assert runtime.fail_source(SourceFault.CameraCommunication).is_ok()
+    match runtime.acquisition {
+        SourceLifecycle.Failed { source, failure, stream_generation } => {
+            assert source is .Synthetic
+            assert failure is .CameraCommunication
+            assert stream_generation == 1u64
+        }
+        _ => assert false
+    }
+    match runtime.preview {
+        PreviewLifecycle.Failed { failure } => assert failure is .SourceLost
+        _ => assert false
+    }
+    match runtime.recording {
+        RecordingLifecycle.Failed { stage, fault, generation, .. } => {
+            assert stage is .Recording
+            assert fault is .AcquisitionLost
+            assert generation == 1u64
+        }
+        _ => assert false
+    }
+    match runtime.raw_spool {
+        RawSpoolLifecycle.Failed { fault, generation } => {
+            assert fault is .AcquisitionLost
+            assert generation == 1u64
+        }
+        _ => assert false
+    }
+    assert runtime.rerun is .Connected { .. }
+    assert runtime.derived_output is .Writing { .. }
+
+    let failed = runtime
+    assert runtime.fail_source(SourceFault.Protocol).is_err()
+    assert runtime == failed
+    assert runtime.close_source().is_ok()
+    assert runtime.acquisition is .Closed
+    assert runtime.preview is .Stopped
+    assert runtime.open_source(Source.Synthetic, 2u64).is_ok()
+    match runtime.acquisition {
+        SourceLifecycle.Synthetic { stream_generation } => assert stream_generation == 2u64
+        _ => assert false
+    }
+}
+
+test "replay transport and selection states remain typed and transactional" {
+    let runtime = Runtime.new()
+    assert runtime.replay is .Unloaded
+    assert runtime.replay_selection is .Empty
+
+    assert runtime.load_replay(1u64).is_ok()
+    assert runtime.replay is .Loading { generation: 1u64 }
+    assert runtime.replay_selection is .Empty
+    let loading = runtime
+    match runtime.play_replay() {
+        .Err(error) => match error {
+            RuntimeError.InvalidReplayTransition { .. } => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert runtime == loading
+    assert supervisor_tests_is_stale(runtime.replay_ready(2u64))
+    assert runtime == loading
+    assert runtime.replay_ready(1u64).is_ok()
+    assert runtime.replay is .Ready { generation: 1u64 }
+    match runtime.replay_selection {
+        ReplaySelection.Loaded { generation, looping, range } => {
+            assert generation == 1u64
+            assert looping is .Off
+            assert range is .None
+        }
+        _ => assert false
+    }
+
+    assert runtime.set_replay_range(10u64, 20u64).is_ok()
+    match runtime.replay_selection {
+        ReplaySelection.Loaded { range, .. } => match range {
+            ReplayRangeSelection.Selected { range: selected } => {
+                assert selected.start_sensor_time_us == 10u64
+                assert selected.end_sensor_time_us_exclusive == 20u64
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    let selected = runtime
+    match runtime.set_replay_range(20u64, 20u64) {
+        .Err(error) => match error {
+            RuntimeError.InvalidReplayRange => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert runtime == selected
+    assert runtime.set_replay_looping(ReplayLoop.On).is_ok()
+    match runtime.replay_selection {
+        ReplaySelection.Loaded { looping, .. } => assert looping is .On
+        _ => assert false
+    }
+
+    assert runtime.play_replay().is_ok()
+    assert runtime.replay is .Playing { generation: 1u64 }
+    assert supervisor_tests_invalid_replay(runtime.play_replay())
+    assert runtime.pause_replay().is_ok()
+    assert runtime.replay is .Paused { generation: 1u64 }
+    assert runtime.play_replay().is_ok()
+
+    assert runtime.begin_replay_seek(15u64).is_ok()
+    match runtime.replay {
+        ReplayTransportLifecycle.Seeking { resume_to, target_sensor_time_us, generation } => {
+            assert resume_to is .Playing
+            assert target_sensor_time_us == 15u64
+            assert generation == 1u64
+        }
+        _ => assert false
+    }
+    let seeking = runtime
+    match runtime.begin_replay_seek(16u64) {
+        .Err(error) => match error {
+            RuntimeError.InvalidReplayTransition { .. } => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert runtime == seeking
+    assert runtime.set_replay_range(10u64, 20u64).is_ok()
+    assert runtime.complete_replay_seek().is_ok()
+    assert runtime.replay is .Playing { generation: 1u64 }
+    let outside = runtime
+    match runtime.begin_replay_seek(25u64) {
+        .Err(error) => match error {
+            RuntimeError.ReplayTargetOutsideSelection => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert runtime == outside
+    assert runtime.pause_replay().is_ok()
+    assert runtime.begin_replay_seek(10u64).is_ok()
+    assert runtime.complete_replay_seek().is_ok()
+    assert runtime.replay is .Paused { generation: 1u64 }
+    assert runtime.clear_replay_range().is_ok()
+    match runtime.replay_selection {
+        ReplaySelection.Loaded { range, .. } => assert range is .None
+        _ => assert false
+    }
+
+    assert runtime.fail_replay(1u64, ReplayFault.Decode).is_ok()
+    match runtime.replay {
+        ReplayTransportLifecycle.Failed { generation, fault } => {
+            assert generation == 1u64
+            assert fault is .Decode
+        }
+        _ => assert false
+    }
+    assert runtime.replay_selection is .Empty
+    assert runtime.unload_replay().is_ok()
+    assert runtime.replay is .Unloaded
+    assert supervisor_tests_invalid_replay(runtime.unload_replay())
+    assert supervisor_tests_invalid_replay(runtime.set_replay_looping(ReplayLoop.On))
+
+    assert runtime.load_replay(2u64).is_ok()
+    assert runtime.replay_ready(2u64).is_ok()
+    assert runtime.play_replay().is_ok()
+    assert runtime.unload_replay().is_ok()
+    assert runtime.replay is .Unloaded
+    let unloaded = runtime
+    match runtime.complete_replay_seek() {
+        .Err(error) => match error {
+            RuntimeError.InvalidReplayTransition { .. } => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert runtime == unloaded
+}
+
+test "hardware requirements derive one plan with optional peripherals as status" {
+    let enabled = HardwareRequirements {
+        auto_connect_camera: true
+        calibrate_hot_pixels: true
+        darken_displays: true
+        bench_enabled: true
+        bench_targets: BenchTargets.Both
+    }
+    assert enabled.camera_required()
+    assert enabled.wavegen_required()
+    assert enabled.scope_required()
+    assert enabled.arm_bench_required()
+    assert enabled.recording_preparation_enabled()
+    let domains = enabled.required_domains()
+    assert domains.len() == 4u64
+    assert domains.contains(HardwareDomain.Camera)
+    assert domains.contains(HardwareDomain.Display)
+    assert domains.contains(HardwareDomain.WaveformGenerator)
+    assert domains.contains(HardwareDomain.Oscilloscope)
+    assert !domains.contains(HardwareDomain.Piezo)
+    assert !enabled.required_for(HardwareDomain.Piezo)
+    let plan = enabled.preparation_plan()
+    assert plan.calibrate_hot_pixels
+    assert plan.darken_displays
+    assert plan.arm_bench
+    assert plan.requires_progress()
+    match plan.first_step() {
+        .Some(step) => assert step is .CalibrateHotPixels,
+        .None => assert false
+    }
+    match plan.next_step(CapturePreparationStep.CalibrateHotPixels) {
+        .Some(step) => assert step is .DarkenDisplays,
+        .None => assert false
+    }
+    match plan.next_step(CapturePreparationStep.DarkenDisplays) {
+        .Some(step) => assert step is .ArmBench,
+        .None => assert false
+    }
+    assert plan.next_step(CapturePreparationStep.ArmBench) is .None
+
+    let darken_only = HardwareRequirements { darken_displays: true }
+    assert darken_only.recording_preparation_enabled()
+    assert !darken_only.camera_required()
+    let darken_plan = darken_only.preparation_plan()
+    assert !darken_plan.calibrate_hot_pixels
+    assert darken_plan.darken_displays
+    assert !darken_plan.arm_bench
+    assert darken_only.display_darkening() is .Required
+    assert HardwareRequirements {}.display_darkening() is .Unknown
+
+    let disabled = HardwareRequirements { auto_connect_camera: true }
+    assert disabled.required_domains().len() == 1u64
+    assert !disabled.recording_preparation_enabled()
+    assert !disabled.arm_bench_required()
+
+    let observation = HardwareObservation {
+        camera: HardwarePresence.Available
+        piezo: HardwarePresence.Absent
+        oscilloscope: HardwarePresence.Absent
+        waveform_generator: HardwarePresence.Unknown
+        display: HardwarePresence.Absent
+    }
+    let optional_plan = reconcile(disabled, observation, 3u64)
+    assert optional_plan.generation == 3u64
+    assert optional_plan.recording_ready()
+    assert optional_plan.blocking is .None
+    match optional_plan.status(HardwareDomain.Piezo) {
+        .Some(status) => {
+            assert !status.required
+            assert status.disposition is .OptionalStatus
+        }
+        .None => assert false
+    }
+    assert optional_plan.has_command(
+        HardwareReconcileCommand.MarkOptionalUnavailable(HardwareDomain.Piezo)
+    )
+    assert !optional_plan.has_command(HardwareReconcileCommand.ConnectCamera)
+    assert optional_plan.require_domain(HardwareDomain.Piezo).is_ok()
+}
+
+test "hardware reconciliation fails closed on missing required devices" {
+    let requirements = HardwareRequirements {
+        auto_connect_camera: true
+        calibrate_hot_pixels: true
+    }
+    let absent = HardwareObservation { camera: HardwarePresence.Absent }
+    let plan = reconcile(requirements, absent, 1u64)
+    assert !plan.recording_ready()
+    match plan.blocking_reason() {
+        .Some(reason) => {
+            assert reason is .Missing(.Camera)
+            match reason.recovery_command() {
+                .Some(command) => assert command is .ConnectCamera
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    assert plan.has_command(HardwareReconcileCommand.ConnectCamera)
+    assert !plan.has_command(HardwareReconcileCommand.StartHotPixelCalibration)
+    match plan.require_domain(HardwareDomain.Camera) {
+        .Err(reason) => assert reason is .Missing(.Camera)
+        .Ok(_) => assert false
+    }
+
+    let ambiguous = HardwareObservation { camera: HardwarePresence.Ambiguous }
+    let ambiguous_plan = reconcile(requirements, ambiguous, 2u64)
+    match ambiguous_plan.blocking_reason() {
+        .Some(reason) => assert reason is .Ambiguous(.Camera)
+        .None => assert false
+    }
+    assert ambiguous_plan.has_command(HardwareReconcileCommand.ResolveCameraAmbiguity)
+
+    let unknown = HardwareObservation { camera: HardwarePresence.Unknown }
+    let unknown_plan = reconcile(requirements, unknown, 3u64)
+    match unknown_plan.blocking_reason() {
+        .Some(reason) => assert reason is .Unknown(.Camera)
+        .None => assert false
+    }
+    assert unknown_plan.has_command(HardwareReconcileCommand.QueryCameraIdentity)
+
+    let all_available = HardwareObservation {
+        camera: HardwarePresence.Available
+        piezo: HardwarePresence.Available
+        oscilloscope: HardwarePresence.Available
+        waveform_generator: HardwarePresence.Available
+        display: HardwarePresence.Available
+    }
+    let full = HardwareRequirements {
+        auto_connect_camera: true
+        calibrate_hot_pixels: true
+        darken_displays: true
+        bench_enabled: true
+        bench_targets: BenchTargets.Both
+    }
+    let full_plan = reconcile(full, all_available, 4u64)
+    assert full_plan.recording_ready()
+    assert full_plan.commands.len() == 4u64
+    assert full_plan.statuses.len() == 5u64
+    match full_plan.commands.get_view(0) {
+        .Some(command) => assert command is .StartHotPixelCalibration
+        .None => assert false
+    }
+    match full_plan.commands.get_view(1) {
+        .Some(command) => assert command is .DarkenDisplays
+        .None => assert false
+    }
+    assert full_plan.has_command(HardwareReconcileCommand.ConfigureWavegen)
+    assert full_plan.has_command(HardwareReconcileCommand.ConfigureScope)
+    assert full_plan.preparation.calibrate_hot_pixels
+    assert full_plan.preparation.darken_displays
+    assert full_plan.preparation.arm_bench
+
+    let display_missing = HardwareObservation {
+        camera: HardwarePresence.Available
+        display: HardwarePresence.Absent
+    }
+    let display_plan = reconcile(
+        HardwareRequirements {
+            auto_connect_camera: true
+            darken_displays: true
+            bench_enabled: true
+            bench_targets: BenchTargets.WavegenOnly
+        },
+        display_missing,
+        5u64,
+    )
+    match display_plan.blocking_reason() {
+        .Some(reason) => assert reason is .Missing(.Display)
+        .None => assert false
+    }
+    match display_plan.status(HardwareDomain.WaveformGenerator) {
+        .Some(status) => assert status.disposition is .Blocked(.Missing(.WaveformGenerator)),
+        .None => assert false
+    }
+}
+
+test "reconciler coalesces topology bursts, cancels stale probes, and retries transient failures" {
+    let reconciler = Reconciler.new(HardwareDomain.Camera)
+    let startup = reconciler.trigger(ReconcileTrigger.Startup, 0u64)
+    match startup {
+        ReconcileAction.Enumerate { generation, .. } => assert generation == 1u64
+        _ => assert false
+    }
+    match reconciler.pending_generation() {
+        .Some(generation) => assert generation == 1u64,
+        .None => assert false
+    }
+    let attach = reconciler.trigger(ReconcileTrigger.HotplugAttach, 10u64)
+    match attach {
+        ReconcileAction.Coalesced { generation, topology_revision, .. } => {
+            assert generation == 1u64
+            assert topology_revision == 1u64
+        }
+        _ => assert false
+    }
+    assert reconciler.pending_generation() is .Some(1u64)
+    let detach = reconciler.trigger(ReconcileTrigger.HotplugDetach, 11u64)
+    match detach {
+        ReconcileAction.Coalesced { generation, topology_revision, .. } => {
+            assert generation == 1u64
+            assert topology_revision == 2u64
+        }
+        _ => assert false
+    }
+
+    let stale_topology = supervisor_tests_single_camera_topology()
+    let restarted = reconciler.complete_enumeration(1u64, stale_topology)
+    match restarted {
+        ReconcileAction.Enumerate { generation, .. } => assert generation == 2u64
+        _ => assert false
+    }
+    assert reconciler.pending_generation() is .Some(2u64)
+    let late_stale = reconciler.complete_enumeration(
+        1u64,
+        EnumeratedTopology.empty(),
+    )
+    match late_stale {
+        ReconcileAction.StaleProbeRejected { received_generation, .. } => {
+            assert received_generation == 1u64
+        }
+        _ => assert false
+    }
+
+    let opened = reconciler.complete_enumeration(2u64, supervisor_tests_single_camera_topology())
+    let identity = match opened {
+        ReconcileAction.Open { generation, identity, attempt, .. } => {
+            assert generation == 2u64
+            assert attempt == 1u32
+            identity
+        }
+        _ => {
+            assert false
+            supervisor_tests_identity(HardwareModel.Evk4, 0u64)
+        }
+    }
+    assert reconciler.pending_generation() is .Some(2u64)
+    let stale_open = reconciler.complete_open(
+        1u64,
+        OpenOutcome.Succeeded { identity },
+        50u64,
+    )
+    match stale_open {
+        ReconcileAction.StaleProbeRejected { received_generation, .. } => {
+            assert received_generation == 1u64
+        }
+        _ => assert false
+    }
+
+    let retry = reconciler.complete_open(
+        2u64,
+        OpenOutcome.Failed { identity, class: HardwareFailureClass.Busy },
+        100u64,
+    )
+    match retry {
+        ReconcileAction.RetryScheduled { generation, attempt, class, deadline, .. } => {
+            assert generation == 2u64
+            assert attempt == 2u32
+            assert class is .Busy
+            match deadline {
+                DeadlineClass.Retry { retry_deadline_ms } => {
+                    assert retry_deadline_ms == 200u64
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    match reconciler.connection {
+        DeviceConnection.RetryWait {
+            generation
+            attempt
+            retry_deadline_ms
+            ..
+        } => {
+            assert generation == 2u64
+            assert attempt == 2u32
+            assert retry_deadline_ms == 200u64
+        }
+        _ => assert false
+    }
+    assert reconciler.connection.health() is .RetryableFault
+    let noop = reconciler.trigger(ReconcileTrigger.RetryDeadline, 150u64)
+    assert noop is .Noop
+    let retry_due = reconciler.trigger(ReconcileTrigger.RetryDeadline, 200u64)
+    match retry_due {
+        ReconcileAction.Enumerate { generation, .. } => assert generation == 3u64
+        _ => assert false
+    }
+    let retried_open = reconciler.complete_enumeration(3u64, supervisor_tests_single_camera_topology())
+    match retried_open {
+        ReconcileAction.Open { generation, attempt, .. } => {
+            assert generation == 3u64
+            assert attempt == 1u32
+        }
+        _ => assert false,
+    }
+    let second_retry = reconciler.complete_open(
+        3u64,
+        OpenOutcome.Failed { identity, class: HardwareFailureClass.Transient },
+        300u64,
+    )
+    match second_retry {
+        ReconcileAction.RetryScheduled { attempt, deadline, .. } => {
+            assert attempt == 2u32
+            match deadline {
+                DeadlineClass.Retry { retry_deadline_ms } => {
+                    assert retry_deadline_ms == 500u64
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let manual = reconciler.trigger(ReconcileTrigger.ManualReconnectAll, 400u64)
+    match manual {
+        ReconcileAction.Enumerate { generation, .. } => assert generation == 4u64
+        _ => assert false
+    }
+    assert reconciler.retry_backoff_ms == RETRY_BASE_MS
+    let revalidated = reconciler.complete_enumeration(4u64, supervisor_tests_single_camera_topology())
+    match revalidated {
+        ReconcileAction.Open { generation, attempt, deadline, .. } => {
+            assert generation == 4u64
+            assert attempt == 1u32
+            match deadline {
+                DeadlineClass.OpenProbe { timeout_ms } => {
+                    assert timeout_ms == OPEN_PROBE_TIMEOUT_MS
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    let reset_retry = reconciler.complete_open(
+        4u64,
+        OpenOutcome.Failed { identity, class: HardwareFailureClass.Communication },
+        500u64,
+    )
+    match reset_retry {
+        ReconcileAction.RetryScheduled { deadline, .. } => match deadline {
+            DeadlineClass.Retry { retry_deadline_ms } => {
+                assert retry_deadline_ms == 600u64
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+
+    let hotplug = reconciler.trigger(ReconcileTrigger.HotplugAttach, 700u64)
+    match hotplug {
+        ReconcileAction.Enumerate { generation, .. } => assert generation == 5u64
+        _ => assert false
+    }
+    let permanent = reconciler.complete_enumeration(5u64, supervisor_tests_single_camera_topology())
+    match permanent {
+        ReconcileAction.Open { generation, .. } => assert generation == 5u64
+        _ => assert false
+    }
+    let closed = reconciler.complete_open(
+        5u64,
+        OpenOutcome.Failed { identity, class: HardwareFailureClass.Permission },
+        800u64,
+    )
+    match closed {
+        ReconcileAction.FailClosed { generation, class, attempt } => {
+            assert generation == 5u64
+            assert class is .Permission
+            assert attempt == 1u32
+        }
+        _ => assert false
+    }
+    assert reconciler.connection.health() is .Fault
+    let manual_after_fault = reconciler.trigger(ReconcileTrigger.ManualReconnectAll, 900u64)
+    match manual_after_fault {
+        ReconcileAction.Enumerate { generation, .. } => assert generation == 6u64
+        _ => assert false
+    }
+
+    let opened_ready = reconciler.complete_enumeration(6u64, supervisor_tests_single_camera_topology())
+    match opened_ready {
+        ReconcileAction.Open { generation, .. } => assert generation == 6u64
+        _ => assert false
+    }
+    let ready = reconciler.complete_open(
+        6u64,
+        OpenOutcome.Succeeded { identity },
+        1_000u64,
+    )
+    assert ready is .Noop
+    assert reconciler.connection.is_ready()
+    assert reconciler.connection.health() is .Ready
+    let revalidate = reconciler.trigger(ReconcileTrigger.HotplugDetach, 1_100u64)
+    match revalidate {
+        ReconcileAction.Revalidate { generation, previous, .. } => {
+            assert generation == 7u64
+            assert previous == identity
+        }
+        _ => assert false
+    }
+    assert !reconciler.connection.is_ready()
+    assert reconciler.connection.health() is .Discovering
+
+    reconciler.set_enabled(false)
+    assert reconciler.connection is .Disabled
+    assert reconciler.trigger(ReconcileTrigger.Startup, 1_200u64) is .Noop
+    reconciler.set_enabled(true)
+    assert reconciler.connection is .Unknown
+}
+
+test "reconciler collapses node aliases and refuses to guess ambiguous cameras" {
+    let topology = EnumeratedTopology.empty()
+    topology.push(DeviceCandidate {
+        physical_key: 9u64
+        alias: NodeAlias.Tty
+        identity: supervisor_tests_identity(HardwareModel.Evk4, 91u64)
+        support: DeviceSupport.Supported
+    })
+    topology.push(DeviceCandidate {
+        physical_key: 9u64
+        alias: NodeAlias.Callout
+        identity: supervisor_tests_identity(HardwareModel.Evk4, 91u64)
+        support: DeviceSupport.Supported
+    })
+    topology.push(DeviceCandidate {
+        physical_key: 10u64
+        alias: NodeAlias.Other
+        identity: supervisor_tests_identity(HardwareModel.Evk4, 92u64)
+        support: DeviceSupport.Supported
+    })
+    let single = Reconciler.new(HardwareDomain.Camera)
+    assert single.trigger(ReconcileTrigger.Startup, 0u64) is .Enumerate {
+        generation: 1u64
+        deadline: DeadlineClass.Enumeration { timeout_ms: ENUMERATION_TIMEOUT_MS }
+    }
+    let ambiguous = single.complete_enumeration(1u64, topology)
+    match ambiguous {
+        ReconcileAction.ResolveAmbiguity { generation, candidate_count } => {
+            assert generation == 1u64
+            assert candidate_count == 2u64
+        }
+        _ => assert false
+    }
+    assert single.connection.health() is .Discovering
+    match single.connection {
+        DeviceConnection.Ambiguous { generation, candidate_count } => {
+            assert generation == 1u64
+            assert candidate_count == 2u64
+        }
+        _ => assert false
+    }
+    assert single.candidates.len() == 2u64
+    let first = supervisor_tests_identity(HardwareModel.Evk4, 91u64)
+    let unknown = supervisor_tests_identity(HardwareModel.Evk4, 999u64)
+    assert supervisor_tests_reconcile_is_stale(single.resolve_ambiguity(2u64, first))
+    assert supervisor_tests_reconcile_is_unknown_candidate(
+        single.resolve_ambiguity(1u64, unknown)
+    )
+    let resolved = single.resolve_ambiguity(1u64, first)
+    match resolved {
+        .Ok(action) => match action {
+            ReconcileAction.Open { generation, identity, attempt, .. } => {
+                assert generation == 1u64
+                assert identity == first
+                assert attempt == 1u32
+            }
+            _ => assert false
+        }
+        .Err(_) => assert false
+    }
+    assert supervisor_tests_reconcile_is_not_ambiguous(single.resolve_ambiguity(1u64, first))
+    match single.probe {
+        ProbeState.Opening { generation, identity, attempt } => {
+            assert generation == 1u64
+            assert identity == first
+            assert attempt == 1u32
+        }
+        _ => assert false
+    }
+
+    let collapse = EnumeratedTopology.empty()
+    collapse.push(DeviceCandidate {
+        physical_key: 11u64
+        alias: NodeAlias.Tty
+        identity: supervisor_tests_identity(HardwareModel.Evk4, 93u64)
+        support: DeviceSupport.Supported
+    })
+    collapse.push(DeviceCandidate {
+        physical_key: 11u64
+        alias: NodeAlias.Callout
+        identity: supervisor_tests_identity(HardwareModel.Evk4, 93u64)
+        support: DeviceSupport.Supported
+    })
+    let alias_reconciler = Reconciler.new(HardwareDomain.Camera)
+    assert alias_reconciler.trigger(ReconcileTrigger.Startup, 0u64) is .Enumerate {
+        generation: 1u64
+        deadline: DeadlineClass.Enumeration { timeout_ms: ENUMERATION_TIMEOUT_MS }
+    }
+    let aliased = alias_reconciler.complete_enumeration(1u64, collapse)
+    match aliased {
+        ReconcileAction.Open { generation, attempt, .. } => {
+            assert generation == 1u64
+            assert attempt == 1u32
+        }
+        _ => assert false
+    }
+
+    let unsupported = EnumeratedTopology.empty()
+    unsupported.push(DeviceCandidate {
+        physical_key: 12u64
+        alias: NodeAlias.Callout
+        identity: supervisor_tests_identity(HardwareModel.Evk3Hd, 94u64)
+        support: DeviceSupport.Unsupported
+    })
+    let unsupported_reconciler = Reconciler.new(HardwareDomain.Camera)
+    assert unsupported_reconciler.trigger(ReconcileTrigger.Startup, 0u64) is .Enumerate {
+        generation: 1u64
+        deadline: DeadlineClass.Enumeration { timeout_ms: ENUMERATION_TIMEOUT_MS }
+    }
+    let failed = unsupported_reconciler.complete_enumeration(1u64, unsupported)
+    match failed {
+        ReconcileAction.FailClosed { class, .. } => assert class is .Unsupported
+        _ => assert false
+    }
+    assert unsupported_reconciler.connection.health() is .Fault
+
+    let absent_reconciler = Reconciler.new(HardwareDomain.Camera)
+    assert absent_reconciler.trigger(ReconcileTrigger.Startup, 0u64) is .Enumerate {
+        generation: 1u64
+        deadline: DeadlineClass.Enumeration { timeout_ms: ENUMERATION_TIMEOUT_MS }
+    }
+    let absent = absent_reconciler.complete_enumeration(1u64, EnumeratedTopology.empty())
+    match absent {
+        ReconcileAction.Unavailable { presence, generation } => {
+            assert presence is .Absent
+            assert generation == 1u64
+        }
+        _ => assert false
+    }
+    assert absent_reconciler.connection.health() is .Unavailable
+}
+
+test "instrument status never fabricates zero or ON/OFF from connection state" {
+    let instrument = InstrumentState {}
+    assert instrument.presence is .Unknown
+    assert instrument.connection is .Unknown
+    assert instrument.output is .Unknown
+    assert instrument.voltage_amplitude_mv is .Unknown
+    assert instrument.frequency_hz is .Unknown
+    assert SwitchState.Unknown.label() == "Unknown"
+    assert SwitchState.On.label() == "ON"
+    assert SwitchState.Off.label() == "OFF"
+
+    let connected = InstrumentState {
+        domain: HardwareDomain.WaveformGenerator
+        presence: HardwarePresence.Available
+        connection: DeviceHealth.Ready
+    }
+    assert connected.output is .Unknown
+    assert connected.voltage_amplitude_mv is .Unknown
+    assert connected.frequency_hz is .Unknown
+
+    assert SwitchState.Unknown.label() == "Unknown"
+    connected.confirm_wavegen_output(WavegenReadback.Unknown)
+    assert connected.output is .Unknown
+    connected.confirm_wavegen_output(WavegenReadback.Fault)
+    assert connected.output is .Unknown
+    connected.confirm_wavegen_output(WavegenReadback.ConfirmedOn)
+    assert connected.output is .On
+    connected.confirm_wavegen_output(WavegenReadback.ConfirmedOff)
+    assert connected.output is .Off
+    assert connected.voltage_amplitude_mv is .Unknown
+    connected.record_voltage_amplitude(3_300i64)
+    match connected.voltage_amplitude_mv {
+        MeasurementMv.Measured { millivolts } => assert millivolts == 3_300i64,
+        MeasurementMv.Unknown => assert false
+    }
+    connected.record_frequency(1_000u64)
+    match connected.frequency_hz {
+        MeasurementHz.Measured { hertz } => assert hertz == 1_000u64,
+        MeasurementHz.Unknown => assert false
+    }
+}
+
+test "notification registry deduplicates alerts across surfaces with no layout shift" {
+    let registry = NotificationRegistry.new()
+    let first_notice = Notice.new(
+        NoticeSeverity.Warning,
+        NoticeTopic.Session,
+        NoticeCode.HardwareAmbiguous,
+        "Two cameras match",
+    )
+    let first = registry.publish(first_notice, NoticeSurface.Toolbar)
+    let first_id = match first {
+        .Ok(NoticeAdmission.Published(id)) => id,
+        _ => {
+            assert false
+            0u64
+        }
+    }
+    assert registry.len() == 1u64
+    assert registry.total_published() == 1u64
+
+    let second_notice = Notice.new(
+        NoticeSeverity.Failure,
+        NoticeTopic.Session,
+        NoticeCode.HardwareAmbiguous,
+        "  Two cameras match  ",
+    )
+    second_notice.set_detail("device 1 and device 2")
+    let second = registry.publish(second_notice, NoticeSurface.Diagnostics)
+    match second {
+        .Ok(NoticeAdmission.Deduplicated(id)) => assert id == first_id,
+        _ => assert false
+    }
+    assert registry.len() == 1u64
+    assert registry.total_deduplicated() == 1u64
+    let notices = registry.active_notices()
+    match notices.get_view(0) {
+        .Some(record) => {
+            assert record.duplicate_count == 1u64
+            assert record.repeat_count == 1u64
+            assert record.severity is .Failure
+            assert record.placement is .SideTray
+            assert record.surfaces.len() == 2u64
+            assert record.has_surface(NoticeSurface.Toolbar)
+            assert record.has_surface(NoticeSurface.Diagnostics)
+            assert !record.has_surface(NoticeSurface.Overlay)
+            match record.detail {
+                NoticeDetail.Present { text } => assert text == "device 1 and device 2",
+                NoticeDetail.None => assert false
+            }
+        }
+        .None => assert false
+    }
+    let third = registry.publish(first_notice, NoticeSurface.Toolbar)
+    match third {
+        .Ok(NoticeAdmission.Deduplicated(id)) => assert id == first_id,
+        _ => assert false
+    }
+    match notices.get_view(0) {
+        .Some(record) => assert record.duplicate_count == 1u64,
+        .None => {}
+    }
+    let latest = registry.active_notices()
+    match latest.get_view(0) {
+        .Some(record) => {
+            assert record.duplicate_count == 2u64
+            assert record.surfaces.len() == 2u64
+        }
+        .None => assert false
+    }
+    assert registry.all_layout_neutral()
+    assert !NoticePlacement.StatusLine.layout_shift()
+    assert !NoticePlacement.Overlay.layout_shift()
+    assert !NoticePlacement.SideTray.layout_shift()
+    assert NoticeSeverity.Progress.alert_class() is .Status
+    assert NoticeSeverity.Warning.alert_class() is .Advisory
+    assert NoticeSeverity.Failure.alert_class() is .ActionableError
+    assert NoticeSeverity.Failure.alert_class().is_actionable()
+
+    let empty_notice = Notice.new(
+        NoticeSeverity.Progress,
+        NoticeTopic.Preview,
+        NoticeCode.CommandPending,
+        "   ",
+    )
+    let empty_result = registry.publish(empty_notice, NoticeSurface.Toolbar)
+    match empty_result {
+        .Err(error) => match error {
+            NotificationError.EmptyMessage => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let small = NotificationRegistry.with_limit(1u64)
+    let pending = Notice.new(
+        NoticeSeverity.Progress,
+        NoticeTopic.Preview,
+        NoticeCode.CommandPending,
+        "Pausing preview",
+    )
+    let admitted = small.publish(pending, NoticeSurface.Toolbar)
+    let id = match admitted {
+        .Ok(NoticeAdmission.Published(value)) => value,
+        _ => {
+            assert false
+            0u64
+        }
+    }
+    let other = Notice.new(
+        NoticeSeverity.Warning,
+        NoticeTopic.Preview,
+        NoticeCode.CommandRejected,
+        "Another alert",
+    )
+    let full = small.publish(other, NoticeSurface.Tray)
+    match full {
+        .Err(error) => match error {
+            NotificationError.Capacity { limit } => assert limit == 1u64,
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    match small.dismiss(id) {
+        NoticeActionOutcome.Applied(value) => assert value == id,
+        NoticeActionOutcome.Missing(_) => assert false
+    }
+    match small.dismiss(id) {
+        NoticeActionOutcome.Missing(value) => assert value == id,
+        NoticeActionOutcome.Applied(_) => assert false
+    }
+    assert small.is_empty()
+    assert small.total_dismissed() == 1u64
+    let ignored = small.publish(other, NoticeSurface.Tray)
+    let ignored_id = match ignored {
+        .Ok(NoticeAdmission.Published(value)) => value,
+        _ => {
+            assert false
+            0u64
+        }
+    }
+    match small.ignore(ignored_id) {
+        NoticeActionOutcome.Applied(value) => assert value == ignored_id,
+        NoticeActionOutcome.Missing(_) => assert false
+    }
+    assert small.total_ignored() == 1u64
+    assert small.max_active_seen() == 1u64
+}
+
+test "session diagnostics redact sensitive data, preserve units, and group by domain" {
+    let device = DeviceIdentity {
+        provider: Provider.Prophesee
+        model: DeviceModel.Evk4
+        serial: SerialDisclosure.Redacted
+    }
+    assert device.serial_label() == "[redacted]"
+    let diagnostic = SessionDiagnostic.new(
+        DiagnosticCategory.CameraRead,
+        device,
+        "token=abc123; USB read failed; retry_deadline_ms=250; serial=XYZ; USB read failed",
+    )
+    assert !diagnostic.detail.contains("abc123")
+    assert !diagnostic.detail.contains("XYZ")
+    assert diagnostic.detail.contains("USB read failed")
+    assert diagnostic.detail.contains("retry_deadline_ms=250")
+    assert diagnostic.detail == "[redacted]; USB read failed; retry_deadline_ms=250"
+    assert diagnostic.title() == "Camera communication failed"
+    assert diagnostic.severity() is .Recoverable
+    assert diagnostic.can_retry_camera()
+    assert diagnostic.group is .Acquisition
+    assert diagnostic.kind is .CameraCommunicationFailure
+
+    let recording = SessionDiagnostic.new(
+        DiagnosticCategory.RecordingFinish,
+        device,
+        "disk write failed",
+    )
+    assert recording.title() == "Recording failed"
+    assert recording.severity() is .DataIntegrity
+    assert !recording.can_retry_camera()
+    assert recording.group is .Recording
+    let derived = SessionDiagnostic.new(
+        DiagnosticCategory.RecordingDerivedOutput,
+        device,
+        "raw EVT3 evidence remained complete",
+    )
+    assert derived.title() == "Derived MCAP unavailable"
+    assert derived.severity() is .Recoverable
+    assert derived.kind is .RecordingDerivedOutputFailure
+
+    let preview = SessionDiagnostic.new(DiagnosticCategory.PreviewFrame, device, "frame failed")
+    assert preview.group is .Preview
+    assert preview.severity() is .Recoverable
+    let visualization = SessionDiagnostic.new(
+        DiagnosticCategory.RerunError,
+        device,
+        "viewer unavailable",
+    )
+    assert visualization.group is .Visualization
+    let piezo = SessionDiagnostic.new(DiagnosticCategory.PiezoSpool, device, "spool failed")
+    assert piezo.group is .Device
+    assert piezo.severity() is .Recoverable
+
+    let terminal = SessionDiagnostic.from_terminal(Source.Camera, device, "camera exited")
+    assert terminal.category is .CameraWorker
+    assert terminal.group is .Acquisition
+    assert terminal.kind is .WorkerFailure
+    let replay_terminal = SessionDiagnostic.from_terminal(Source.Replay, device, "replay exited")
+    assert replay_terminal.category is .ReplayWorker
+    assert replay_terminal.group is .Visualization
+
+    assert DiagnosticCategory.from_wire("camera_unavailable") is .Some(.CameraUnavailable)
+    assert DiagnosticCategory.from_wire("recording_derived_output") is .Some(.RecordingDerivedOutput)
+    assert DiagnosticCategory.from_wire("future_category") is .None
+    assert DiagnosticCategory.RecordingDerivedOutput.wire_name() == "recording_derived_output"
+    assert DiagnosticCategory.PiezoSpool.wire_name() == "piezo_spool"
+
+    let registry = DiagnosticRegistry.new()
+    let duplicate = SessionDiagnostic.new(
+        DiagnosticCategory.CameraRead,
+        device,
+        "token=abc123; USB read failed; retry_deadline_ms=250; serial=XYZ; USB read failed",
+    )
+    let first = registry.record(move diagnostic)
+    match first {
+        DiagnosticAdmission.Recorded(index) => assert index == 0u64,
+        _ => assert false
+    }
+    let dup = registry.record(move duplicate)
+    match dup {
+        DiagnosticAdmission.Duplicate(index) => assert index == 0u64,
+        _ => assert false
+    }
+    assert registry.len() == 1u64
+    assert registry.total_recorded() == 1u64
+    assert registry.total_deduplicated() == 1u64
+
+    assert registry.record(move recording) is .Recorded(1u64)
+    assert registry.record(move preview) is .Recorded(2u64)
+    match registry.primary() {
+        .Some(category) => assert category is .RecordingFinish,
+        .None => assert false
+    }
+    assert registry.record(SessionDiagnostic.new(
+        DiagnosticCategory.RecordingDerivedOutput,
+        device,
+        "raw EVT3 evidence remained complete",
+    )) is .Recorded(3u64)
+
+    let bounded = DiagnosticRegistry.new()
+    bounded.limit = 1u64
+    let admitted = bounded.record(SessionDiagnostic.new(
+        DiagnosticCategory.PreviewFrame,
+        device,
+        "frame failed",
+    ))
+    assert admitted is .Recorded(0u64)
+    let full = bounded.record(SessionDiagnostic.new(
+        DiagnosticCategory.PreviewUpdate,
+        device,
+        "update failed",
+    ))
+    assert full is .Capacity
+    assert supervisor_tests_diagnostics_is_capacity(full)
+    assert diagnostics_bounded_text("short", 16u64) == "short"
+}
+
+priv fn supervisor_tests_diagnostics_is_capacity(admission: DiagnosticAdmission) -> bool {
+    match admission {
+        DiagnosticAdmission.Capacity => true,
+        DiagnosticAdmission.Recorded(_) | DiagnosticAdmission.Duplicate(_) => false
+    }
+}
+
+test "alert keys preserve topic code and normalized message" {
+    let registry = NotificationRegistry.new()
+    let notice = Notice.new(
+        NoticeSeverity.Progress,
+        NoticeTopic.Recording,
+        NoticeCode.RecordingStarted,
+        "Recording started",
+    )
+    let admitted = registry.publish(notice, NoticeSurface.Toolbar)
+    match admitted {
+        .Ok(NoticeAdmission.Published(id)) => assert id == 1u64,
+        _ => assert false
+    }
+    let different_code = Notice.new(
+        NoticeSeverity.Progress,
+        NoticeTopic.Recording,
+        NoticeCode.RecordingStopped,
+        "Recording started",
+    )
+    let second = registry.publish(different_code, NoticeSurface.Toolbar)
+    match second {
+        .Ok(NoticeAdmission.Published(id)) => assert id == 2u64,
+        _ => assert false
+    }
+    assert registry.len() == 2u64
+}

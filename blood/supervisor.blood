@@ -1,0 +1,2073 @@
+namespace prophesee_capture
+
+pub const CALIBRATION_PREPARATION_TIMEOUT_MS: u64 = 60_000u64
+pub const DISPLAY_DARKEN_TIMEOUT_MS: u64 = 15_000u64
+pub const BENCH_ARM_TIMEOUT_MS: u64 = 15_000u64
+
+@derive(Copy, Eq)
+pub enum Source {
+    Camera
+    Synthetic
+    Replay
+}
+
+pub fn Source.label(source: Source) -> str {
+    match source {
+        Source.Camera => "Camera"
+        Source.Synthetic => "Synthetic"
+        Source.Replay => "Replay"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum FaultRetry {
+    Retryable
+    Permanent
+}
+
+@derive(Copy, Eq)
+pub enum SourceFault {
+    CameraUnavailable
+    CameraBusy
+    CameraPermission
+    CameraCommunication
+    CameraUnsupported
+    CameraOpenFailure
+    CameraConfiguration
+    Protocol
+    WorkerExited
+    ReplayUnavailable
+}
+
+pub fn SourceFault.retry_class(fault: SourceFault) -> FaultRetry {
+    match fault {
+        SourceFault.CameraUnavailable => FaultRetry.Retryable
+        SourceFault.CameraBusy => FaultRetry.Retryable
+        SourceFault.CameraPermission => FaultRetry.Permanent
+        SourceFault.CameraCommunication => FaultRetry.Retryable
+        SourceFault.CameraUnsupported => FaultRetry.Permanent
+        SourceFault.CameraOpenFailure => FaultRetry.Permanent
+        SourceFault.CameraConfiguration => FaultRetry.Permanent
+        SourceFault.Protocol => FaultRetry.Permanent
+        SourceFault.WorkerExited => FaultRetry.Permanent
+        SourceFault.ReplayUnavailable => FaultRetry.Permanent
+    }
+}
+
+pub fn SourceFault.is_retryable(fault: SourceFault) -> bool {
+    fault.retry_class() is .Retryable
+}
+
+@derive(Copy, Eq)
+pub enum CameraReadiness {
+    Pending
+    Ready
+}
+
+@derive(Copy, Eq)
+pub enum SourceLifecycle {
+    Closed
+    Camera { stream_generation: u64, readiness: CameraReadiness }
+    Synthetic { stream_generation: u64 }
+    Replay { stream_generation: u64 }
+    Failed { source: Source, stream_generation: u64, failure: SourceFault }
+}
+
+pub fn SourceLifecycle.is_open(state: SourceLifecycle) -> bool {
+    match state {
+        SourceLifecycle.Closed | SourceLifecycle.Failed { .. } => false
+        SourceLifecycle.Camera { .. }
+        | SourceLifecycle.Synthetic { .. }
+        | SourceLifecycle.Replay { .. } => true
+    }
+}
+
+pub fn SourceLifecycle.source(state: SourceLifecycle) -> Option<Source> {
+    match state {
+        SourceLifecycle.Camera { .. } => .Some(Source.Camera)
+        SourceLifecycle.Synthetic { .. } => .Some(Source.Synthetic)
+        SourceLifecycle.Replay { .. } => .Some(Source.Replay)
+        SourceLifecycle.Failed { source, .. } => .Some(source)
+        SourceLifecycle.Closed => .None
+    }
+}
+
+pub fn SourceLifecycle.generation(state: SourceLifecycle) -> Option<u64> {
+    match state {
+        SourceLifecycle.Closed => .None
+        SourceLifecycle.Camera { stream_generation, .. }
+        | SourceLifecycle.Synthetic { stream_generation }
+        | SourceLifecycle.Replay { stream_generation }
+        | SourceLifecycle.Failed { stream_generation, .. } => .Some(stream_generation)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PreviewFault {
+    Initialization
+    Settings
+    Frame
+    SourceLost
+    Worker
+}
+
+@derive(Copy, Eq)
+pub enum PreviewLifecycle {
+    Stopped
+    Running
+    Paused
+    Failed { failure: PreviewFault }
+}
+
+pub fn PreviewLifecycle.is_visible(state: PreviewLifecycle) -> bool {
+    match state {
+        PreviewLifecycle.Running | PreviewLifecycle.Paused => true
+        PreviewLifecycle.Stopped | PreviewLifecycle.Failed { .. } => false
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RecordingLockIntent {
+    Bench
+    ResearchDeclared
+}
+
+@derive(Copy, Eq)
+pub enum RecordingLoading {
+    Unknown
+    NotApplicable
+    NoContact
+    Pressure
+    Shear
+    Combined
+}
+
+@derive(Copy, Eq)
+pub enum RecordingCalibration {
+    Unknown
+    NotApplicable
+    Uncalibrated
+    OperatorDeclaredCalibrated
+}
+
+@derive(Copy, Eq)
+pub struct RecordingDeclaration {
+    pub intent: RecordingLockIntent = RecordingLockIntent.Bench
+    pub loading: RecordingLoading = RecordingLoading.Unknown
+    pub calibration: RecordingCalibration = RecordingCalibration.Unknown
+}
+
+@derive(Copy, Eq)
+pub enum CapturePreparationStep {
+    CalibrateHotPixels
+    DarkenDisplays
+    ArmBench
+}
+
+pub fn CapturePreparationStep.label(step: CapturePreparationStep) -> str {
+    match step {
+        CapturePreparationStep.CalibrateHotPixels => "Calibrating hot pixels"
+        CapturePreparationStep.DarkenDisplays => "Darkening bench displays"
+        CapturePreparationStep.ArmBench => "Arming bench instruments"
+    }
+}
+
+pub fn CapturePreparationStep.timeout_ms(step: CapturePreparationStep) -> u64 {
+    match step {
+        CapturePreparationStep.CalibrateHotPixels => CALIBRATION_PREPARATION_TIMEOUT_MS
+        CapturePreparationStep.DarkenDisplays => DISPLAY_DARKEN_TIMEOUT_MS
+        CapturePreparationStep.ArmBench => BENCH_ARM_TIMEOUT_MS
+    }
+}
+
+@derive(Copy, Eq)
+pub struct CapturePreparationPlan {
+    pub calibrate_hot_pixels: bool = false
+    pub darken_displays: bool = false
+    pub arm_bench: bool = false
+}
+
+pub fn CapturePreparationPlan.first_step(plan: CapturePreparationPlan) -> Option<CapturePreparationStep> {
+    if plan.calibrate_hot_pixels {
+        return .Some(CapturePreparationStep.CalibrateHotPixels)
+    }
+    if plan.darken_displays {
+        return .Some(CapturePreparationStep.DarkenDisplays)
+    }
+    if plan.arm_bench {
+        return .Some(CapturePreparationStep.ArmBench)
+    }
+    .None
+}
+
+pub fn CapturePreparationPlan.next_step(
+    plan: CapturePreparationPlan,
+    current: CapturePreparationStep,
+) -> Option<CapturePreparationStep> {
+    match current {
+        CapturePreparationStep.CalibrateHotPixels => {
+            if plan.darken_displays {
+                .Some(CapturePreparationStep.DarkenDisplays)
+            } else if plan.arm_bench {
+                .Some(CapturePreparationStep.ArmBench)
+            } else {
+                .None
+            }
+        }
+        CapturePreparationStep.DarkenDisplays => {
+            if plan.arm_bench {
+                .Some(CapturePreparationStep.ArmBench)
+            } else {
+                .None
+            }
+        }
+        CapturePreparationStep.ArmBench => .None
+    }
+}
+
+pub fn CapturePreparationPlan.requires_progress(plan: CapturePreparationPlan) -> bool {
+    plan.first_step().is_some()
+}
+
+@derive(Copy, Eq)
+pub enum RecordingStage {
+    Preparing
+    Starting
+    Recording
+    Flushing
+}
+
+@derive(Copy, Eq)
+pub enum RecordingFault {
+    PreparationTimedOut
+    PreparationFailed
+    SourceNotReady
+    StartRejected
+    StartDeliveryFailed
+    SubmitFailed
+    Overflow
+    FinishFailed
+    RawFinalizeFailed
+    Aborted
+    Storage
+    AcquisitionLost
+    WorkerExited
+}
+
+pub fn RecordingFault.retry_class(fault: RecordingFault) -> FaultRetry {
+    match fault {
+        RecordingFault.PreparationTimedOut => FaultRetry.Retryable
+        RecordingFault.PreparationFailed => FaultRetry.Retryable
+        RecordingFault.SourceNotReady => FaultRetry.Retryable
+        RecordingFault.StartRejected => FaultRetry.Retryable
+        RecordingFault.StartDeliveryFailed => FaultRetry.Retryable
+        RecordingFault.SubmitFailed => FaultRetry.Permanent
+        RecordingFault.Overflow => FaultRetry.Permanent
+        RecordingFault.FinishFailed => FaultRetry.Permanent
+        RecordingFault.RawFinalizeFailed => FaultRetry.Permanent
+        RecordingFault.Aborted => FaultRetry.Retryable
+        RecordingFault.Storage => FaultRetry.Permanent
+        RecordingFault.AcquisitionLost => FaultRetry.Retryable
+        RecordingFault.WorkerExited => FaultRetry.Retryable
+    }
+}
+
+pub fn RecordingFault.is_retryable(fault: RecordingFault) -> bool {
+    fault.retry_class() is .Retryable
+}
+
+@derive(Copy, Eq)
+pub enum RecordingLifecycle {
+    Idle { declaration: RecordingDeclaration }
+    Preparing {
+        declaration: RecordingDeclaration
+        generation: u64
+        plan: CapturePreparationPlan
+        stage: CapturePreparationStep
+        deadline_ms: u64
+    }
+    Starting { declaration: RecordingDeclaration, generation: u64 }
+    Recording { declaration: RecordingDeclaration, generation: u64 }
+    Flushing { declaration: RecordingDeclaration, generation: u64 }
+    Completed { declaration: RecordingDeclaration, generation: u64 }
+    Failed {
+        declaration: RecordingDeclaration
+        generation: u64
+        stage: RecordingStage
+        fault: RecordingFault
+    }
+}
+
+pub fn RecordingLifecycle.declaration(state: RecordingLifecycle) -> RecordingDeclaration {
+    match state {
+        RecordingLifecycle.Idle { declaration }
+        | RecordingLifecycle.Preparing { declaration, .. }
+        | RecordingLifecycle.Starting { declaration, .. }
+        | RecordingLifecycle.Recording { declaration, .. }
+        | RecordingLifecycle.Flushing { declaration, .. }
+        | RecordingLifecycle.Completed { declaration, .. }
+        | RecordingLifecycle.Failed { declaration, .. } => declaration
+    }
+}
+
+pub fn RecordingLifecycle.generation(state: RecordingLifecycle) -> Option<u64> {
+    match state {
+        RecordingLifecycle.Idle { .. } => .None
+        RecordingLifecycle.Preparing { generation, .. }
+        | RecordingLifecycle.Starting { generation, .. }
+        | RecordingLifecycle.Recording { generation, .. }
+        | RecordingLifecycle.Flushing { generation, .. }
+        | RecordingLifecycle.Completed { generation, .. }
+        | RecordingLifecycle.Failed { generation, .. } => .Some(generation)
+    }
+}
+
+pub fn RecordingLifecycle.is_active(state: RecordingLifecycle) -> bool {
+    match state {
+        RecordingLifecycle.Preparing { .. }
+        | RecordingLifecycle.Starting { .. }
+        | RecordingLifecycle.Recording { .. }
+        | RecordingLifecycle.Flushing { .. } => true
+        RecordingLifecycle.Idle { .. }
+        | RecordingLifecycle.Completed { .. }
+        | RecordingLifecycle.Failed { .. } => false
+    }
+}
+
+pub fn RecordingLifecycle.is_capturing(state: RecordingLifecycle) -> bool {
+    match state {
+        RecordingLifecycle.Recording { .. } => true
+        RecordingLifecycle.Idle { .. }
+        | RecordingLifecycle.Preparing { .. }
+        | RecordingLifecycle.Starting { .. }
+        | RecordingLifecycle.Flushing { .. }
+        | RecordingLifecycle.Completed { .. }
+        | RecordingLifecycle.Failed { .. } => false
+    }
+}
+
+pub fn RecordingLifecycle.stage(state: RecordingLifecycle) -> Option<RecordingStage> {
+    match state {
+        RecordingLifecycle.Preparing { .. } => .Some(RecordingStage.Preparing)
+        RecordingLifecycle.Starting { .. } => .Some(RecordingStage.Starting)
+        RecordingLifecycle.Recording { .. } => .Some(RecordingStage.Recording)
+        RecordingLifecycle.Flushing { .. } => .Some(RecordingStage.Flushing)
+        RecordingLifecycle.Idle { .. }
+        | RecordingLifecycle.Completed { .. }
+        | RecordingLifecycle.Failed { .. } => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RawSpoolFault {
+    Storage
+    AcquisitionLost
+    WorkerExited
+}
+
+@derive(Copy, Eq)
+pub enum RawSpoolLifecycle {
+    Idle
+    Spooling { generation: u64 }
+    Completed { generation: u64 }
+    Failed { generation: u64, fault: RawSpoolFault }
+}
+
+pub fn RawSpoolLifecycle.is_spooling(state: RawSpoolLifecycle) -> bool {
+    match state {
+        RawSpoolLifecycle.Spooling { .. } => true
+        RawSpoolLifecycle.Idle
+        | RawSpoolLifecycle.Completed { .. }
+        | RawSpoolLifecycle.Failed { .. } => false
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DerivedFault {
+    OutputWrite
+    OutputFinalize
+    OutputOverflow
+    RerunDisconnected
+    Protocol
+}
+
+@derive(Copy, Eq)
+pub enum DerivedOutputLifecycle {
+    Disabled
+    Preparing { generation: u64 }
+    Writing { generation: u64 }
+    Finalizing { generation: u64 }
+    Completed { generation: u64 }
+    Failed { generation: u64, fault: DerivedFault }
+}
+
+pub fn DerivedOutputLifecycle.is_active(state: DerivedOutputLifecycle) -> bool {
+    match state {
+        DerivedOutputLifecycle.Preparing { .. }
+        | DerivedOutputLifecycle.Writing { .. }
+        | DerivedOutputLifecycle.Finalizing { .. } => true
+        DerivedOutputLifecycle.Disabled
+        | DerivedOutputLifecycle.Completed { .. }
+        | DerivedOutputLifecycle.Failed { .. } => false
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RerunChannelLifecycle {
+    Disabled
+    Connecting { generation: u64 }
+    Connected { generation: u64 }
+    Failed { generation: u64, fault: DerivedFault }
+}
+
+@derive(Copy, Eq)
+pub enum ReplayTransport {
+    Ready
+    Playing
+    Paused
+}
+
+@derive(Copy, Eq)
+pub enum ReplayFault {
+    Unavailable
+    InvalidRecording
+    Decode
+    AnalysisRejected
+    WorkerExited
+    Protocol
+}
+
+@derive(Copy, Eq)
+pub enum ReplayTransportLifecycle {
+    Unloaded
+    Loading { generation: u64 }
+    Ready { generation: u64 }
+    Playing { generation: u64 }
+    Paused { generation: u64 }
+    Seeking {
+        generation: u64
+        resume_to: ReplayTransport
+        target_sensor_time_us: u64
+    }
+    Failed { generation: u64, fault: ReplayFault }
+}
+
+pub fn ReplayTransportLifecycle.generation(state: ReplayTransportLifecycle) -> Option<u64> {
+    match state {
+        ReplayTransportLifecycle.Unloaded => .None
+        ReplayTransportLifecycle.Loading { generation }
+        | ReplayTransportLifecycle.Ready { generation }
+        | ReplayTransportLifecycle.Playing { generation }
+        | ReplayTransportLifecycle.Paused { generation }
+        | ReplayTransportLifecycle.Seeking { generation, .. }
+        | ReplayTransportLifecycle.Failed { generation, .. } => .Some(generation)
+    }
+}
+
+pub fn ReplayTransportLifecycle.is_usable_for_source(state: ReplayTransportLifecycle) -> bool {
+    match state {
+        ReplayTransportLifecycle.Ready { .. }
+        | ReplayTransportLifecycle.Playing { .. }
+        | ReplayTransportLifecycle.Paused { .. } => true
+        ReplayTransportLifecycle.Unloaded
+        | ReplayTransportLifecycle.Loading { .. }
+        | ReplayTransportLifecycle.Seeking { .. }
+        | ReplayTransportLifecycle.Failed { .. } => false
+    }
+}
+
+pub fn ReplayTransportLifecycle.is_selection_usable(state: ReplayTransportLifecycle) -> bool {
+    match state {
+        ReplayTransportLifecycle.Ready { .. }
+        | ReplayTransportLifecycle.Playing { .. }
+        | ReplayTransportLifecycle.Paused { .. } => true
+        ReplayTransportLifecycle.Unloaded
+        | ReplayTransportLifecycle.Loading { .. }
+        | ReplayTransportLifecycle.Seeking { .. }
+        | ReplayTransportLifecycle.Failed { .. } => false
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ReplayLoop {
+    Off
+    On
+}
+
+pub fn ReplayLoop.is_on(loop_state: ReplayLoop) -> bool {
+    match loop_state {
+        ReplayLoop.Off => false
+        ReplayLoop.On => true
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ReplayRange {
+    pub start_sensor_time_us: u64
+    pub end_sensor_time_us_exclusive: u64
+}
+
+@derive(Copy, Eq)
+pub enum ReplayRangeSelection {
+    None
+    Selected { range: ReplayRange }
+}
+
+@derive(Copy, Eq)
+pub enum ReplaySelection {
+    Empty
+    Loaded { generation: u64, looping: ReplayLoop, range: ReplayRangeSelection }
+}
+
+pub fn ReplaySelection.is_loaded(selection: ReplaySelection) -> bool {
+    match selection {
+        ReplaySelection.Loaded { .. } => true
+        ReplaySelection.Empty => false
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SourceAction {
+    Open
+    MarkReady
+    Close
+    Fail
+}
+
+@derive(Copy, Eq)
+pub enum PreviewAction {
+    Start
+    Pause
+    Resume
+    Stop
+    Fail
+    Reset
+    Retry
+}
+
+@derive(Copy, Eq)
+pub enum RecordingAction {
+    Prepare
+    Start
+    ConfirmStarted
+    AdvancePreparation
+    ExpirePreparation
+    CancelPreparation
+    Stop
+    Complete
+    Fail
+    Reset
+    UpdateDeclaration
+}
+
+@derive(Copy, Eq)
+pub enum SpoolAction {
+    Start
+    Complete
+    Fail
+}
+
+@derive(Copy, Eq)
+pub enum DerivedOutputAction {
+    Start
+    BeginWriting
+    BeginFinalizing
+    Complete
+    Fail
+    Disable
+}
+
+@derive(Copy, Eq)
+pub enum RerunAction {
+    Enable
+    Connected
+    Fail
+    Disable
+}
+
+@derive(Copy, Eq)
+pub enum ReplayAction {
+    Load
+    Ready
+    Play
+    Pause
+    BeginSeek
+    CompleteSeek
+    Fail
+    Unload
+    SelectRange
+    ClearRange
+    SetLooping
+}
+
+@derive(Copy, Eq)
+pub enum RuntimeError {
+    InvalidGeneration { received: u64 }
+    SourceClosed
+    CameraNotReady
+    ReplayNotReady
+    RecordingUnavailableForSource { source: Source }
+    SourceClosingBlockedByRecording
+    SourceClosingBlockedBySpool
+    SourceClosingBlockedByReplay
+    RecordingUnavailable
+    RecordingNotRetryable
+    RecordingDeadlineNotReached { deadline_ms: u64, now_ms: u64 }
+    InvalidSourceTransition { action: SourceAction, state: SourceLifecycle }
+    InvalidPreviewTransition { action: PreviewAction, state: PreviewLifecycle }
+    InvalidRecordingTransition { action: RecordingAction, state: RecordingLifecycle }
+    InvalidSpoolTransition { action: SpoolAction, state: RawSpoolLifecycle }
+    InvalidDerivedOutputTransition { action: DerivedOutputAction, state: DerivedOutputLifecycle }
+    InvalidRerunTransition { action: RerunAction, state: RerunChannelLifecycle }
+    InvalidReplayTransition { action: ReplayAction, state: ReplayTransportLifecycle }
+    StaleGeneration { expected: u64, received: u64 }
+    ReplaySelectionUnavailable
+    InvalidReplayRange
+    ReplayTargetOutsideSelection
+    PreparationFailed { fault: RecordingFault }
+}
+
+@derive(Copy, Eq)
+pub struct Runtime {
+    pub acquisition: SourceLifecycle
+    pub preview: PreviewLifecycle
+    pub recording: RecordingLifecycle
+    pub raw_spool: RawSpoolLifecycle
+    pub rerun: RerunChannelLifecycle
+    pub derived_output: DerivedOutputLifecycle
+    pub replay: ReplayTransportLifecycle
+    pub replay_selection: ReplaySelection
+}
+
+pub fn Runtime.new() -> Runtime {
+    Runtime {
+        acquisition: SourceLifecycle.Closed
+        preview: PreviewLifecycle.Stopped
+        recording: RecordingLifecycle.Idle { declaration: RecordingDeclaration {} }
+        raw_spool: RawSpoolLifecycle.Idle
+        rerun: RerunChannelLifecycle.Disabled
+        derived_output: DerivedOutputLifecycle.Disabled
+        replay: ReplayTransportLifecycle.Unloaded
+        replay_selection: ReplaySelection.Empty
+    }
+}
+
+priv fn supervisor_source_ready_for_recording(state: SourceLifecycle) -> bool {
+    match state {
+        SourceLifecycle.Camera { readiness, .. } => readiness is .Ready
+        SourceLifecycle.Synthetic { .. } => true
+        SourceLifecycle.Replay { .. }
+        | SourceLifecycle.Closed
+        | SourceLifecycle.Failed { .. } => false
+    }
+}
+
+priv fn supervisor_previous_recording_generation(state: RecordingLifecycle) -> Option<u64> {
+    match state {
+        RecordingLifecycle.Completed { generation, .. }
+        | RecordingLifecycle.Failed { generation, .. } => .Some(generation)
+        RecordingLifecycle.Idle { .. }
+        | RecordingLifecycle.Preparing { .. }
+        | RecordingLifecycle.Starting { .. }
+        | RecordingLifecycle.Recording { .. }
+        | RecordingLifecycle.Flushing { .. } => .None
+    }
+}
+
+priv fn supervisor_recording_startable(state: RecordingLifecycle) -> bool {
+    match state {
+        RecordingLifecycle.Idle { .. } | RecordingLifecycle.Completed { .. } => true
+        RecordingLifecycle.Failed { fault, .. } => fault.is_retryable()
+        RecordingLifecycle.Preparing { .. }
+        | RecordingLifecycle.Starting { .. }
+        | RecordingLifecycle.Recording { .. }
+        | RecordingLifecycle.Flushing { .. } => false
+    }
+}
+
+priv fn supervisor_previous_spool_generation(state: RawSpoolLifecycle) -> Option<u64> {
+    match state {
+        RawSpoolLifecycle.Completed { generation }
+        | RawSpoolLifecycle.Failed { generation, .. } => .Some(generation)
+        RawSpoolLifecycle.Idle | RawSpoolLifecycle.Spooling { .. } => .None
+    }
+}
+
+priv fn supervisor_previous_derived_generation(state: DerivedOutputLifecycle) -> Option<u64> {
+    match state {
+        DerivedOutputLifecycle.Completed { generation }
+        | DerivedOutputLifecycle.Failed { generation, .. } => .Some(generation)
+        DerivedOutputLifecycle.Disabled
+        | DerivedOutputLifecycle.Preparing { .. }
+        | DerivedOutputLifecycle.Writing { .. }
+        | DerivedOutputLifecycle.Finalizing { .. } => .None
+    }
+}
+
+priv fn supervisor_previous_rerun_generation(state: RerunChannelLifecycle) -> Option<u64> {
+    match state {
+        RerunChannelLifecycle.Failed { generation, .. } => .Some(generation)
+        RerunChannelLifecycle.Disabled
+        | RerunChannelLifecycle.Connecting { .. }
+        | RerunChannelLifecycle.Connected { .. } => .None
+    }
+}
+
+priv fn supervisor_previous_replay_generation(state: ReplayTransportLifecycle) -> Option<u64> {
+    match state {
+        ReplayTransportLifecycle.Failed { generation, .. } => .Some(generation)
+        ReplayTransportLifecycle.Unloaded
+        | ReplayTransportLifecycle.Loading { .. }
+        | ReplayTransportLifecycle.Ready { .. }
+        | ReplayTransportLifecycle.Playing { .. }
+        | ReplayTransportLifecycle.Paused { .. }
+        | ReplayTransportLifecycle.Seeking { .. } => .None
+    }
+}
+
+priv fn supervisor_replay_generation_matches(
+    state: ReplayTransportLifecycle,
+    generation: u64,
+) -> bool {
+    match state.generation() {
+        .Some(current) => current == generation,
+        .None => false
+    }
+}
+
+pub fn Runtime.open_source(
+    mut r: Runtime,
+    source: Source,
+    stream_generation: u64,
+) -> Result<(), RuntimeError> {
+    if stream_generation == 0u64 {
+        return .Err(RuntimeError.InvalidGeneration { received: stream_generation })
+    }
+    match r.acquisition {
+        SourceLifecycle.Closed | SourceLifecycle.Failed { .. } => {}
+        _ => {
+            return .Err(RuntimeError.InvalidSourceTransition {
+                action: SourceAction.Open
+                state: r.acquisition
+            })
+        }
+    }
+    match source {
+        Source.Replay => {
+            if !r.replay.is_usable_for_source() {
+                return .Err(RuntimeError.ReplayNotReady)
+            }
+            r.acquisition = SourceLifecycle.Replay { stream_generation }
+        }
+        Source.Camera => {
+            r.acquisition = SourceLifecycle.Camera {
+                stream_generation
+                readiness: CameraReadiness.Pending
+            }
+        }
+        Source.Synthetic => {
+            r.acquisition = SourceLifecycle.Synthetic { stream_generation }
+        }
+    }
+    .Ok(())
+}
+
+pub fn Runtime.mark_camera_ready(
+    mut r: Runtime,
+    stream_generation: u64,
+) -> Result<(), RuntimeError> {
+    match r.acquisition {
+        SourceLifecycle.Camera { stream_generation: current, .. } => {
+            if current != stream_generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: stream_generation
+                })
+            }
+            r.acquisition = SourceLifecycle.Camera {
+                stream_generation: current
+                readiness: CameraReadiness.Ready
+            }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidSourceTransition {
+            action: SourceAction.MarkReady
+            state: r.acquisition
+        })
+    }
+}
+
+pub fn Runtime.close_source(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.acquisition {
+        SourceLifecycle.Closed => {
+            return .Err(RuntimeError.InvalidSourceTransition {
+                action: SourceAction.Close
+                state: r.acquisition
+            })
+        }
+        SourceLifecycle.Camera { .. }
+        | SourceLifecycle.Synthetic { .. }
+        | SourceLifecycle.Replay { .. }
+        | SourceLifecycle.Failed { .. } => {}
+    }
+    if r.recording.is_active() {
+        return .Err(RuntimeError.SourceClosingBlockedByRecording)
+    }
+    if r.raw_spool.is_spooling() {
+        return .Err(RuntimeError.SourceClosingBlockedBySpool)
+    }
+    let replay_source = match r.acquisition {
+        SourceLifecycle.Replay { .. } => true
+        SourceLifecycle.Camera { .. }
+        | SourceLifecycle.Synthetic { .. }
+        | SourceLifecycle.Closed
+        | SourceLifecycle.Failed { .. } => false
+    }
+    if replay_source {
+        let replay_in_use = match r.replay {
+            ReplayTransportLifecycle.Loading { .. }
+            | ReplayTransportLifecycle.Ready { .. }
+            | ReplayTransportLifecycle.Playing { .. }
+            | ReplayTransportLifecycle.Paused { .. }
+            | ReplayTransportLifecycle.Seeking { .. } => true
+            ReplayTransportLifecycle.Unloaded
+            | ReplayTransportLifecycle.Failed { .. } => false
+        }
+        if replay_in_use {
+            return .Err(RuntimeError.SourceClosingBlockedByReplay)
+        }
+    }
+    r.acquisition = SourceLifecycle.Closed
+    r.preview = PreviewLifecycle.Stopped
+    .Ok(())
+}
+
+pub fn Runtime.fail_source(mut r: Runtime, failure: SourceFault) -> Result<(), RuntimeError> {
+    let active = match r.acquisition {
+        SourceLifecycle.Camera { stream_generation, .. } => {
+            (Source.Camera, stream_generation)
+        }
+        SourceLifecycle.Synthetic { stream_generation } => {
+            (Source.Synthetic, stream_generation)
+        }
+        SourceLifecycle.Replay { stream_generation } => {
+            (Source.Replay, stream_generation)
+        }
+        SourceLifecycle.Closed | SourceLifecycle.Failed { .. } => {
+            return .Err(RuntimeError.InvalidSourceTransition {
+                action: SourceAction.Fail
+                state: r.acquisition
+            })
+        }
+    }
+    let source = active.0
+    let stream_generation = active.1
+    r.acquisition = SourceLifecycle.Failed {
+        source
+        stream_generation
+        failure
+    }
+    match r.preview {
+        PreviewLifecycle.Running | PreviewLifecycle.Paused => {
+            r.preview = PreviewLifecycle.Failed { failure: PreviewFault.SourceLost }
+        }
+        PreviewLifecycle.Stopped | PreviewLifecycle.Failed { .. } => {}
+    }
+    match r.recording {
+        RecordingLifecycle.Preparing { declaration, generation, .. } => {
+            r.recording = RecordingLifecycle.Failed {
+                declaration
+                generation
+                stage: RecordingStage.Preparing
+                fault: RecordingFault.AcquisitionLost
+            }
+        }
+        RecordingLifecycle.Starting { declaration, generation } => {
+            r.recording = RecordingLifecycle.Failed {
+                declaration
+                generation
+                stage: RecordingStage.Starting
+                fault: RecordingFault.AcquisitionLost
+            }
+        }
+        RecordingLifecycle.Recording { declaration, generation } => {
+            r.recording = RecordingLifecycle.Failed {
+                declaration
+                generation
+                stage: RecordingStage.Recording
+                fault: RecordingFault.AcquisitionLost
+            }
+        }
+        RecordingLifecycle.Flushing { declaration, generation } => {
+            r.recording = RecordingLifecycle.Failed {
+                declaration
+                generation
+                stage: RecordingStage.Flushing
+                fault: RecordingFault.AcquisitionLost
+            }
+        }
+        RecordingLifecycle.Idle { .. }
+        | RecordingLifecycle.Completed { .. }
+        | RecordingLifecycle.Failed { .. } => {}
+    }
+    match r.raw_spool {
+        RawSpoolLifecycle.Spooling { generation } => {
+            r.raw_spool = RawSpoolLifecycle.Failed {
+                generation
+                fault: RawSpoolFault.AcquisitionLost
+            }
+        }
+        RawSpoolLifecycle.Idle
+        | RawSpoolLifecycle.Completed { .. }
+        | RawSpoolLifecycle.Failed { .. } => {}
+    }
+    .Ok(())
+}
+
+pub fn Runtime.start_preview(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.preview {
+        PreviewLifecycle.Stopped => {}
+        _ => {
+            return .Err(RuntimeError.InvalidPreviewTransition {
+                action: PreviewAction.Start
+                state: r.preview
+            })
+        }
+    }
+    if !supervisor_source_ready_for_recording(r.acquisition) {
+        match r.acquisition {
+            SourceLifecycle.Closed | SourceLifecycle.Failed { .. } => {
+                return .Err(RuntimeError.SourceClosed)
+            }
+            SourceLifecycle.Camera { .. } => return .Err(RuntimeError.CameraNotReady),
+            SourceLifecycle.Replay { .. } if !r.replay.is_usable_for_source() => {
+                return .Err(RuntimeError.ReplayNotReady)
+            }
+            SourceLifecycle.Synthetic { .. } | SourceLifecycle.Replay { .. } => {}
+        }
+    }
+    r.preview = PreviewLifecycle.Running
+    .Ok(())
+}
+
+pub fn Runtime.pause_preview(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.preview {
+        PreviewLifecycle.Running => {
+            r.preview = PreviewLifecycle.Paused
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidPreviewTransition {
+            action: PreviewAction.Pause
+            state: r.preview
+        })
+    }
+}
+
+pub fn Runtime.resume_preview(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.preview {
+        PreviewLifecycle.Paused => {
+            r.preview = PreviewLifecycle.Running
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidPreviewTransition {
+            action: PreviewAction.Resume
+            state: r.preview
+        })
+    }
+}
+
+pub fn Runtime.stop_preview(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.preview {
+        PreviewLifecycle.Running | PreviewLifecycle.Paused => {
+            r.preview = PreviewLifecycle.Stopped
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidPreviewTransition {
+            action: PreviewAction.Stop
+            state: r.preview
+        })
+    }
+}
+
+pub fn Runtime.fail_preview(mut r: Runtime, failure: PreviewFault) -> Result<(), RuntimeError> {
+    match r.preview {
+        PreviewLifecycle.Running | PreviewLifecycle.Paused => {
+            r.preview = PreviewLifecycle.Failed { failure }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidPreviewTransition {
+            action: PreviewAction.Fail
+            state: r.preview
+        })
+    }
+}
+
+pub fn Runtime.reset_preview(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.preview {
+        PreviewLifecycle.Failed { .. } => {
+            r.preview = PreviewLifecycle.Stopped
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidPreviewTransition {
+            action: PreviewAction.Reset
+            state: r.preview
+        })
+    }
+}
+
+pub fn Runtime.retry_preview(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.preview {
+        PreviewLifecycle.Failed { .. } => {}
+        _ => {
+            return .Err(RuntimeError.InvalidPreviewTransition {
+                action: PreviewAction.Retry
+                state: r.preview
+            })
+        }
+    }
+    if !supervisor_source_ready_for_recording(r.acquisition) {
+        return .Err(RuntimeError.SourceClosed)
+    }
+    r.preview = PreviewLifecycle.Running
+    .Ok(())
+}
+
+pub fn Runtime.update_recording_declaration(
+    mut r: Runtime,
+    declaration: RecordingDeclaration,
+) -> Result<(), RuntimeError> {
+    match r.recording {
+        RecordingLifecycle.Idle { .. } => {
+            r.recording = RecordingLifecycle.Idle { declaration }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidRecordingTransition {
+            action: RecordingAction.UpdateDeclaration
+            state: r.recording
+        })
+    }
+}
+
+pub fn Runtime.prepare_recording(
+    mut r: Runtime,
+    declaration: RecordingDeclaration,
+    generation: u64,
+    plan: CapturePreparationPlan,
+    now_ms: u64,
+) -> Result<(), RuntimeError> {
+    if generation == 0u64 {
+        return .Err(RuntimeError.InvalidGeneration { received: generation })
+    }
+    match r.acquisition {
+        SourceLifecycle.Closed | SourceLifecycle.Failed { .. } => {
+            return .Err(RuntimeError.SourceClosed)
+        }
+        SourceLifecycle.Camera { readiness, .. } if readiness is .Pending => {
+            return .Err(RuntimeError.CameraNotReady)
+        }
+        SourceLifecycle.Replay { .. } => {
+            return .Err(RuntimeError.RecordingUnavailableForSource { source: Source.Replay })
+        }
+        SourceLifecycle.Camera { .. } | SourceLifecycle.Synthetic { .. } => {}
+    }
+    if !supervisor_recording_startable(r.recording) {
+        match r.recording {
+            RecordingLifecycle.Failed { fault, .. } if !fault.is_retryable() => {
+                return .Err(RuntimeError.RecordingNotRetryable)
+            }
+            _ => {
+                return .Err(RuntimeError.InvalidRecordingTransition {
+                    action: RecordingAction.Prepare
+                    state: r.recording
+                })
+            }
+        }
+    }
+    match supervisor_previous_recording_generation(r.recording) {
+        .Some(previous) if generation <= previous => {
+            return .Err(RuntimeError.StaleGeneration {
+                expected: previous
+                received: generation
+            })
+        }
+        _ => {}
+    }
+    match plan.first_step() {
+        .Some(stage) => {
+            r.recording = RecordingLifecycle.Preparing {
+                declaration
+                generation
+                plan
+                stage
+                deadline_ms: now_ms + stage.timeout_ms()
+            }
+        }
+        .None => {
+            r.recording = RecordingLifecycle.Starting { declaration, generation }
+        }
+    }
+    .Ok(())
+}
+
+pub fn Runtime.start_recording(
+    mut r: Runtime,
+    declaration: RecordingDeclaration,
+    generation: u64,
+) -> Result<(), RuntimeError> {
+    if generation == 0u64 {
+        return .Err(RuntimeError.InvalidGeneration { received: generation })
+    }
+    match r.acquisition {
+        SourceLifecycle.Closed | SourceLifecycle.Failed { .. } => {
+            return .Err(RuntimeError.SourceClosed)
+        }
+        SourceLifecycle.Camera { readiness, .. } if readiness is .Pending => {
+            return .Err(RuntimeError.CameraNotReady)
+        }
+        SourceLifecycle.Replay { .. } => {
+            return .Err(RuntimeError.RecordingUnavailableForSource { source: Source.Replay })
+        }
+        SourceLifecycle.Camera { .. } | SourceLifecycle.Synthetic { .. } => {}
+    }
+    if !supervisor_recording_startable(r.recording) {
+        match r.recording {
+            RecordingLifecycle.Failed { fault, .. } if !fault.is_retryable() => {
+                return .Err(RuntimeError.RecordingNotRetryable)
+            }
+            _ => {
+                return .Err(RuntimeError.InvalidRecordingTransition {
+                    action: RecordingAction.Start
+                    state: r.recording
+                })
+            }
+        }
+    }
+    match supervisor_previous_recording_generation(r.recording) {
+        .Some(previous) if generation <= previous => {
+            return .Err(RuntimeError.StaleGeneration {
+                expected: previous
+                received: generation
+            })
+        }
+        _ => {}
+    }
+    r.recording = RecordingLifecycle.Starting { declaration, generation }
+    .Ok(())
+}
+
+pub fn Runtime.advance_preparation(mut r: Runtime, now_ms: u64) -> Result<(), RuntimeError> {
+    let active = match r.recording {
+        RecordingLifecycle.Preparing {
+            declaration
+            generation
+            plan
+            stage
+            deadline_ms
+        } => (declaration, generation, plan, stage, deadline_ms),
+        _ => {
+            return .Err(RuntimeError.InvalidRecordingTransition {
+                action: RecordingAction.AdvancePreparation
+                state: r.recording
+            })
+        }
+    }
+    let declaration = active.0
+    let generation = active.1
+    let plan = active.2
+    let stage = active.3
+    let deadline_ms = active.4
+    if now_ms >= deadline_ms {
+        r.recording = RecordingLifecycle.Failed {
+            declaration
+            generation
+            stage: RecordingStage.Preparing
+            fault: RecordingFault.PreparationTimedOut
+        }
+        return .Ok(())
+    }
+    match plan.next_step(stage) {
+        .Some(next) => {
+            r.recording = RecordingLifecycle.Preparing {
+                declaration
+                generation
+                plan
+                stage: next
+                deadline_ms: now_ms + next.timeout_ms()
+            }
+            .Ok(())
+        }
+        .None => {
+            r.recording = RecordingLifecycle.Starting { declaration, generation }
+            .Ok(())
+        }
+    }
+}
+
+pub fn Runtime.expire_preparation(mut r: Runtime, now_ms: u64) -> Result<(), RuntimeError> {
+    match r.recording {
+        RecordingLifecycle.Preparing {
+            declaration
+            generation
+            deadline_ms
+            ..
+        } => {
+            if now_ms < deadline_ms {
+                return .Err(RuntimeError.RecordingDeadlineNotReached {
+                    deadline_ms
+                    now_ms
+                })
+            }
+            r.recording = RecordingLifecycle.Failed {
+                declaration
+                generation
+                stage: RecordingStage.Preparing
+                fault: RecordingFault.PreparationTimedOut
+            }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidRecordingTransition {
+            action: RecordingAction.ExpirePreparation
+            state: r.recording
+        })
+    }
+}
+
+pub fn Runtime.cancel_preparation(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.recording {
+        RecordingLifecycle.Preparing { declaration, .. } => {
+            r.recording = RecordingLifecycle.Idle { declaration }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidRecordingTransition {
+            action: RecordingAction.CancelPreparation
+            state: r.recording
+        })
+    }
+}
+
+pub fn Runtime.confirm_recording_started(
+    mut r: Runtime,
+    generation: u64,
+) -> Result<(), RuntimeError> {
+    match r.recording {
+        RecordingLifecycle.Starting {
+            declaration
+            generation: current
+        } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            r.recording = RecordingLifecycle.Recording { declaration, generation: current }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidRecordingTransition {
+            action: RecordingAction.ConfirmStarted
+            state: r.recording
+        })
+    }
+}
+
+pub fn Runtime.stop_recording(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.recording {
+        RecordingLifecycle.Recording { declaration, generation } => {
+            r.recording = RecordingLifecycle.Flushing { declaration, generation }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidRecordingTransition {
+            action: RecordingAction.Stop
+            state: r.recording
+        })
+    }
+}
+
+pub fn Runtime.complete_recording(
+    mut r: Runtime,
+    generation: u64,
+) -> Result<(), RuntimeError> {
+    match r.recording {
+        RecordingLifecycle.Flushing {
+            declaration
+            generation: current
+        } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            r.recording = RecordingLifecycle.Completed {
+                declaration
+                generation: current
+            }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidRecordingTransition {
+            action: RecordingAction.Complete
+            state: r.recording
+        })
+    }
+}
+
+pub fn Runtime.fail_recording(
+    mut r: Runtime,
+    generation: u64,
+    fault: RecordingFault,
+) -> Result<(), RuntimeError> {
+    let transition: Option<RecordingLifecycle> = match r.recording {
+        RecordingLifecycle.Preparing {
+            declaration
+            generation: current
+            ..
+        } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            Option.Some(RecordingLifecycle.Failed {
+                declaration
+                generation: current
+                stage: RecordingStage.Preparing
+                fault
+            })
+        }
+        RecordingLifecycle.Starting {
+            declaration
+            generation: current
+        } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            Option.Some(RecordingLifecycle.Failed {
+                declaration
+                generation: current
+                stage: RecordingStage.Starting
+                fault
+            })
+        }
+        RecordingLifecycle.Recording {
+            declaration
+            generation: current
+        } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            Option.Some(RecordingLifecycle.Failed {
+                declaration
+                generation: current
+                stage: RecordingStage.Recording
+                fault
+            })
+        }
+        RecordingLifecycle.Flushing {
+            declaration
+            generation: current
+        } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            Option.Some(RecordingLifecycle.Failed {
+                declaration
+                generation: current
+                stage: RecordingStage.Flushing
+                fault
+            })
+        }
+        RecordingLifecycle.Idle { .. }
+        | RecordingLifecycle.Completed { .. }
+        | RecordingLifecycle.Failed { .. } => Option.None
+    }
+    match transition {
+        .Some(next) => {
+            r.recording = next
+            .Ok(())
+        }
+        .None => .Err(RuntimeError.InvalidRecordingTransition {
+            action: RecordingAction.Fail
+            state: r.recording
+        })
+    }
+}
+
+pub fn Runtime.reset_recording(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.recording {
+        RecordingLifecycle.Completed { declaration, .. }
+        | RecordingLifecycle.Failed { declaration, .. } => {
+            r.recording = RecordingLifecycle.Idle { declaration }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidRecordingTransition {
+            action: RecordingAction.Reset
+            state: r.recording
+        })
+    }
+}
+
+pub fn Runtime.start_spool(mut r: Runtime, generation: u64) -> Result<(), RuntimeError> {
+    if generation == 0u64 {
+        return .Err(RuntimeError.InvalidGeneration { received: generation })
+    }
+    if !r.acquisition.is_open() {
+        return .Err(RuntimeError.SourceClosed)
+    }
+    match r.raw_spool {
+        RawSpoolLifecycle.Idle
+        | RawSpoolLifecycle.Completed { .. }
+        | RawSpoolLifecycle.Failed { .. } => {}
+        RawSpoolLifecycle.Spooling { .. } => {
+            return .Err(RuntimeError.InvalidSpoolTransition {
+                action: SpoolAction.Start
+                state: r.raw_spool
+            })
+        }
+    }
+    match supervisor_previous_spool_generation(r.raw_spool) {
+        .Some(previous) if generation <= previous => {
+            return .Err(RuntimeError.StaleGeneration {
+                expected: previous
+                received: generation
+            })
+        }
+        _ => {}
+    }
+    r.raw_spool = RawSpoolLifecycle.Spooling { generation }
+    .Ok(())
+}
+
+pub fn Runtime.complete_spool(mut r: Runtime, generation: u64) -> Result<(), RuntimeError> {
+    match r.raw_spool {
+        RawSpoolLifecycle.Spooling { generation: current } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            r.raw_spool = RawSpoolLifecycle.Completed { generation: current }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidSpoolTransition {
+            action: SpoolAction.Complete
+            state: r.raw_spool
+        })
+    }
+}
+
+pub fn Runtime.fail_spool(
+    mut r: Runtime,
+    generation: u64,
+    fault: RawSpoolFault,
+) -> Result<(), RuntimeError> {
+    match r.raw_spool {
+        RawSpoolLifecycle.Spooling { generation: current } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            r.raw_spool = RawSpoolLifecycle.Failed { generation: current, fault }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidSpoolTransition {
+            action: SpoolAction.Fail
+            state: r.raw_spool
+        })
+    }
+}
+
+pub fn Runtime.start_derived_output(
+    mut r: Runtime,
+    generation: u64,
+) -> Result<(), RuntimeError> {
+    if generation == 0u64 {
+        return .Err(RuntimeError.InvalidGeneration { received: generation })
+    }
+    match r.derived_output {
+        DerivedOutputLifecycle.Disabled
+        | DerivedOutputLifecycle.Completed { .. }
+        | DerivedOutputLifecycle.Failed { .. } => {}
+        DerivedOutputLifecycle.Preparing { .. }
+        | DerivedOutputLifecycle.Writing { .. }
+        | DerivedOutputLifecycle.Finalizing { .. } => {
+            return .Err(RuntimeError.InvalidDerivedOutputTransition {
+                action: DerivedOutputAction.Start
+                state: r.derived_output
+            })
+        }
+    }
+    match supervisor_previous_derived_generation(r.derived_output) {
+        .Some(previous) if generation <= previous => {
+            return .Err(RuntimeError.StaleGeneration {
+                expected: previous
+                received: generation
+            })
+        }
+        _ => {}
+    }
+    r.derived_output = DerivedOutputLifecycle.Preparing { generation }
+    .Ok(())
+}
+
+pub fn Runtime.begin_derived_writing(
+    mut r: Runtime,
+    generation: u64,
+) -> Result<(), RuntimeError> {
+    match r.derived_output {
+        DerivedOutputLifecycle.Preparing { generation: current } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            r.derived_output = DerivedOutputLifecycle.Writing { generation: current }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidDerivedOutputTransition {
+            action: DerivedOutputAction.BeginWriting
+            state: r.derived_output
+        })
+    }
+}
+
+pub fn Runtime.begin_derived_finalizing(
+    mut r: Runtime,
+    generation: u64,
+) -> Result<(), RuntimeError> {
+    match r.derived_output {
+        DerivedOutputLifecycle.Writing { generation: current } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            r.derived_output = DerivedOutputLifecycle.Finalizing { generation: current }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidDerivedOutputTransition {
+            action: DerivedOutputAction.BeginFinalizing
+            state: r.derived_output
+        })
+    }
+}
+
+pub fn Runtime.complete_derived_output(
+    mut r: Runtime,
+    generation: u64,
+) -> Result<(), RuntimeError> {
+    match r.derived_output {
+        DerivedOutputLifecycle.Finalizing { generation: current } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            r.derived_output = DerivedOutputLifecycle.Completed { generation: current }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidDerivedOutputTransition {
+            action: DerivedOutputAction.Complete
+            state: r.derived_output
+        })
+    }
+}
+
+pub fn Runtime.fail_derived_output(
+    mut r: Runtime,
+    generation: u64,
+    fault: DerivedFault,
+) -> Result<(), RuntimeError> {
+    let next: Option<DerivedOutputLifecycle> = match r.derived_output {
+        DerivedOutputLifecycle.Preparing { generation: current } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            Option.Some(DerivedOutputLifecycle.Failed { generation: current, fault })
+        }
+        DerivedOutputLifecycle.Writing { generation: current } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            Option.Some(DerivedOutputLifecycle.Failed { generation: current, fault })
+        }
+        DerivedOutputLifecycle.Finalizing { generation: current } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            Option.Some(DerivedOutputLifecycle.Failed { generation: current, fault })
+        }
+        DerivedOutputLifecycle.Disabled
+        | DerivedOutputLifecycle.Completed { .. }
+        | DerivedOutputLifecycle.Failed { .. } => Option.None
+    }
+    match next {
+        .Some(state) => {
+            r.derived_output = state
+            .Ok(())
+        }
+        .None => .Err(RuntimeError.InvalidDerivedOutputTransition {
+            action: DerivedOutputAction.Fail
+            state: r.derived_output
+        })
+    }
+}
+
+pub fn Runtime.disable_derived_output(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.derived_output {
+        DerivedOutputLifecycle.Disabled => .Err(RuntimeError.InvalidDerivedOutputTransition {
+            action: DerivedOutputAction.Disable
+            state: r.derived_output
+        }),
+        _ => {
+            r.derived_output = DerivedOutputLifecycle.Disabled
+            .Ok(())
+        }
+    }
+}
+
+pub fn Runtime.enable_rerun(mut r: Runtime, generation: u64) -> Result<(), RuntimeError> {
+    if generation == 0u64 {
+        return .Err(RuntimeError.InvalidGeneration { received: generation })
+    }
+    match r.rerun {
+        RerunChannelLifecycle.Disabled | RerunChannelLifecycle.Failed { .. } => {}
+        RerunChannelLifecycle.Connecting { .. } | RerunChannelLifecycle.Connected { .. } => {
+            return .Err(RuntimeError.InvalidRerunTransition {
+                action: RerunAction.Enable
+                state: r.rerun
+            })
+        }
+    }
+    match supervisor_previous_rerun_generation(r.rerun) {
+        .Some(previous) if generation <= previous => {
+            return .Err(RuntimeError.StaleGeneration {
+                expected: previous
+                received: generation
+            })
+        }
+        _ => {}
+    }
+    r.rerun = RerunChannelLifecycle.Connecting { generation }
+    .Ok(())
+}
+
+pub fn Runtime.rerun_connected(mut r: Runtime, generation: u64) -> Result<(), RuntimeError> {
+    match r.rerun {
+        RerunChannelLifecycle.Connecting { generation: current } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            r.rerun = RerunChannelLifecycle.Connected { generation: current }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidRerunTransition {
+            action: RerunAction.Connected
+            state: r.rerun
+        })
+    }
+}
+
+pub fn Runtime.fail_rerun(
+    mut r: Runtime,
+    generation: u64,
+    fault: DerivedFault,
+) -> Result<(), RuntimeError> {
+    let next: Option<RerunChannelLifecycle> = match r.rerun {
+        RerunChannelLifecycle.Connecting { generation: current } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            Option.Some(RerunChannelLifecycle.Failed { generation: current, fault })
+        }
+        RerunChannelLifecycle.Connected { generation: current } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            Option.Some(RerunChannelLifecycle.Failed { generation: current, fault })
+        }
+        RerunChannelLifecycle.Disabled | RerunChannelLifecycle.Failed { .. } => Option.None
+    }
+    match next {
+        .Some(state) => {
+            r.rerun = state
+            .Ok(())
+        }
+        .None => .Err(RuntimeError.InvalidRerunTransition {
+            action: RerunAction.Fail
+            state: r.rerun
+        })
+    }
+}
+
+pub fn Runtime.disable_rerun(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.rerun {
+        RerunChannelLifecycle.Disabled => .Err(RuntimeError.InvalidRerunTransition {
+            action: RerunAction.Disable
+            state: r.rerun
+        }),
+        _ => {
+            r.rerun = RerunChannelLifecycle.Disabled
+            .Ok(())
+        }
+    }
+}
+
+pub fn Runtime.load_replay(mut r: Runtime, generation: u64) -> Result<(), RuntimeError> {
+    if generation == 0u64 {
+        return .Err(RuntimeError.InvalidGeneration { received: generation })
+    }
+    match r.replay {
+        ReplayTransportLifecycle.Unloaded | ReplayTransportLifecycle.Failed { .. } => {}
+        ReplayTransportLifecycle.Loading { .. }
+        | ReplayTransportLifecycle.Ready { .. }
+        | ReplayTransportLifecycle.Playing { .. }
+        | ReplayTransportLifecycle.Paused { .. }
+        | ReplayTransportLifecycle.Seeking { .. } => {
+            return .Err(RuntimeError.InvalidReplayTransition {
+                action: ReplayAction.Load
+                state: r.replay
+            })
+        }
+    }
+    match supervisor_previous_replay_generation(r.replay) {
+        .Some(previous) if generation <= previous => {
+            return .Err(RuntimeError.StaleGeneration {
+                expected: previous
+                received: generation
+            })
+        }
+        _ => {}
+    }
+    r.replay = ReplayTransportLifecycle.Loading { generation }
+    r.replay_selection = ReplaySelection.Empty
+    .Ok(())
+}
+
+pub fn Runtime.replay_ready(mut r: Runtime, generation: u64) -> Result<(), RuntimeError> {
+    match r.replay {
+        ReplayTransportLifecycle.Loading { generation: current } => {
+            if current != generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            r.replay = ReplayTransportLifecycle.Ready { generation: current }
+            r.replay_selection = ReplaySelection.Loaded {
+                generation: current
+                looping: ReplayLoop.Off
+                range: ReplayRangeSelection.None
+            }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidReplayTransition {
+            action: ReplayAction.Ready
+            state: r.replay
+        })
+    }
+}
+
+pub fn Runtime.play_replay(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.replay {
+        ReplayTransportLifecycle.Ready { generation }
+        | ReplayTransportLifecycle.Paused { generation } => {
+            r.replay = ReplayTransportLifecycle.Playing { generation }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidReplayTransition {
+            action: ReplayAction.Play
+            state: r.replay
+        })
+    }
+}
+
+pub fn Runtime.pause_replay(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.replay {
+        ReplayTransportLifecycle.Playing { generation } => {
+            r.replay = ReplayTransportLifecycle.Paused { generation }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidReplayTransition {
+            action: ReplayAction.Pause
+            state: r.replay
+        })
+    }
+}
+
+priv fn supervisor_selection_allows_target(
+    selection: ReplaySelection,
+    target_sensor_time_us: u64,
+) -> bool {
+    match selection {
+        ReplaySelection.Empty => false,
+        ReplaySelection.Loaded { range, .. } => match range {
+            ReplayRangeSelection.None => true
+            ReplayRangeSelection.Selected { range } => {
+                target_sensor_time_us >= range.start_sensor_time_us
+                    && target_sensor_time_us < range.end_sensor_time_us_exclusive
+            }
+        }
+    }
+}
+
+pub fn Runtime.begin_replay_seek(
+    mut r: Runtime,
+    target_sensor_time_us: u64,
+) -> Result<(), RuntimeError> {
+    let resume_to = match r.replay {
+        ReplayTransportLifecycle.Ready { .. } => ReplayTransport.Ready,
+        ReplayTransportLifecycle.Playing { .. } => ReplayTransport.Playing,
+        ReplayTransportLifecycle.Paused { .. } => ReplayTransport.Paused,
+        _ => {
+            return .Err(RuntimeError.InvalidReplayTransition {
+                action: ReplayAction.BeginSeek
+                state: r.replay
+            })
+        }
+    }
+    let generation = match r.replay.generation() {
+        .Some(value) => value,
+        .None => {
+            return .Err(RuntimeError.InvalidReplayTransition {
+                action: ReplayAction.BeginSeek
+                state: r.replay
+            })
+        }
+    }
+    if !supervisor_selection_allows_target(r.replay_selection, target_sensor_time_us) {
+        return .Err(RuntimeError.ReplayTargetOutsideSelection)
+    }
+    r.replay = ReplayTransportLifecycle.Seeking {
+        generation
+        resume_to
+        target_sensor_time_us
+    }
+    .Ok(())
+}
+
+pub fn Runtime.complete_replay_seek(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.replay {
+        ReplayTransportLifecycle.Seeking { generation, resume_to, .. } => {
+            match resume_to {
+                ReplayTransport.Ready => {
+                    r.replay = ReplayTransportLifecycle.Ready { generation }
+                }
+                ReplayTransport.Playing => {
+                    r.replay = ReplayTransportLifecycle.Playing { generation }
+                }
+                ReplayTransport.Paused => {
+                    r.replay = ReplayTransportLifecycle.Paused { generation }
+                }
+            }
+            .Ok(())
+        }
+        _ => .Err(RuntimeError.InvalidReplayTransition {
+            action: ReplayAction.CompleteSeek
+            state: r.replay
+        })
+    }
+}
+
+pub fn Runtime.fail_replay(
+    mut r: Runtime,
+    generation: u64,
+    fault: ReplayFault,
+) -> Result<(), RuntimeError> {
+    let matches = match r.replay {
+        ReplayTransportLifecycle.Unloaded => false,
+        _ => supervisor_replay_generation_matches(r.replay, generation)
+    }
+    if !matches {
+        match r.replay.generation() {
+            .Some(current) => {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            .None => {
+                return .Err(RuntimeError.InvalidReplayTransition {
+                    action: ReplayAction.Fail
+                    state: r.replay
+                })
+            }
+        }
+    }
+    r.replay = ReplayTransportLifecycle.Failed { generation, fault }
+    r.replay_selection = ReplaySelection.Empty
+    .Ok(())
+}
+
+pub fn Runtime.unload_replay(mut r: Runtime) -> Result<(), RuntimeError> {
+    match r.replay {
+        ReplayTransportLifecycle.Unloaded => {
+            return .Err(RuntimeError.InvalidReplayTransition {
+                action: ReplayAction.Unload
+                state: r.replay
+            })
+        }
+        ReplayTransportLifecycle.Loading { .. }
+        | ReplayTransportLifecycle.Ready { .. }
+        | ReplayTransportLifecycle.Playing { .. }
+        | ReplayTransportLifecycle.Paused { .. }
+        | ReplayTransportLifecycle.Seeking { .. }
+        | ReplayTransportLifecycle.Failed { .. } => {}
+    }
+    r.replay = ReplayTransportLifecycle.Unloaded
+    r.replay_selection = ReplaySelection.Empty
+    .Ok(())
+}
+
+pub fn Runtime.set_replay_looping(
+    mut r: Runtime,
+    looping: ReplayLoop,
+) -> Result<(), RuntimeError> {
+    let selection_generation = match r.replay_selection {
+        ReplaySelection.Empty => return .Err(RuntimeError.ReplaySelectionUnavailable),
+        ReplaySelection.Loaded { generation, .. } => generation
+    }
+    match r.replay {
+        ReplayTransportLifecycle.Ready { generation }
+        | ReplayTransportLifecycle.Playing { generation }
+        | ReplayTransportLifecycle.Paused { generation } => {
+            if generation != selection_generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: generation
+                    received: selection_generation
+                })
+            }
+        }
+        _ => {
+            return .Err(RuntimeError.InvalidReplayTransition {
+                action: ReplayAction.SetLooping
+                state: r.replay
+            })
+        }
+    }
+    let range = match r.replay_selection {
+        ReplaySelection.Loaded { range, .. } => range,
+        ReplaySelection.Empty => ReplayRangeSelection.None
+    }
+    r.replay_selection = ReplaySelection.Loaded {
+        generation: selection_generation
+        looping
+        range
+    }
+    .Ok(())
+}
+
+pub fn Runtime.set_replay_range(
+    mut r: Runtime,
+    start_sensor_time_us: u64,
+    end_sensor_time_us_exclusive: u64,
+) -> Result<(), RuntimeError> {
+    if start_sensor_time_us >= end_sensor_time_us_exclusive {
+        return .Err(RuntimeError.InvalidReplayRange)
+    }
+    let selection_generation = match r.replay_selection {
+        ReplaySelection.Empty => return .Err(RuntimeError.ReplaySelectionUnavailable),
+        ReplaySelection.Loaded { generation, .. } => generation
+    }
+    match r.replay {
+        ReplayTransportLifecycle.Ready { generation }
+        | ReplayTransportLifecycle.Playing { generation }
+        | ReplayTransportLifecycle.Paused { generation } => {
+            if generation != selection_generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: generation
+                    received: selection_generation
+                })
+            }
+        }
+        _ => {
+            return .Err(RuntimeError.InvalidReplayTransition {
+                action: ReplayAction.SelectRange
+                state: r.replay
+            })
+        }
+    }
+    let looping = match r.replay_selection {
+        ReplaySelection.Loaded { looping, .. } => looping,
+        ReplaySelection.Empty => ReplayLoop.Off
+    }
+    r.replay_selection = ReplaySelection.Loaded {
+        generation: selection_generation
+        looping
+        range: ReplayRangeSelection.Selected {
+            range: ReplayRange {
+                start_sensor_time_us
+                end_sensor_time_us_exclusive
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn Runtime.clear_replay_range(mut r: Runtime) -> Result<(), RuntimeError> {
+    let selection_generation = match r.replay_selection {
+        ReplaySelection.Empty => return .Err(RuntimeError.ReplaySelectionUnavailable),
+        ReplaySelection.Loaded { generation, .. } => generation
+    }
+    match r.replay {
+        ReplayTransportLifecycle.Ready { generation }
+        | ReplayTransportLifecycle.Playing { generation }
+        | ReplayTransportLifecycle.Paused { generation } => {
+            if generation != selection_generation {
+                return .Err(RuntimeError.StaleGeneration {
+                    expected: generation
+                    received: selection_generation
+                })
+            }
+        }
+        _ => {
+            return .Err(RuntimeError.InvalidReplayTransition {
+                action: ReplayAction.ClearRange
+                state: r.replay
+            })
+        }
+    }
+    let looping = match r.replay_selection {
+        ReplaySelection.Loaded { looping, .. } => looping,
+        ReplaySelection.Empty => ReplayLoop.Off
+    }
+    r.replay_selection = ReplaySelection.Loaded {
+        generation: selection_generation
+        looping
+        range: ReplayRangeSelection.None
+    }
+    .Ok(())
+}

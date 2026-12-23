@@ -1,0 +1,1204 @@
+namespace prophesee_capture
+
+pub const MAX_SESSION_DIAGNOSTICS: u64 = 32u64
+pub const MAX_DIAGNOSTIC_DETAIL_BYTES: u64 = 4096u64
+pub const MAX_ACTIVE_NOTICES: u64 = 32u64
+
+@derive(Copy, Eq)
+pub enum DiagnosticSeverity {
+    Recoverable
+    DataIntegrity
+}
+
+@derive(Copy, Eq)
+pub enum DiagnosticGroup {
+    Device
+    Acquisition
+    Recording
+    Preview
+    Visualization
+}
+
+pub fn DiagnosticGroup.label(group: DiagnosticGroup) -> str {
+    match group {
+        DiagnosticGroup.Device => "device"
+        DiagnosticGroup.Acquisition => "acquisition"
+        DiagnosticGroup.Recording => "recording"
+        DiagnosticGroup.Preview => "preview"
+        DiagnosticGroup.Visualization => "visualization"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DiagnosticCategory {
+    CameraUnavailable
+    CameraBusy
+    CameraPermission
+    CameraRead
+    CameraDecode
+    CameraConfiguration
+    CameraUnsupported
+    CameraOpen
+    CameraReopen
+    CameraWorker
+    Recording
+    RecordingFailure
+    RecordingStart
+    RecordingStartDelivery
+    RecordingStop
+    RecordingSubmit
+    RecordingFinish
+    RecordingOverflow
+    RecordingAbort
+    RecordingDerivedStop
+    RecordingRawFinalize
+    RecordingDerivedOutput
+    Preview
+    PreviewInit
+    PreviewSettings
+    PreviewUpdate
+    PreviewFrame
+    Visualization
+    RerunError
+    Replay
+    ReplayAnalysis
+    ReplayWorker
+    Acquisition
+    Control
+    Command
+    Protocol
+    Configuration
+    ConfigurationUnavailable
+    ConfigurationStale
+    ConfigurationSubmission
+    ConfigurationOrphanCompletion
+    ConfigurationStaleCompletion
+    ConfigurationState
+    UnsupportedControl
+    Piezo
+    PiezoReconnect
+    PiezoSpool
+    HotPixel
+    HotPixelProfile
+    NativeWorker
+    WorkerExit
+    Worker
+}
+
+pub fn DiagnosticCategory.wire_name(category: DiagnosticCategory) -> str {
+    match category {
+        DiagnosticCategory.CameraUnavailable => "camera_unavailable"
+        DiagnosticCategory.CameraBusy => "camera_busy"
+        DiagnosticCategory.CameraPermission => "camera_permission"
+        DiagnosticCategory.CameraRead => "camera_read"
+        DiagnosticCategory.CameraDecode => "camera_decode"
+        DiagnosticCategory.CameraConfiguration => "camera_configuration"
+        DiagnosticCategory.CameraUnsupported => "camera_unsupported"
+        DiagnosticCategory.CameraOpen => "camera_open"
+        DiagnosticCategory.CameraReopen => "camera_reopen"
+        DiagnosticCategory.CameraWorker => "camera_worker"
+        DiagnosticCategory.Recording => "recording"
+        DiagnosticCategory.RecordingFailure => "recording_failure"
+        DiagnosticCategory.RecordingStart => "recording_start"
+        DiagnosticCategory.RecordingStartDelivery => "recording_start_delivery"
+        DiagnosticCategory.RecordingStop => "recording_stop"
+        DiagnosticCategory.RecordingSubmit => "recording_submit"
+        DiagnosticCategory.RecordingFinish => "recording_finish"
+        DiagnosticCategory.RecordingOverflow => "recording_overflow"
+        DiagnosticCategory.RecordingAbort => "recording_abort"
+        DiagnosticCategory.RecordingDerivedStop => "recording_derived_stop"
+        DiagnosticCategory.RecordingRawFinalize => "recording_raw_finalize"
+        DiagnosticCategory.RecordingDerivedOutput => "recording_derived_output"
+        DiagnosticCategory.Preview => "preview"
+        DiagnosticCategory.PreviewInit => "preview_init"
+        DiagnosticCategory.PreviewSettings => "preview_settings"
+        DiagnosticCategory.PreviewUpdate => "preview_update"
+        DiagnosticCategory.PreviewFrame => "preview_frame"
+        DiagnosticCategory.Visualization => "visualization"
+        DiagnosticCategory.RerunError => "rerun_error"
+        DiagnosticCategory.Replay => "replay"
+        DiagnosticCategory.ReplayAnalysis => "replay_analysis"
+        DiagnosticCategory.ReplayWorker => "replay_worker"
+        DiagnosticCategory.Acquisition => "acquisition"
+        DiagnosticCategory.Control => "control"
+        DiagnosticCategory.Command => "command"
+        DiagnosticCategory.Protocol => "protocol"
+        DiagnosticCategory.Configuration => "configuration"
+        DiagnosticCategory.ConfigurationUnavailable => "configuration_unavailable"
+        DiagnosticCategory.ConfigurationStale => "configuration_stale"
+        DiagnosticCategory.ConfigurationSubmission => "configuration_submission"
+        DiagnosticCategory.ConfigurationOrphanCompletion => "configuration_orphan_completion"
+        DiagnosticCategory.ConfigurationStaleCompletion => "configuration_stale_completion"
+        DiagnosticCategory.ConfigurationState => "configuration_state"
+        DiagnosticCategory.UnsupportedControl => "unsupported_control"
+        DiagnosticCategory.Piezo => "piezo"
+        DiagnosticCategory.PiezoReconnect => "piezo_reconnect"
+        DiagnosticCategory.PiezoSpool => "piezo_spool"
+        DiagnosticCategory.HotPixel => "hot_pixel"
+        DiagnosticCategory.HotPixelProfile => "hot_pixel_profile"
+        DiagnosticCategory.NativeWorker => "native_worker"
+        DiagnosticCategory.WorkerExit => "worker_exit"
+        DiagnosticCategory.Worker => "worker"
+    }
+}
+
+pub fn DiagnosticCategory.from_wire(value: str) -> Option<DiagnosticCategory> {
+    match value {
+        "camera_unavailable" => .Some(DiagnosticCategory.CameraUnavailable)
+        "camera_busy" => .Some(DiagnosticCategory.CameraBusy)
+        "camera_permission" => .Some(DiagnosticCategory.CameraPermission)
+        "camera_read" => .Some(DiagnosticCategory.CameraRead)
+        "camera_decode" => .Some(DiagnosticCategory.CameraDecode)
+        "camera_configuration" => .Some(DiagnosticCategory.CameraConfiguration)
+        "camera_unsupported" => .Some(DiagnosticCategory.CameraUnsupported)
+        "camera_open" => .Some(DiagnosticCategory.CameraOpen)
+        "camera_reopen" => .Some(DiagnosticCategory.CameraReopen)
+        "camera_worker" => .Some(DiagnosticCategory.CameraWorker)
+        "recording" => .Some(DiagnosticCategory.Recording)
+        "recording_failure" => .Some(DiagnosticCategory.RecordingFailure)
+        "recording_start" => .Some(DiagnosticCategory.RecordingStart)
+        "recording_start_delivery" => .Some(DiagnosticCategory.RecordingStartDelivery)
+        "recording_stop" => .Some(DiagnosticCategory.RecordingStop)
+        "recording_submit" => .Some(DiagnosticCategory.RecordingSubmit)
+        "recording_finish" => .Some(DiagnosticCategory.RecordingFinish)
+        "recording_overflow" => .Some(DiagnosticCategory.RecordingOverflow)
+        "recording_abort" => .Some(DiagnosticCategory.RecordingAbort)
+        "recording_derived_stop" => .Some(DiagnosticCategory.RecordingDerivedStop)
+        "recording_raw_finalize" => .Some(DiagnosticCategory.RecordingRawFinalize)
+        "recording_derived_output" => .Some(DiagnosticCategory.RecordingDerivedOutput)
+        "preview" => .Some(DiagnosticCategory.Preview)
+        "preview_init" => .Some(DiagnosticCategory.PreviewInit)
+        "preview_settings" => .Some(DiagnosticCategory.PreviewSettings)
+        "preview_update" => .Some(DiagnosticCategory.PreviewUpdate)
+        "preview_frame" => .Some(DiagnosticCategory.PreviewFrame)
+        "visualization" => .Some(DiagnosticCategory.Visualization)
+        "rerun_error" => .Some(DiagnosticCategory.RerunError)
+        "replay" => .Some(DiagnosticCategory.Replay)
+        "replay_analysis" => .Some(DiagnosticCategory.ReplayAnalysis)
+        "replay_worker" => .Some(DiagnosticCategory.ReplayWorker)
+        "acquisition" => .Some(DiagnosticCategory.Acquisition)
+        "control" => .Some(DiagnosticCategory.Control)
+        "command" => .Some(DiagnosticCategory.Command)
+        "protocol" => .Some(DiagnosticCategory.Protocol)
+        "configuration" => .Some(DiagnosticCategory.Configuration)
+        "configuration_unavailable" => .Some(DiagnosticCategory.ConfigurationUnavailable)
+        "configuration_stale" => .Some(DiagnosticCategory.ConfigurationStale)
+        "configuration_submission" => .Some(DiagnosticCategory.ConfigurationSubmission)
+        "configuration_orphan_completion" => .Some(DiagnosticCategory.ConfigurationOrphanCompletion)
+        "configuration_stale_completion" => .Some(DiagnosticCategory.ConfigurationStaleCompletion)
+        "configuration_state" => .Some(DiagnosticCategory.ConfigurationState)
+        "unsupported_control" => .Some(DiagnosticCategory.UnsupportedControl)
+        "piezo" => .Some(DiagnosticCategory.Piezo)
+        "piezo_reconnect" => .Some(DiagnosticCategory.PiezoReconnect)
+        "piezo_spool" => .Some(DiagnosticCategory.PiezoSpool)
+        "hot_pixel" => .Some(DiagnosticCategory.HotPixel)
+        "hot_pixel_profile" => .Some(DiagnosticCategory.HotPixelProfile)
+        "native_worker" => .Some(DiagnosticCategory.NativeWorker)
+        "worker_exit" => .Some(DiagnosticCategory.WorkerExit)
+        "worker" => .Some(DiagnosticCategory.Worker)
+        _ => .None
+    }
+}
+
+pub fn DiagnosticCategory.group(category: DiagnosticCategory) -> DiagnosticGroup {
+    match category {
+        DiagnosticCategory.Piezo
+        | DiagnosticCategory.PiezoReconnect
+        | DiagnosticCategory.PiezoSpool
+        | DiagnosticCategory.HotPixel
+        | DiagnosticCategory.HotPixelProfile => DiagnosticGroup.Device,
+        DiagnosticCategory.Recording
+        | DiagnosticCategory.RecordingFailure
+        | DiagnosticCategory.RecordingStart
+        | DiagnosticCategory.RecordingStartDelivery
+        | DiagnosticCategory.RecordingStop
+        | DiagnosticCategory.RecordingSubmit
+        | DiagnosticCategory.RecordingFinish
+        | DiagnosticCategory.RecordingOverflow
+        | DiagnosticCategory.RecordingAbort
+        | DiagnosticCategory.RecordingDerivedStop
+        | DiagnosticCategory.RecordingRawFinalize
+        | DiagnosticCategory.RecordingDerivedOutput => DiagnosticGroup.Recording,
+        DiagnosticCategory.Preview
+        | DiagnosticCategory.PreviewInit
+        | DiagnosticCategory.PreviewSettings
+        | DiagnosticCategory.PreviewUpdate
+        | DiagnosticCategory.PreviewFrame => DiagnosticGroup.Preview,
+        DiagnosticCategory.Visualization
+        | DiagnosticCategory.RerunError
+        | DiagnosticCategory.Replay
+        | DiagnosticCategory.ReplayAnalysis
+        | DiagnosticCategory.ReplayWorker => DiagnosticGroup.Visualization,
+        DiagnosticCategory.CameraUnavailable
+        | DiagnosticCategory.CameraBusy
+        | DiagnosticCategory.CameraPermission
+        | DiagnosticCategory.CameraRead
+        | DiagnosticCategory.CameraDecode
+        | DiagnosticCategory.CameraConfiguration
+        | DiagnosticCategory.CameraUnsupported
+        | DiagnosticCategory.CameraOpen
+        | DiagnosticCategory.CameraReopen
+        | DiagnosticCategory.CameraWorker
+        | DiagnosticCategory.Acquisition
+        | DiagnosticCategory.Control
+        | DiagnosticCategory.Command
+        | DiagnosticCategory.Protocol
+        | DiagnosticCategory.Configuration
+        | DiagnosticCategory.ConfigurationUnavailable
+        | DiagnosticCategory.ConfigurationStale
+        | DiagnosticCategory.ConfigurationSubmission
+        | DiagnosticCategory.ConfigurationOrphanCompletion
+        | DiagnosticCategory.ConfigurationStaleCompletion
+        | DiagnosticCategory.ConfigurationState
+        | DiagnosticCategory.UnsupportedControl
+        | DiagnosticCategory.NativeWorker
+        | DiagnosticCategory.WorkerExit
+        | DiagnosticCategory.Worker => DiagnosticGroup.Acquisition,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DiagnosticKind {
+    CameraUnavailable
+    CameraBusy
+    CameraPermissionDenied
+    CameraCommunicationFailure
+    CameraDecodeFailure
+    CameraConfigurationFailure
+    CameraUnsupported
+    CameraOpenFailure
+    RecordingFailure
+    RecordingDerivedOutputFailure
+    PreviewFailure
+    VisualizationFailure
+    ReplayFailure
+    WorkerFailure
+}
+
+pub fn DiagnosticKind.from_category(category: DiagnosticCategory) -> DiagnosticKind {
+    match category {
+        DiagnosticCategory.CameraUnavailable => DiagnosticKind.CameraUnavailable
+        DiagnosticCategory.CameraBusy => DiagnosticKind.CameraBusy
+        DiagnosticCategory.CameraPermission => DiagnosticKind.CameraPermissionDenied
+        DiagnosticCategory.CameraRead => DiagnosticKind.CameraCommunicationFailure
+        DiagnosticCategory.CameraDecode => DiagnosticKind.CameraDecodeFailure
+        DiagnosticCategory.CameraConfiguration => DiagnosticKind.CameraConfigurationFailure
+        DiagnosticCategory.CameraUnsupported => DiagnosticKind.CameraUnsupported
+        DiagnosticCategory.CameraOpen | DiagnosticCategory.CameraReopen => {
+            DiagnosticKind.CameraOpenFailure
+        }
+        DiagnosticCategory.CameraWorker => DiagnosticKind.WorkerFailure
+        DiagnosticCategory.Recording
+        | DiagnosticCategory.RecordingFailure
+        | DiagnosticCategory.RecordingStart
+        | DiagnosticCategory.RecordingStartDelivery
+        | DiagnosticCategory.RecordingStop
+        | DiagnosticCategory.RecordingFinish
+        | DiagnosticCategory.RecordingAbort
+        | DiagnosticCategory.RecordingDerivedStop
+        | DiagnosticCategory.RecordingRawFinalize => DiagnosticKind.RecordingFailure,
+        DiagnosticCategory.RecordingSubmit
+        | DiagnosticCategory.RecordingOverflow
+        | DiagnosticCategory.RecordingDerivedOutput => {
+            DiagnosticKind.RecordingDerivedOutputFailure
+        }
+        DiagnosticCategory.Preview
+        | DiagnosticCategory.PreviewInit
+        | DiagnosticCategory.PreviewSettings
+        | DiagnosticCategory.PreviewUpdate
+        | DiagnosticCategory.PreviewFrame => DiagnosticKind.PreviewFailure,
+        DiagnosticCategory.Visualization | DiagnosticCategory.RerunError => {
+            DiagnosticKind.VisualizationFailure
+        }
+        DiagnosticCategory.Replay
+        | DiagnosticCategory.ReplayAnalysis
+        | DiagnosticCategory.ReplayWorker => DiagnosticKind.ReplayFailure,
+        DiagnosticCategory.Acquisition
+        | DiagnosticCategory.Control
+        | DiagnosticCategory.Command
+        | DiagnosticCategory.Protocol
+        | DiagnosticCategory.Configuration
+        | DiagnosticCategory.ConfigurationUnavailable
+        | DiagnosticCategory.ConfigurationStale
+        | DiagnosticCategory.ConfigurationSubmission
+        | DiagnosticCategory.ConfigurationOrphanCompletion
+        | DiagnosticCategory.ConfigurationStaleCompletion
+        | DiagnosticCategory.ConfigurationState
+        | DiagnosticCategory.UnsupportedControl
+        | DiagnosticCategory.Piezo
+        | DiagnosticCategory.PiezoReconnect
+        | DiagnosticCategory.PiezoSpool
+        | DiagnosticCategory.HotPixel
+        | DiagnosticCategory.HotPixelProfile
+        | DiagnosticCategory.NativeWorker
+        | DiagnosticCategory.WorkerExit
+        | DiagnosticCategory.Worker => DiagnosticKind.WorkerFailure,
+    }
+}
+
+pub fn DiagnosticCategory.kind(category: DiagnosticCategory) -> DiagnosticKind {
+    DiagnosticKind.from_category(category)
+}
+
+pub fn DiagnosticCategory.severity(category: DiagnosticCategory) -> DiagnosticSeverity {
+    category.kind().severity()
+}
+
+pub fn DiagnosticKind.severity(kind: DiagnosticKind) -> DiagnosticSeverity {
+    match kind {
+        DiagnosticKind.RecordingFailure => DiagnosticSeverity.DataIntegrity
+        DiagnosticKind.CameraUnavailable
+        | DiagnosticKind.CameraBusy
+        | DiagnosticKind.CameraPermissionDenied
+        | DiagnosticKind.CameraCommunicationFailure
+        | DiagnosticKind.CameraDecodeFailure
+        | DiagnosticKind.CameraConfigurationFailure
+        | DiagnosticKind.CameraUnsupported
+        | DiagnosticKind.CameraOpenFailure
+        | DiagnosticKind.RecordingDerivedOutputFailure
+        | DiagnosticKind.PreviewFailure
+        | DiagnosticKind.VisualizationFailure
+        | DiagnosticKind.ReplayFailure
+        | DiagnosticKind.WorkerFailure => DiagnosticSeverity.Recoverable,
+    }
+}
+
+pub fn DiagnosticKind.can_retry_camera(kind: DiagnosticKind) -> bool {
+    match kind {
+        DiagnosticKind.CameraUnavailable
+        | DiagnosticKind.CameraBusy
+        | DiagnosticKind.CameraPermissionDenied
+        | DiagnosticKind.CameraCommunicationFailure
+        | DiagnosticKind.CameraDecodeFailure
+        | DiagnosticKind.CameraConfigurationFailure
+        | DiagnosticKind.CameraUnsupported
+        | DiagnosticKind.CameraOpenFailure => true,
+        DiagnosticKind.RecordingFailure
+        | DiagnosticKind.RecordingDerivedOutputFailure
+        | DiagnosticKind.PreviewFailure
+        | DiagnosticKind.VisualizationFailure
+        | DiagnosticKind.ReplayFailure
+        | DiagnosticKind.WorkerFailure => false,
+    }
+}
+
+pub fn DiagnosticKind.title(kind: DiagnosticKind) -> str {
+    match kind {
+        DiagnosticKind.CameraUnavailable => "No camera connected"
+        DiagnosticKind.CameraBusy => "Camera is in use"
+        DiagnosticKind.CameraPermissionDenied => "Camera access was denied"
+        DiagnosticKind.CameraCommunicationFailure => "Camera communication failed"
+        DiagnosticKind.CameraDecodeFailure => "Camera decode failed"
+        DiagnosticKind.CameraConfigurationFailure => "Camera configuration failed"
+        DiagnosticKind.CameraUnsupported => "Unsupported camera"
+        DiagnosticKind.CameraOpenFailure => "Unable to open the camera"
+        DiagnosticKind.RecordingFailure => "Recording failed"
+        DiagnosticKind.RecordingDerivedOutputFailure => "Derived MCAP unavailable"
+        DiagnosticKind.PreviewFailure => "Preview failed"
+        DiagnosticKind.VisualizationFailure => "Rerun connection failed"
+        DiagnosticKind.ReplayFailure => "Replay failed"
+        DiagnosticKind.WorkerFailure => "Capture session failed"
+    }
+}
+
+pub fn DiagnosticKind.cause(kind: DiagnosticKind) -> str {
+    match kind {
+        DiagnosticKind.CameraUnavailable => "Neither an EVK4 nor an EVK3 HD camera was found."
+        DiagnosticKind.CameraBusy => "Another application is using the camera."
+        DiagnosticKind.CameraPermissionDenied => {
+            "The operating system denied access to the camera USB device."
+        }
+        DiagnosticKind.CameraCommunicationFailure => {
+            "The camera returned a USB or register communication error."
+        }
+        DiagnosticKind.CameraDecodeFailure => {
+            "The camera stream could not be decoded into event data."
+        }
+        DiagnosticKind.CameraConfigurationFailure => {
+            "The camera rejected or failed a sensor configuration request."
+        }
+        DiagnosticKind.CameraUnsupported => {
+            "The connected USB device is not a supported Prophesee camera."
+        }
+        DiagnosticKind.CameraOpenFailure => "The camera could not be opened."
+        DiagnosticKind.RecordingFailure => {
+            "The recording could not be completed; the output may be incomplete."
+        }
+        DiagnosticKind.RecordingDerivedOutputFailure => {
+            "Raw EVT3 evidence continued while the derived event MCAP output failed."
+        }
+        DiagnosticKind.PreviewFailure => "The preview reported an error."
+        DiagnosticKind.VisualizationFailure => "Rerun reported an error."
+        DiagnosticKind.ReplayFailure => "Replay reported an error."
+        DiagnosticKind.WorkerFailure => "The capture session stopped with an error."
+    }
+}
+
+pub fn DiagnosticKind.recovery(kind: DiagnosticKind) -> str {
+    match kind {
+        DiagnosticKind.CameraUnavailable => {
+            "Connect an EVK4 or EVK3 HD over USB, then retry. Synthetic preview remains available without a camera."
+        }
+        DiagnosticKind.CameraBusy => "Close other applications using the camera, then retry."
+        DiagnosticKind.CameraPermissionDenied => {
+            "Check USB access permissions for Prophesee Capture, then retry."
+        }
+        DiagnosticKind.CameraCommunicationFailure => {
+            "Check the USB connection and power, then retry."
+        }
+        DiagnosticKind.CameraDecodeFailure => {
+            "Restart capture and retry the camera connection."
+        }
+        DiagnosticKind.CameraConfigurationFailure => {
+            "Reconnect the camera, then apply the settings again."
+        }
+        DiagnosticKind.CameraUnsupported => {
+            "Connect a supported EVK4 or EVK3 HD camera, then retry."
+        }
+        DiagnosticKind.CameraOpenFailure => {
+            "Check the camera connection, then retry."
+        }
+        DiagnosticKind.RecordingFailure => {
+            "Stop capture and inspect the output before starting another recording."
+        }
+        DiagnosticKind.RecordingDerivedOutputFailure => {
+            "Raw EVT3 evidence remains available; inspect or recover the derived MCAP from the raw file."
+        }
+        DiagnosticKind.PreviewFailure => "Restart preview after checking the technical details."
+        DiagnosticKind.VisualizationFailure => {
+            "Check the Rerun connection and retry it from the capture controls."
+        }
+        DiagnosticKind.ReplayFailure => {
+            "Check the recording and replay details before retrying."
+        }
+        DiagnosticKind.WorkerFailure => {
+            "Review the technical details before retrying the session."
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Provider {
+    Unknown
+    Prophesee
+    Bench
+    System
+}
+
+@derive(Copy, Eq)
+pub enum DeviceModel {
+    Unknown
+    Evk4
+    Evk3Hd
+    WaveformGenerator
+    Oscilloscope
+    Piezo
+    Display
+}
+
+@derive(Copy, Eq)
+pub enum SerialDisclosure {
+    Unknown
+    Unavailable
+    Redacted
+}
+
+@derive(Copy, Eq)
+pub struct DeviceIdentity {
+    pub provider: Provider = Provider.Unknown
+    pub model: DeviceModel = DeviceModel.Unknown
+    pub serial: SerialDisclosure = SerialDisclosure.Unknown
+}
+
+pub fn DeviceIdentity.serial_label(identity: DeviceIdentity) -> str {
+    match identity.serial {
+        SerialDisclosure.Unknown => "unknown"
+        SerialDisclosure.Unavailable => "unavailable"
+        SerialDisclosure.Redacted => "[redacted]"
+    }
+}
+
+pub fn diagnostics_bounded_text(value: str, maximum_bytes: u64) -> str {
+    if value.len() <= maximum_bytes {
+        return value.clone()
+    }
+    let end = value.floor_char_boundary(maximum_bytes)
+    let prefix: view str = value[0..end]
+    prefix.to_owned()
+}
+
+priv fn diagnostics_segment_sensitive(part: str) -> bool {
+    part.contains("password=")
+        || part.contains("Password=")
+        || part.contains("token=")
+        || part.contains("Token=")
+        || part.contains("secret=")
+        || part.contains("Secret=")
+        || part.contains("authorization:")
+        || part.contains("Authorization:")
+        || part.contains("bearer ")
+        || part.contains("Bearer ")
+        || part.contains("api_key=")
+        || part.contains("apikey=")
+        || part.contains("credential=")
+        || part.contains("cookie=")
+        || part.contains("serial=")
+        || part.contains("Serial=")
+}
+
+priv fn diagnostics_redact_segment(part: str) -> str {
+    let trimmed = part.trim()
+    if diagnostics_segment_sensitive(trimmed) {
+        return "[redacted]"
+    }
+    trimmed.clone()
+}
+
+priv fn diagnostics_contains_segment(segments: Vec<str>, candidate: str) -> bool {
+    for i in 0..segments.len() {
+        match segments.get_view(i) {
+            .Some(existing) => {
+                if existing == candidate {
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+pub fn diagnostics_redact_text(text: str) -> str {
+    let parts = text.split(";")
+    let segments: Vec<str> = []
+    for part in parts {
+        let trimmed = part.trim()
+        if trimmed.len() > 0u64 {
+            let redacted = diagnostics_redact_segment(trimmed)
+            if !diagnostics_contains_segment(segments, redacted) {
+                segments.push(redacted)
+            }
+        }
+    }
+    std.text.join(segments, "; ")
+}
+
+@derive(Eq)
+pub struct SessionDiagnostic {
+    pub category: DiagnosticCategory
+    pub kind: DiagnosticKind
+    pub group: DiagnosticGroup
+    pub device: DeviceIdentity
+    pub detail: str
+}
+
+pub fn SessionDiagnostic.new(
+    category: DiagnosticCategory,
+    device: DeviceIdentity,
+    detail: str,
+) -> SessionDiagnostic {
+    let redacted = diagnostics_redact_text(detail)
+    let bounded = diagnostics_bounded_text(redacted, MAX_DIAGNOSTIC_DETAIL_BYTES)
+    SessionDiagnostic {
+        category
+        kind: category.kind()
+        group: category.group()
+        device
+        detail: bounded
+    }
+}
+
+pub fn SessionDiagnostic.from_category(
+    category: DiagnosticCategory,
+    device: DeviceIdentity,
+    detail: str,
+) -> SessionDiagnostic {
+    SessionDiagnostic.new(category, device, detail)
+}
+
+pub fn SessionDiagnostic.from_terminal(
+    source: Source,
+    device: DeviceIdentity,
+    detail: str,
+) -> SessionDiagnostic {
+    let category = match source {
+        Source.Camera => DiagnosticCategory.CameraWorker
+        Source.Replay => DiagnosticCategory.ReplayWorker
+        Source.Synthetic => DiagnosticCategory.WorkerExit
+    }
+    SessionDiagnostic.new(category, device, detail)
+}
+
+pub fn SessionDiagnostic.is_duplicate_of(
+    diagnostic: SessionDiagnostic,
+    other: SessionDiagnostic,
+) -> bool {
+    diagnostic.category == other.category && diagnostic.detail == other.detail
+}
+
+pub fn SessionDiagnostic.title(diagnostic: SessionDiagnostic) -> str {
+    diagnostic.kind.title()
+}
+
+pub fn SessionDiagnostic.cause(diagnostic: SessionDiagnostic) -> str {
+    diagnostic.kind.cause()
+}
+
+pub fn SessionDiagnostic.recovery(diagnostic: SessionDiagnostic) -> str {
+    diagnostic.kind.recovery()
+}
+
+pub fn SessionDiagnostic.severity(diagnostic: SessionDiagnostic) -> DiagnosticSeverity {
+    diagnostic.kind.severity()
+}
+
+pub fn SessionDiagnostic.can_retry_camera(diagnostic: SessionDiagnostic) -> bool {
+    diagnostic.kind.can_retry_camera()
+}
+
+pub fn SessionDiagnostic.display_detail(diagnostic: SessionDiagnostic) -> str {
+    diagnostics_redact_text(diagnostic.detail)
+}
+
+@derive(Copy, Eq)
+pub enum DiagnosticAdmission {
+    Recorded(u64)
+    Duplicate(u64)
+    Capacity
+}
+
+pub fn DiagnosticAdmission.index(admission: DiagnosticAdmission) -> Option<u64> {
+    match admission {
+        DiagnosticAdmission.Recorded(index) | DiagnosticAdmission.Duplicate(index) => {
+            .Some(index)
+        }
+        DiagnosticAdmission.Capacity => .None
+    }
+}
+
+@derive(Eq)
+pub struct DiagnosticRegistry {
+    pub entries: Vec<SessionDiagnostic>
+    pub limit: u64
+    pub total_recorded: u64
+    pub total_deduplicated: u64
+}
+
+pub fn DiagnosticRegistry.new() -> DiagnosticRegistry {
+    let entries: Vec<SessionDiagnostic> = []
+    DiagnosticRegistry {
+        entries
+        limit: MAX_SESSION_DIAGNOSTICS
+        total_recorded: 0u64
+        total_deduplicated: 0u64
+    }
+}
+
+pub fn DiagnosticRegistry.len(registry: DiagnosticRegistry) -> u64 {
+    registry.entries.len()
+}
+
+pub fn DiagnosticRegistry.is_empty(registry: DiagnosticRegistry) -> bool {
+    registry.entries.len() == 0u64
+}
+
+pub fn DiagnosticRegistry.total_recorded(registry: DiagnosticRegistry) -> u64 {
+    registry.total_recorded
+}
+
+pub fn DiagnosticRegistry.total_deduplicated(registry: DiagnosticRegistry) -> u64 {
+    registry.total_deduplicated
+}
+
+pub fn DiagnosticRegistry.clear(mut registry: DiagnosticRegistry) {
+    registry.entries.clear()
+}
+
+priv fn diagnostics_find_duplicate(
+    entries: Vec<SessionDiagnostic>,
+    category: DiagnosticCategory,
+    detail: str,
+) -> Option<u64> {
+    for i in 0..entries.len() {
+        match entries.get_view(i) {
+            .Some(existing) => {
+                if existing.category == category && existing.detail == detail {
+                    return .Some(i)
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+pub fn DiagnosticRegistry.record(
+    mut registry: DiagnosticRegistry,
+    move diagnostic: SessionDiagnostic,
+) -> DiagnosticAdmission {
+    match diagnostics_find_duplicate(
+        registry.entries,
+        diagnostic.category,
+        diagnostic.detail,
+    ) {
+        .Some(index) => {
+            registry.total_deduplicated += 1u64
+            DiagnosticAdmission.Duplicate(index)
+        }
+        .None => {
+            if registry.entries.len() >= registry.limit {
+                return DiagnosticAdmission.Capacity
+            }
+            let index = registry.entries.len()
+            registry.entries.push(diagnostic)
+            registry.total_recorded += 1u64
+            DiagnosticAdmission.Recorded(index)
+        }
+    }
+}
+
+pub fn DiagnosticRegistry.primary(
+    registry: DiagnosticRegistry,
+) -> Option<DiagnosticCategory> {
+    for i in 0..registry.entries.len() {
+        match registry.entries.get_view(i) {
+            .Some(entry) => {
+                if DiagnosticKind.severity(entry.kind) is .DataIntegrity {
+                    return .Some(entry.category)
+                }
+            }
+            .None => {}
+        }
+    }
+    match registry.entries.get_view(0) {
+        .Some(entry) => .Some(entry.category),
+        .None => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NoticeSeverity {
+    Progress
+    Warning
+    Failure
+}
+
+pub fn NoticeSeverity.is_problem(severity: NoticeSeverity) -> bool {
+    match severity {
+        NoticeSeverity.Warning | NoticeSeverity.Failure => true
+        NoticeSeverity.Progress => false
+    }
+}
+
+pub fn NoticeSeverity.alert_class(severity: NoticeSeverity) -> AlertClass {
+    match severity {
+        NoticeSeverity.Progress => AlertClass.Status
+        NoticeSeverity.Warning => AlertClass.Advisory
+        NoticeSeverity.Failure => AlertClass.ActionableError
+    }
+}
+
+pub fn NoticeSeverity.placement(severity: NoticeSeverity) -> NoticePlacement {
+    match severity {
+        NoticeSeverity.Progress => NoticePlacement.StatusLine
+        NoticeSeverity.Warning => NoticePlacement.Overlay
+        NoticeSeverity.Failure => NoticePlacement.SideTray
+    }
+}
+
+priv fn diagnostics_severity_rank(severity: NoticeSeverity) -> u8 {
+    match severity {
+        NoticeSeverity.Progress => 0u8
+        NoticeSeverity.Warning => 1u8
+        NoticeSeverity.Failure => 2u8
+    }
+}
+
+@derive(Copy, Eq)
+pub enum AlertClass {
+    Status
+    Advisory
+    ActionableError
+}
+
+pub fn AlertClass.is_actionable(class: AlertClass) -> bool {
+    match class {
+        AlertClass.ActionableError => true
+        AlertClass.Status | AlertClass.Advisory => false
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NoticeTopic {
+    Preview
+    Recording
+    Rerun
+    Session
+}
+
+@derive(Copy, Eq)
+pub enum NoticeCode {
+    CommandPending
+    CommandRejected
+    CommandSettled
+    RecordingStarted
+    RecordingStopped
+    RecordingFailed
+    ContextInvalidated
+    SessionEnded
+    HardwareBlocked
+    HardwareAmbiguous
+    PreparationFailed
+    SettingsRecovered
+    SettingsInvalid
+    BridgeClosed
+    BridgeRejected
+    VoiceUnmatched
+    VoiceDisabled
+    SessionRejected
+}
+
+@derive(Copy, Eq)
+pub enum NoticeSurface {
+    Toolbar
+    Diagnostics
+    Tray
+    Overlay
+}
+
+@derive(Copy, Eq)
+pub enum NoticePlacement {
+    StatusLine
+    Overlay
+    SideTray
+}
+
+pub fn NoticePlacement.layout_shift(placement: NoticePlacement) -> bool {
+    match placement {
+        NoticePlacement.StatusLine | NoticePlacement.Overlay | NoticePlacement.SideTray => false
+    }
+}
+
+@derive(Eq)
+pub struct NoticeKey {
+    pub topic: NoticeTopic
+    pub code: NoticeCode
+    pub message: str
+}
+
+@derive(Eq)
+pub enum NoticeDetail {
+    None
+    Present { text: str }
+}
+
+@derive(Eq)
+pub struct Notice {
+    pub severity: NoticeSeverity
+    pub topic: NoticeTopic
+    pub code: NoticeCode
+    pub message: str
+    pub detail: NoticeDetail
+}
+
+pub fn Notice.new(
+    severity: NoticeSeverity,
+    topic: NoticeTopic,
+    code: NoticeCode,
+    message: str,
+) -> Notice {
+    Notice {
+        severity
+        topic
+        code
+        message: message.clone()
+        detail: NoticeDetail.None
+    }
+}
+
+pub fn Notice.set_detail(mut notice: Notice, text: str) {
+    notice.detail = NoticeDetail.Present { text: text.clone() }
+}
+
+@derive(Eq)
+pub struct NoticeRecord {
+    pub id: u64
+    pub key: NoticeKey
+    pub severity: NoticeSeverity
+    pub detail: NoticeDetail
+    pub placement: NoticePlacement
+    pub surfaces: Vec<NoticeSurface>
+    pub duplicate_count: u64
+    pub repeat_count: u64
+}
+
+pub fn NoticeRecord.has_surface(record: NoticeRecord, surface: NoticeSurface) -> bool {
+    for i in 0..record.surfaces.len() {
+        match record.surfaces.get_view(i) {
+            .Some(candidate) => {
+                if candidate == surface {
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+pub fn NoticeRecord.layout_neutral(record: NoticeRecord) -> bool {
+    !record.placement.layout_shift()
+}
+
+@derive(Copy, Eq)
+pub enum NoticeAdmission {
+    Published(u64)
+    Deduplicated(u64)
+}
+
+pub fn NoticeAdmission.id(admission: NoticeAdmission) -> u64 {
+    match admission {
+        NoticeAdmission.Published(id) | NoticeAdmission.Deduplicated(id) => id,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NoticeActionOutcome {
+    Applied(u64)
+    Missing(u64)
+}
+
+@derive(Copy, Eq)
+pub enum NotificationError {
+    EmptyMessage
+    Capacity { limit: u64 }
+}
+
+pub struct NotificationRegistry {
+    pub active: Vec<NoticeRecord>
+    pub next_id: u64
+    pub limit: u64
+    pub total_published: u64
+    pub total_deduplicated: u64
+    pub total_dismissed: u64
+    pub total_ignored: u64
+    pub max_active_seen: u64
+}
+
+pub fn NotificationRegistry.new() -> NotificationRegistry {
+    let active: Vec<NoticeRecord> = []
+    NotificationRegistry {
+        active
+        next_id: 1u64
+        limit: MAX_ACTIVE_NOTICES
+        total_published: 0u64
+        total_deduplicated: 0u64
+        total_dismissed: 0u64
+        total_ignored: 0u64
+        max_active_seen: 0u64
+    }
+}
+
+pub fn NotificationRegistry.with_limit(limit: u64) -> NotificationRegistry {
+    let registry = NotificationRegistry.new()
+    registry.limit = limit
+    registry
+}
+
+pub fn NotificationRegistry.len(registry: NotificationRegistry) -> u64 {
+    registry.active.len()
+}
+
+pub fn NotificationRegistry.is_empty(registry: NotificationRegistry) -> bool {
+    registry.active.len() == 0u64
+}
+
+pub fn NotificationRegistry.total_published(registry: NotificationRegistry) -> u64 {
+    registry.total_published
+}
+
+pub fn NotificationRegistry.total_deduplicated(registry: NotificationRegistry) -> u64 {
+    registry.total_deduplicated
+}
+
+pub fn NotificationRegistry.total_dismissed(registry: NotificationRegistry) -> u64 {
+    registry.total_dismissed
+}
+
+pub fn NotificationRegistry.total_ignored(registry: NotificationRegistry) -> u64 {
+    registry.total_ignored
+}
+
+pub fn NotificationRegistry.max_active_seen(registry: NotificationRegistry) -> u64 {
+    registry.max_active_seen
+}
+
+pub fn NotificationRegistry.dismiss(mut registry: NotificationRegistry, id: u64) -> NoticeActionOutcome {
+    registry.resolve(id, true)
+}
+
+pub fn NotificationRegistry.ignore(mut registry: NotificationRegistry, id: u64) -> NoticeActionOutcome {
+    registry.resolve(id, false)
+}
+
+priv fn NotificationRegistry.resolve(
+    mut registry: NotificationRegistry,
+    id: u64,
+    dismiss: bool,
+) -> NoticeActionOutcome {
+    let found = false
+    let remaining: Vec<NoticeRecord> = []
+    let current = registry.active.clone()
+    for record in move current {
+        if record.id == id {
+            found = true
+        } else {
+            remaining.push(record)
+        }
+    }
+    registry.active = remaining
+    if !found {
+        return NoticeActionOutcome.Missing(id)
+    }
+    if dismiss {
+        registry.total_dismissed += 1u64
+    } else {
+        registry.total_ignored += 1u64
+    }
+    NoticeActionOutcome.Applied(id)
+}
+
+priv fn diagnostics_find_notice(
+    active: Vec<NoticeRecord>,
+    topic: NoticeTopic,
+    code: NoticeCode,
+    message: str,
+) -> Option<u64> {
+    for i in 0..active.len() {
+        match active.get_view(i) {
+            .Some(record) => {
+                if record.key.topic == topic
+                    && record.key.code == code
+                    && record.key.message == message
+                {
+                    return .Some(record.id)
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn diagnostics_surfaces_contain(
+    surfaces: Vec<NoticeSurface>,
+    surface: NoticeSurface,
+) -> bool {
+    for i in 0..surfaces.len() {
+        match surfaces.get_view(i) {
+            .Some(candidate) => {
+                if candidate == surface {
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+pub fn NotificationRegistry.publish(
+    mut registry: NotificationRegistry,
+    notice: Notice,
+    surface: NoticeSurface,
+) -> Result<NoticeAdmission, NotificationError> {
+    let message: str = notice.message.trim().clone()
+    if message.len() == 0u64 {
+        return .Err(NotificationError.EmptyMessage)
+    }
+    match diagnostics_find_notice(registry.active, notice.topic, notice.code, message) {
+        .Some(existing_id) => {
+            let remaining: Vec<NoticeRecord> = []
+            let current = registry.active.clone()
+            for record in move current {
+                if record.id == existing_id {
+                    let item = record
+                    item.duplicate_count += 1u64
+                    item.repeat_count += 1u64
+                    if diagnostics_severity_rank(notice.severity)
+                        > diagnostics_severity_rank(item.severity)
+                    {
+                        item.severity = notice.severity
+                        item.placement = notice.severity.placement()
+                    }
+                    match notice.detail {
+                        NoticeDetail.Present { text } => {
+                            item.detail = NoticeDetail.Present { text: text.clone() }
+                        }
+                        NoticeDetail.None => {}
+                    }
+                    if !diagnostics_surfaces_contain(item.surfaces, surface) {
+                        item.surfaces.push(surface)
+                    }
+                    remaining.push(item)
+                } else {
+                    remaining.push(record)
+                }
+            }
+            registry.active = remaining
+            registry.total_deduplicated += 1u64
+            return .Ok(NoticeAdmission.Deduplicated(existing_id))
+        }
+        .None => {
+            if registry.active.len() >= registry.limit {
+                return .Err(NotificationError.Capacity { limit: registry.limit })
+            }
+            let id = registry.next_id
+            registry.next_id += 1u64
+            if registry.next_id == 0u64 {
+                registry.next_id = 1u64
+            }
+            let detail = match notice.detail {
+                NoticeDetail.Present { text } => {
+                    NoticeDetail.Present { text: text.clone() }
+                }
+                NoticeDetail.None => NoticeDetail.None
+            }
+            let surfaces: Vec<NoticeSurface> = [surface]
+            let record = NoticeRecord {
+                id
+                key: NoticeKey { topic: notice.topic, code: notice.code, message }
+                severity: notice.severity
+                detail
+                placement: notice.severity.placement()
+                surfaces
+                duplicate_count: 0u64
+                repeat_count: 0u64
+            }
+            registry.active.push(record)
+            registry.total_published += 1u64
+            if registry.active.len() > registry.max_active_seen {
+                registry.max_active_seen = registry.active.len()
+            }
+            return .Ok(NoticeAdmission.Published(id))
+        }
+    }
+}
+
+pub fn NotificationRegistry.all_layout_neutral(registry: NotificationRegistry) -> bool {
+    for i in 0..registry.active.len() {
+        match registry.active.get_view(i) {
+            .Some(record) => {
+                if record.placement.layout_shift() {
+                    return false
+                }
+            }
+            .None => {}
+        }
+    }
+    true
+}
+
+pub fn NotificationRegistry.active_notices(registry: NotificationRegistry) -> Vec<NoticeRecord> {
+    registry.active.clone()
+}
