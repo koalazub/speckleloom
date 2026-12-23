@@ -1,0 +1,900 @@
+namespace prophesee_capture
+
+priv fn t_bounds() -> ReplayUiBounds {
+    ReplayUiBounds { start_us: 0u64, end_us_inclusive: 2_000_000u64 }
+}
+
+priv fn t_timecode_bounds() -> ReplayUiBounds {
+    ReplayUiBounds { start_us: 0u64, end_us_inclusive: 100_000_000u64 }
+}
+
+priv fn t_ok_unit(result: Result<(), ReplayUiTransitionError>) {
+    match result {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+}
+
+priv fn t_tc_ok(text: str, bounds: ReplayUiBounds) -> u64 {
+    match parse_replay_ui_timecode(text, bounds) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            0u64
+        }
+    }
+}
+
+priv fn t_tc_err(text: str, bounds: ReplayUiBounds, want: ReplayUiTimecodeError) {
+    match parse_replay_ui_timecode(text, bounds) {
+        .Err(error) => assert error == want,
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn t_ready_model() -> ReplayUiModel {
+    let model = ReplayUiModel {}
+    t_ok_unit(replay_ui_load_started(mut model, "/recordings/source.mcap"))
+    t_ok_unit(replay_ui_load_succeeded(mut model, t_bounds(), .Some(ReplayUiRate.Normal), false))
+    let _ = replay_ui_confirm_cursor(mut model, 1_000_000u64)
+    let entries: Vec<ReplayUiFilterEntry> = []
+    let _ = replay_ui_confirm_filters(mut model, move entries, false)
+    model
+}
+
+priv fn t_first_command(update: ReplayUiUpdate) -> ReplayUiCommand {
+    assert update.commands.len() == 1u64
+    match update.commands.get_cloned(0u64) {
+        .Some(command) => command,
+        .None => {
+            assert false
+            ReplayUiCommand.Play
+        }
+    }
+}
+
+priv fn t_is_seek(command: ReplayUiCommand, target_us: u64) -> bool {
+    match command {
+        ReplayUiCommand.Seek { sensor_time_us } => sensor_time_us == target_us,
+        _ => false,
+    }
+}
+
+priv fn t_filter_entries() -> Vec<ReplayUiFilterEntry> {
+    let entries: Vec<ReplayUiFilterEntry> = []
+    entries.push(ReplayUiFilterEntry {
+        spec: EventFilterSpec.TemporalRange { start_us: 100u64, end_us_exclusive: .Some(400u64) }
+        enabled: true
+    })
+    entries.push(ReplayUiFilterEntry {
+        spec: EventFilterSpec.Polarity { include_on: true, include_off: false }
+        enabled: true
+    })
+    entries.push(ReplayUiFilterEntry {
+        spec: EventFilterSpec.PerPixelRefractory { refractory_us: 50u64 }
+        enabled: false
+    })
+    entries
+}
+
+priv struct TReplayUiApp {
+    model: ReplayUiModel
+    commands: Vec<ReplayUiCommand> = []
+}
+
+priv fn t_replay_ui_draw(s: TReplayUiApp, mut v: ui.View<ReplayUiMsg>) {
+    draw_replay_ui(s.model, ui.Theme.dark(), mut v)
+}
+
+priv fn t_replay_ui_on(mut s: TReplayUiApp, move msg: ReplayUiMsg, move cmds: ui.Cmds<ReplayUiMsg>) -> ui.Cmds<ReplayUiMsg> {
+    let update = replay_ui_update(mut s.model, move msg)
+    match replay_ui_focus_id(update.focus) {
+        .Some(id) => cmds.focus(id),
+        .None => {}
+    }
+    for i in 0..update.commands.len() {
+        match update.commands.get_cloned(i) {
+            .Some(command) => s.commands.push(command),
+            .None => {}
+        }
+    }
+    cmds
+}
+
+priv fn t_scroll_host_draw(s: TReplayUiApp, mut v: ui.View<ReplayUiMsg>) {
+    v.col("scroll-host", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.scroll("outer-scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            draw_replay_ui(s.model, ui.Theme.dark(), mut v)
+            v.spacer("tall-filler", .Fill, .Fixed { pt: 600.0 })
+        })
+    })
+}
+
+priv fn t_rect(w: ui.Scene<ReplayUiMsg>, id: ui.Id) -> ui.Rect {
+    match w.rect_of(id) {
+        .Some(rect) => rect,
+        .None => {
+            assert false
+            ui.Rect.zero()
+        }
+    }
+}
+
+priv fn t_abs(value: f32) -> f32 {
+    if value < 0.0 { -value } else { value }
+}
+
+test "timecode parsing, formatting and inline timecode snapshot preserve validation boundaries" {
+    let bounds = t_timecode_bounds()
+    assert t_tc_ok(" 00:01.250 ", bounds) == 1_250_000u64
+    assert t_tc_ok("12.5", bounds) == 12_500_000u64
+    assert t_tc_ok("1:02.000003", bounds) == 62_000_003u64
+    assert t_tc_ok("00:00:02", bounds) == 2_000_000u64
+    t_tc_err("", bounds, ReplayUiTimecodeError.Empty)
+    t_tc_err("-1", bounds, ReplayUiTimecodeError.Negative)
+    t_tc_err("+1", bounds, ReplayUiTimecodeError.Malformed)
+    t_tc_err("not-a-time", bounds, ReplayUiTimecodeError.Malformed)
+    t_tc_err("1.1234567", bounds, ReplayUiTimecodeError.FractionPrecision)
+    t_tc_err("60:00", bounds, ReplayUiTimecodeError.ComponentRange)
+    t_tc_err("1:60", bounds, ReplayUiTimecodeError.ComponentRange)
+    t_tc_err("100.000001", bounds, ReplayUiTimecodeError.OutOfRange)
+    t_tc_err("9999999999999999999999999999999999999999", bounds, ReplayUiTimecodeError.OutOfRange)
+    let shifted = ReplayUiBounds { start_us: 100u64, end_us_inclusive: 100_000_100u64 }
+    assert t_tc_ok("00:01.250", shifted) == 100u64 + 1_250_000u64
+    assert t_tc_ok("12.5", shifted) == 100u64 + 12_500_000u64
+    assert t_tc_ok("0", shifted) == 100u64
+    let max_bounds = ReplayUiBounds { start_us: std.u64.MAX - 100u64, end_us_inclusive: std.u64.MAX }
+    assert t_tc_ok("0.000100", max_bounds) == std.u64.MAX
+    t_tc_err("0.000101", max_bounds, ReplayUiTimecodeError.OutOfRange)
+    assert format_replay_ui_timecode(1_250_000u64) == "00:01.250000"
+    assert format_replay_ui_timecode(3_600_000_000u64) == "01:00:00.000000"
+    assert format_replay_ui_clock(1_250_000u64) == "00:01.250"
+    assert format_replay_ui_clock(3_600_001_000u64) == "01:00:00.001"
+    assert ReplayUiTimecodeError.Empty.message() == "Enter a timecode to seek."
+    std.test.expect(replay_ui_timecode_snapshot(), "00:00.000000|00:01.250000|01:00:00.000000|00:01.250")
+}
+
+test "transport labels and inline transport snapshot stay icon plus text" {
+    assert ReplayUiTransportAction.Play.visible_label() == "▶ Play"
+    assert ReplayUiTransportAction.Pause.visible_label() == "⏸ Pause"
+    assert ReplayUiTransportAction.PlayAgain.visible_label() == "↻ Play Again"
+    assert ReplayUiTransportAction.Step.visible_label() == "⏭ Step"
+    assert ReplayUiTransportAction.SetIn.visible_label() == "⟦ Set In"
+    assert ReplayUiTransportAction.SetOut.visible_label() == "⟧ Set Out"
+    assert ReplayUiTransportAction.Play.accessible_label() == "Play"
+    assert ReplayUiTransportAction.Pause.accessible_label() == "Pause"
+    assert ReplayUiTransportAction.PlayAgain.accessible_label() == "Play Again"
+    assert ReplayUiTransportAction.Step.accessible_label() == "Step"
+    assert ReplayUiTransportAction.SetIn.accessible_label() == "Set In"
+    assert ReplayUiTransportAction.SetOut.accessible_label() == "Set Out"
+    std.test.expect(replay_ui_transport_labels_snapshot(), "play=▶ Play\npause=⏸ Pause\nplay_again=↻ Play Again\nstep=⏭ Step\nset_in=⟦ Set In\nset_out=⟧ Set Out")
+}
+
+test "timeline snapshot, truthful states and lifecycle reject invalid transitions" {
+    let unavailable = ReplayUiModel {}
+    assert unavailable.phase is .Unavailable
+    assert unavailable.source_label() == "No recording loaded"
+    assert unavailable.duration_label() == "Unavailable"
+    assert unavailable.timecode_display() == "Unavailable"
+    assert unavailable.rate_label() == "Unknown"
+    assert unavailable.filter_summary() == "Unavailable"
+    assert unavailable.range_label() == "Not set"
+    assert unavailable.loop_label() == "Off"
+    assert unavailable.export_label() == "Unavailable"
+    assert unavailable.primary_transport().visible_label() == "▶ Play"
+    assert !replay_ui_primary_enabled(unavailable)
+    assert !replay_ui_step_enabled(unavailable)
+    assert !replay_ui_range_enabled(unavailable)
+    assert !replay_ui_rate_enabled(unavailable)
+    assert !replay_ui_export_enabled(unavailable)
+    assert !replay_ui_scrubber_enabled(unavailable)
+    assert !replay_ui_timecode_editable(unavailable)
+
+    let update = replay_ui_update(mut unavailable, ReplayUiMsg.Transport(ReplayUiTransportAction.Play))
+    assert update.commands.len() == 0u64
+    let update2 = replay_ui_update(mut unavailable, ReplayUiMsg.ExportClip)
+    assert update2.commands.len() == 0u64
+    let update3 = replay_ui_update(mut unavailable, ReplayUiMsg.BeginTimecodeEdit)
+    assert update3.commands.len() == 0u64 && update3.focus == ReplayUiFocusTarget.None
+    assert unavailable.timecode_mode == ReplayUiTimecodeMode.Viewing
+
+    let invalid = replay_ui_transition(ReplayUiPhase.Unavailable, ReplayUiLifecycleEvent.PlayRequested)
+    match invalid {
+        .Err(error) => match error {
+            ReplayUiTransitionError.InvalidTransition { from, event } => {
+                assert from == ReplayUiPhase.Unavailable
+                assert event == ReplayUiLifecycleEvent.PlayRequested
+            }
+            ReplayUiTransitionError.InvalidBounds => assert false,
+        },
+        .Ok(_) => assert false,
+    }
+    match replay_ui_transition(ReplayUiPhase.Loading, ReplayUiLifecycleEvent.PlayRequested) {
+        .Err(error) => match error {
+            ReplayUiTransitionError.InvalidTransition { from, .. } => assert from == ReplayUiPhase.Loading,
+            ReplayUiTransitionError.InvalidBounds => assert false,
+        },
+        .Ok(_) => assert false,
+    }
+    match replay_ui_transition(ReplayUiPhase.Unavailable, ReplayUiLifecycleEvent.Loaded { empty: false }) {
+        .Err(_) => {}
+        .Ok(_) => assert false,
+    }
+    match replay_ui_transition(ReplayUiPhase.Playing, ReplayUiLifecycleEvent.LoadStarted) {
+        .Err(_) => {}
+        .Ok(_) => assert false,
+    }
+
+    let model = t_ready_model()
+    std.test.expect(replay_ui_snapshot(model), "phase=Ready source=/recordings/source.mcap read_only=true timecode=00:01.000 duration=00:02.000 rate=1× range=Not set loop=Off filters=None export=Idle primary=▶ Play")
+    assert model.bounds == .Some(t_bounds())
+    assert model.cursor_us == 1_000_000u64
+    assert model.rate == .Some(ReplayUiRate.Normal)
+    assert model.filters_state is .Known
+
+    let empty_model = ReplayUiModel {}
+    t_ok_unit(replay_ui_load_started(mut empty_model, "/recordings/empty.mcap"))
+    assert empty_model.phase is .Loading
+    assert empty_model.source_label() == "Loading /recordings/empty.mcap"
+    assert empty_model.duration_label() == "Loading"
+    assert empty_model.filter_summary() == "Loading"
+    let loading_update = replay_ui_update(mut empty_model, ReplayUiMsg.Transport(ReplayUiTransportAction.Play))
+    assert loading_update.commands.len() == 0u64
+    let bad_bounds = ReplayUiBounds { start_us: 100u64, end_us_inclusive: 50u64 }
+    match replay_ui_load_succeeded(mut empty_model, bad_bounds, .Some(ReplayUiRate.Normal), false) {
+        .Err(error) => assert error == ReplayUiTransitionError.InvalidBounds,
+        .Ok(_) => assert false,
+    }
+    assert empty_model.phase is .Loading
+    t_ok_unit(replay_ui_load_succeeded(mut empty_model, t_bounds(), .None, true))
+    assert empty_model.phase is .Empty
+    assert empty_model.bounds is .None
+    assert empty_model.rate is .None
+    assert empty_model.source_label() == "/recordings/empty.mcap"
+    assert empty_model.duration_label() == "Empty"
+    assert empty_model.timecode_display() == "Empty"
+    assert empty_model.rate_label() == "Unknown"
+    assert empty_model.filter_summary() == "Unknown"
+    let empty_entries: Vec<ReplayUiFilterEntry> = []
+    let _ = replay_ui_confirm_filters(mut empty_model, move empty_entries, false)
+    assert empty_model.filter_summary() == "None"
+    assert !replay_ui_primary_enabled(empty_model)
+    let empty_update = replay_ui_update(mut empty_model, ReplayUiMsg.Transport(ReplayUiTransportAction.Step))
+    assert empty_update.commands.len() == 0u64
+
+    let failed_model = ReplayUiModel {}
+    t_ok_unit(replay_ui_load_started(mut failed_model, "/recordings/broken.mcap"))
+    t_ok_unit(replay_ui_load_failed(mut failed_model, ReplayUiFailure.SourceUnreadable))
+    assert failed_model.phase == ReplayUiPhase.Failed { reason: ReplayUiFailure.SourceUnreadable }
+    assert failed_model.phase_label() == "Failed: Source unreadable"
+    assert failed_model.source_label() == "/recordings/broken.mcap"
+    assert failed_model.duration_label() == "Unknown"
+    assert failed_model.rate_label() == "Unknown"
+    assert failed_model.filter_summary() == "Unavailable"
+    assert failed_model.export_label() == "Unavailable"
+    let failed_update = replay_ui_update(mut failed_model, ReplayUiMsg.Transport(ReplayUiTransportAction.Play))
+    assert failed_update.commands.len() == 0u64
+    t_ok_unit(replay_ui_load_started(mut failed_model, "/recordings/retry.mcap"))
+    assert failed_model.phase is .Loading
+    assert failed_model.source_label() == "Loading /recordings/retry.mcap"
+
+    let play_model = t_ready_model()
+    t_ok_unit(replay_ui_confirm_playback(mut play_model, true))
+    assert play_model.phase is .Playing
+    assert play_model.primary_transport() == ReplayUiTransportAction.Pause
+    t_ok_unit(replay_ui_apply_event(mut play_model, ReplayUiLifecycleEvent.SeekStarted))
+    assert play_model.phase == ReplayUiPhase.Seeking { was_playing: true }
+    assert !replay_ui_primary_enabled(play_model)
+    assert !replay_ui_scrubber_enabled(play_model)
+    let seeking_update = replay_ui_update(mut play_model, ReplayUiMsg.Transport(ReplayUiTransportAction.Pause))
+    assert seeking_update.commands.len() == 0u64
+    t_ok_unit(replay_ui_apply_event(mut play_model, ReplayUiLifecycleEvent.SeekCommitted { playing: false }))
+    assert play_model.phase is .Paused
+    t_ok_unit(replay_ui_confirm_playback(mut play_model, true))
+    t_ok_unit(replay_ui_apply_event(mut play_model, ReplayUiLifecycleEvent.PlaybackEnded))
+    assert play_model.phase is .Ready
+    let _ = replay_ui_confirm_cursor(mut play_model, 2_000_000u64)
+    assert play_model.primary_transport() == ReplayUiTransportAction.PlayAgain
+    let _ = replay_ui_confirm_playback(mut play_model, true)
+    assert play_model.primary_transport() == ReplayUiTransportAction.Pause
+    let end_update = replay_ui_update(mut play_model, ReplayUiMsg.Transport(ReplayUiTransportAction.PlayAgain))
+    assert end_update.commands.len() == 0u64
+    t_ok_unit(replay_ui_apply_event(mut play_model, ReplayUiLifecycleEvent.PlaybackEnded))
+    let play_again_update = replay_ui_update(mut play_model, ReplayUiMsg.Transport(ReplayUiTransportAction.PlayAgain))
+    assert t_first_command(play_again_update) == ReplayUiCommand.PlayAgain
+    t_ok_unit(replay_ui_unload(mut play_model))
+    assert play_model.phase is .Unavailable
+    assert play_model.source_label() == "No recording loaded"
+    assert play_model.bounds is .None
+}
+
+test "playback model emits typed requests without committing unconfirmed state" {
+    let model = t_ready_model()
+    let play_update = replay_ui_update(mut model, ReplayUiMsg.Transport(ReplayUiTransportAction.Play))
+    assert t_first_command(play_update) == ReplayUiCommand.Play
+    assert model.phase is .Ready
+    let step_update = replay_ui_update(mut model, ReplayUiMsg.Transport(ReplayUiTransportAction.Step))
+    assert t_first_command(step_update) == ReplayUiCommand.StepForward
+    let set_in_update = replay_ui_update(mut model, ReplayUiMsg.Transport(ReplayUiTransportAction.SetIn))
+    match t_first_command(set_in_update) {
+        ReplayUiCommand.SetIn { sensor_time_us } => assert sensor_time_us == 1_000_000u64,
+        _ => assert false,
+    }
+    let set_out_update = replay_ui_update(mut model, ReplayUiMsg.Transport(ReplayUiTransportAction.SetOut))
+    match t_first_command(set_out_update) {
+        ReplayUiCommand.SetOut { sensor_time_us } => assert sensor_time_us == 1_000_000u64,
+        _ => assert false,
+    }
+    let rate_update = replay_ui_update(mut model, ReplayUiMsg.SelectRate(ReplayUiRate.Half))
+    assert t_first_command(rate_update) == ReplayUiCommand.SetRate { rate: ReplayUiRate.Half }
+    assert model.rate == .Some(ReplayUiRate.Normal)
+    assert replay_ui_confirm_rate(mut model, ReplayUiRate.Half)
+    assert model.rate == .Some(ReplayUiRate.Half)
+    assert model.rate_label() == "0.5×"
+    let same_rate_update = replay_ui_update(mut model, ReplayUiMsg.SelectRate(ReplayUiRate.Half))
+    assert same_rate_update.commands.len() == 0u64
+    t_ok_unit(replay_ui_confirm_playback(mut model, true))
+    assert model.phase is .Playing
+    let pause_update = replay_ui_update(mut model, ReplayUiMsg.Transport(ReplayUiTransportAction.Pause))
+    assert t_first_command(pause_update) == ReplayUiCommand.Pause
+    assert model.phase is .Playing
+    let step_playing_update = replay_ui_update(mut model, ReplayUiMsg.Transport(ReplayUiTransportAction.Step))
+    assert step_playing_update.commands.len() == 0u64
+}
+
+test "model timecode editing validates, seeks, cancels and clears error on edit" {
+    let model = t_ready_model()
+    let begin = replay_ui_update(mut model, ReplayUiMsg.BeginTimecodeEdit)
+    assert begin.commands.len() == 0u64
+    assert begin.focus == ReplayUiFocusTarget.TimecodeInput
+    assert model.timecode_mode == ReplayUiTimecodeMode.Editing
+    assert model.timecode_field.value == "00:01.000000"
+    model.timecode_field.set("not-a-time")
+    let rejected = replay_ui_update(mut model, ReplayUiMsg.CommitTimecodeEdit)
+    assert rejected.commands.len() == 0u64
+    assert rejected.focus == ReplayUiFocusTarget.TimecodeInput
+    match model.timecode_mode {
+        .Rejected { error } => assert error == ReplayUiTimecodeError.Malformed,
+        _ => assert false,
+    }
+    assert model.timecode_error_text() == ReplayUiTimecodeError.Malformed.message()
+    assert model.cursor_us == 1_000_000u64
+    let cancel = replay_ui_update(mut model, ReplayUiMsg.CancelTimecodeEdit)
+    assert cancel.commands.len() == 0u64
+    assert cancel.focus == ReplayUiFocusTarget.TimecodeButton
+    assert model.timecode_mode == ReplayUiTimecodeMode.Viewing
+    assert model.timecode_error_text().len() == 0u64
+
+    let begin_again = replay_ui_update(mut model, ReplayUiMsg.BeginTimecodeEdit)
+    assert begin_again.focus == ReplayUiFocusTarget.TimecodeInput
+    model.timecode_field.set("00:00.500")
+    let committed = replay_ui_update(mut model, ReplayUiMsg.CommitTimecodeEdit)
+    assert committed.commands.len() == 1u64
+    assert t_is_seek(t_first_command(committed), 500_000u64)
+    assert committed.focus == ReplayUiFocusTarget.TimecodeButton
+    assert model.timecode_mode == ReplayUiTimecodeMode.Viewing
+    assert model.cursor_us == 1_000_000u64
+    let _ = replay_ui_confirm_cursor(mut model, 500_000u64)
+    assert model.cursor_us == 500_000u64
+    assert model.timecode_display() == "00:00.500"
+
+    let _ = replay_ui_update(mut model, ReplayUiMsg.BeginTimecodeEdit)
+    model.timecode_field.set("00:00.100")
+    let cancelled = replay_ui_update(mut model, ReplayUiMsg.CancelTimecodeEdit)
+    assert cancelled.commands.len() == 0u64
+    assert model.timecode_mode == ReplayUiTimecodeMode.Viewing
+    assert model.cursor_us == 500_000u64
+    assert model.timecode_display() == "00:00.500"
+}
+
+test "scrub math clamps deltas, preserves precise and momentum semantics and coalesces requests" {
+    let bounds = t_bounds()
+    let live = ReplayUiScrubEvent { dx_pt: 100.0, dy_pt: 0.0, precise: true, momentum: ReplayUiMomentum.Live }
+    assert replay_ui_scrub_target(bounds, 1_000_000u64, 100.0, live) == .Some(2_000_000u64)
+    let back = ReplayUiScrubEvent { dx_pt: -50.0, dy_pt: 0.0, precise: true, momentum: ReplayUiMomentum.Live }
+    assert replay_ui_scrub_target(bounds, 1_000_000u64, 100.0, back) == .Some(0u64)
+    let huge = ReplayUiScrubEvent { dx_pt: 1000.0, dy_pt: 0.0, precise: false, momentum: ReplayUiMomentum.Live }
+    assert replay_ui_scrub_target(bounds, 1_500_000u64, 100.0, huge) == .Some(2_000_000u64)
+    let huge_back = ReplayUiScrubEvent { dx_pt: -1000.0, dy_pt: 0.0, precise: false, momentum: ReplayUiMomentum.Live }
+    assert replay_ui_scrub_target(bounds, 500_000u64, 100.0, huge_back) == .Some(0u64)
+    let vertical = ReplayUiScrubEvent { dx_pt: 0.0, dy_pt: -100.0, precise: false, momentum: ReplayUiMomentum.Live }
+    assert replay_ui_scrub_target(bounds, 1_000_000u64, 100.0, vertical) == .Some(2_000_000u64)
+    let vertical_back = ReplayUiScrubEvent { dx_pt: 0.0, dy_pt: 50.0, precise: true, momentum: ReplayUiMomentum.Live }
+    assert replay_ui_scrub_target(bounds, 1_000_000u64, 100.0, vertical_back) == .Some(0u64)
+    let coast = ReplayUiScrubEvent { dx_pt: 25.0, dy_pt: 0.0, precise: true, momentum: ReplayUiMomentum.Coasting }
+    assert replay_ui_scrub_target(bounds, 1_000_000u64, 100.0, coast) == .Some(1_500_000u64)
+    let ended = ReplayUiScrubEvent { dx_pt: 25.0, dy_pt: 0.0, precise: true, momentum: ReplayUiMomentum.Ended }
+    assert replay_ui_scrub_target(bounds, 1_000_000u64, 100.0, ended) is .None
+    let zero = ReplayUiScrubEvent { dx_pt: 0.0, dy_pt: 0.0, precise: true, momentum: ReplayUiMomentum.Live }
+    assert replay_ui_scrub_target(bounds, 1_000_000u64, 100.0, zero) is .None
+    assert replay_ui_scrub_target(bounds, 1_000_000u64, 0.0, live) is .None
+    assert replay_ui_scrub_target(bounds, 1_000_000u64, -10.0, live) is .None
+    let nan_event = ReplayUiScrubEvent { dx_pt: std.f32.NAN, dy_pt: 0.0, precise: true, momentum: ReplayUiMomentum.Live }
+    assert replay_ui_scrub_target(bounds, 1_000_000u64, 100.0, nan_event) is .None
+    let zero_span = ReplayUiBounds { start_us: 500u64, end_us_inclusive: 500u64 }
+    assert replay_ui_scrub_target(zero_span, 500u64, 100.0, live) is .None
+    assert replay_ui_scrub_at_x(bounds, 200.0, 50.0) == .Some(500_000u64)
+    assert replay_ui_scrub_at_x(bounds, 200.0, -20.0) == .Some(0u64)
+    assert replay_ui_scrub_at_x(bounds, 200.0, 500.0) == .Some(2_000_000u64)
+    assert replay_ui_scrub_at_x(bounds, 0.0, 50.0) is .None
+    assert replay_ui_scrub_at_x(bounds, 200.0, std.f32.NAN) is .None
+
+    let model = t_ready_model()
+    let first = replay_ui_update(mut model, ReplayUiMsg.ScrubTrackpad { event: coast, track_width_pt: 100.0 })
+    assert model.scrub_gesture == ReplayUiScrubGesture.Coasting
+    assert t_is_seek(t_first_command(first), 1_500_000u64)
+    assert model.scrub.in_flight_target_us == .Some(1_500_000u64)
+    let second = replay_ui_update(mut model, ReplayUiMsg.ScrubTrackpad { event: coast, track_width_pt: 100.0 })
+    assert second.commands.len() == 0u64
+    assert model.scrub.latest_target_us == .Some(2_000_000u64)
+    let settled = replay_ui_confirm_cursor(mut model, 1_500_000u64)
+    match settled {
+        .Some(command) => assert t_is_seek(command, 2_000_000u64),
+        .None => assert false,
+    }
+    assert model.cursor_us == 1_500_000u64
+    let done = replay_ui_confirm_cursor(mut model, 2_000_000u64)
+    assert done is .None
+    let end_event = replay_ui_update(mut model, ReplayUiMsg.ScrubTrackpad { event: ended, track_width_pt: 100.0 })
+    assert end_event.commands.len() == 0u64
+    assert model.scrub_gesture == ReplayUiScrubGesture.Idle
+
+    let pointer_model = t_ready_model()
+    let pointer = replay_ui_update(mut pointer_model, ReplayUiMsg.ScrubPointer { x_pt: 25.0, track_width_pt: 100.0 })
+    assert t_is_seek(t_first_command(pointer), 500_000u64)
+    let pointer_settled = replay_ui_confirm_cursor(mut pointer_model, 500_000u64)
+    assert pointer_settled is .None
+    let arrow = replay_ui_update(mut pointer_model, ReplayUiMsg.ScrubStep { forward: true })
+    assert t_is_seek(t_first_command(arrow), 1_500_000u64)
+    let arrow_back = replay_ui_update(mut pointer_model, ReplayUiMsg.ScrubStep { forward: false })
+    assert t_is_seek(t_first_command(arrow_back), 0u64)
+}
+
+test "loop and range selection validates order and confirms only after core response" {
+    let bounds = t_bounds()
+    let none = ReplayUiRangeSelection.None
+    let in_only = match replay_ui_selection_set_in(none, 500_000u64, bounds) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            none
+        }
+    }
+    assert in_only == ReplayUiRangeSelection.InOnly { in_us: 500_000u64 }
+    let looped = match replay_ui_selection_set_out(in_only, 1_500_000u64, bounds) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            in_only
+        }
+    }
+    assert looped == ReplayUiRangeSelection.Loop { range: ReplayUiRange { start_us: 500_000u64, end_us: 1_500_000u64 } }
+    match replay_ui_selection_set_out(in_only, 500_000u64, bounds) {
+        .Err(error) => assert error == ReplayUiRangeError.OutNotAfterIn,
+        .Ok(_) => assert false,
+    }
+    match replay_ui_selection_set_in(looped, 1_500_000u64, bounds) {
+        .Err(error) => assert error == ReplayUiRangeError.InNotBeforeOut,
+        .Ok(_) => assert false,
+    }
+    match replay_ui_selection_set_out(looped, 400_000u64, bounds) {
+        .Err(error) => assert error == ReplayUiRangeError.OutNotAfterIn,
+        .Ok(_) => assert false,
+    }
+    match replay_ui_selection_set_in(none, 2_000_001u64, bounds) {
+        .Err(error) => assert error == ReplayUiRangeError.OutOfBounds,
+        .Ok(_) => assert false,
+    }
+    let out_only = match replay_ui_selection_set_out(none, 1_500_000u64, bounds) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            none
+        }
+    }
+    let from_out = match replay_ui_selection_set_in(out_only, 500_000u64, bounds) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            none
+        }
+    }
+    assert from_out == looped
+    assert replay_ui_selection_valid(looped, bounds)
+    assert !replay_ui_selection_valid(ReplayUiRangeSelection.Loop { range: ReplayUiRange { start_us: 500_000u64, end_us: 500_000u64 } }, bounds)
+    assert !replay_ui_selection_valid(ReplayUiRangeSelection.InOnly { in_us: 3_000_000u64 }, bounds)
+    assert ReplayUiRangeError.OutNotAfterIn.message() == "Set Out must be later than Set In."
+
+    let model = t_ready_model()
+    let set_in = replay_ui_update(mut model, ReplayUiMsg.Transport(ReplayUiTransportAction.SetIn))
+    match t_first_command(set_in) {
+        ReplayUiCommand.SetIn { sensor_time_us } => assert sensor_time_us == 1_000_000u64,
+        _ => assert false,
+    }
+    assert model.range == ReplayUiRangeSelection.None
+    assert replay_ui_confirm_range(mut model, in_only)
+    assert model.range == in_only
+    assert !replay_ui_confirm_range(mut model, ReplayUiRangeSelection.InOnly { in_us: 3_000_000u64 })
+    assert !replay_ui_confirm_loop(mut model, true)
+    assert replay_ui_confirm_range(mut model, looped)
+    assert replay_ui_loop_toggle_enabled(model)
+    let toggle_loop = replay_ui_update(mut model, ReplayUiMsg.ToggleLoop)
+    assert t_first_command(toggle_loop) == ReplayUiCommand.SetLoop { enabled: true, range: .Some(ReplayUiRange { start_us: 500_000u64, end_us: 1_500_000u64 }) }
+    assert model.loop_enabled == false
+    assert replay_ui_confirm_loop(mut model, true)
+    assert model.loop_enabled
+    assert model.loop_toggle_label() == "⟳ Loop On"
+    let clear = replay_ui_update(mut model, ReplayUiMsg.ClearRange)
+    assert t_first_command(clear) == ReplayUiCommand.ClearRange
+    assert replay_ui_confirm_range(mut model, ReplayUiRangeSelection.None)
+    assert model.range == ReplayUiRangeSelection.None
+    assert model.loop_enabled == false
+    let no_clear = replay_ui_update(mut model, ReplayUiMsg.ClearRange)
+    assert no_clear.commands.len() == 0u64
+    let no_loop = replay_ui_update(mut model, ReplayUiMsg.ToggleLoop)
+    assert no_loop.commands.len() == 0u64
+}
+
+test "filter chain preserves order, toggles and bypasses truthfully" {
+    let model = t_ready_model()
+    let unknown_model = ReplayUiModel {}
+    t_ok_unit(replay_ui_load_started(mut unknown_model, "/recordings/filters.mcap"))
+    t_ok_unit(replay_ui_load_succeeded(mut unknown_model, t_bounds(), .None, false))
+    assert unknown_model.filter_summary() == "Unknown"
+    let unknown_toggle = replay_ui_update(mut unknown_model, ReplayUiMsg.ToggleFilter(0u64))
+    assert unknown_toggle.commands.len() == 0u64
+    let unknown_bypass = replay_ui_update(mut unknown_model, ReplayUiMsg.ToggleBypass)
+    assert unknown_bypass.commands.len() == 0u64
+
+    let entries = t_filter_entries()
+    assert replay_ui_confirm_filters(mut model, move entries, false)
+    assert model.filter_summary() == "1. Temporal range → 2. Polarity → 3. Per-pixel refractory (Off)"
+    assert replay_ui_filter_entry_summary(ReplayUiFilterEntry { spec: EventFilterSpec.TemporalRange { start_us: 100u64, end_us_exclusive: .Some(400u64) }, enabled: true }) == "[100, 400) µs"
+    assert replay_ui_filter_entry_summary(ReplayUiFilterEntry { spec: EventFilterSpec.SpatialRoi { x_min: 1u32, y_min: 2u32, x_max_exclusive: 30u32, y_max_exclusive: 40u32 }, enabled: true }) == "X [1, 30) · Y [2, 40) px"
+    assert replay_ui_filter_entry_summary(ReplayUiFilterEntry { spec: EventFilterSpec.Polarity { include_on: true, include_off: false }, enabled: true }) == "ON only"
+    assert replay_ui_filter_entry_summary(ReplayUiFilterEntry { spec: EventFilterSpec.SpatiotemporalNeighbor { time_window_us: 20u64, radius_px: 2u8, min_neighbors: 3u16 }, enabled: true }) == "20 µs · radius 2 px · min 3 neighbors"
+    assert replay_ui_filter_kind_label(EventFilterKind.SpatialRoi) == "Spatial ROI"
+
+    let toggle = replay_ui_update(mut model, ReplayUiMsg.ToggleFilter(1u64))
+    assert t_first_command(toggle) == ReplayUiCommand.ToggleFilter { index: 1u64, enabled: false }
+    assert model.filter_summary() == "1. Temporal range → 2. Polarity → 3. Per-pixel refractory (Off)"
+    assert replay_ui_confirm_filter(mut model, 1u64, false)
+    assert model.filter_summary() == "1. Temporal range → 2. Polarity (Off) → 3. Per-pixel refractory (Off)"
+    assert !replay_ui_confirm_filter(mut model, 9u64, true)
+    let enable_off = replay_ui_update(mut model, ReplayUiMsg.ToggleFilter(2u64))
+    assert t_first_command(enable_off) == ReplayUiCommand.ToggleFilter { index: 2u64, enabled: true }
+    let bypass = replay_ui_update(mut model, ReplayUiMsg.ToggleBypass)
+    assert t_first_command(bypass) == ReplayUiCommand.SetFiltersBypassed { bypassed: true }
+    assert model.filters_bypassed == false
+    assert model.bypass_toggle_label() == "Bypass filters: Off"
+    assert replay_ui_confirm_bypass(mut model, true)
+    assert model.filters_bypassed
+    assert model.bypass_toggle_label() == "Bypass filters: On"
+    assert model.filter_summary() == "Bypassed · 1. Temporal range → 2. Polarity (Off) → 3. Per-pixel refractory (Off)"
+    assert replay_ui_filter_toggle_label(0u64, ReplayUiFilterEntry { spec: EventFilterSpec.Polarity { include_on: true, include_off: true }, enabled: true }) == "Filter 1 On"
+}
+
+test "export progress reports known and unknown totals and cancels only in progress" {
+    let model = t_ready_model()
+    let before_range = replay_ui_update(mut model, ReplayUiMsg.ExportClip)
+    assert before_range.commands.len() == 0u64
+    let range = ReplayUiRangeSelection.Loop { range: ReplayUiRange { start_us: 500_000u64, end_us: 1_500_000u64 } }
+    assert replay_ui_confirm_range(mut model, range)
+    assert replay_ui_export_enabled(model)
+    let mode_update = replay_ui_update(mut model, ReplayUiMsg.SelectExportMode(ReplayUiExportMode.FilteredDerived))
+    assert mode_update.commands.len() == 0u64
+    assert model.export_mode == ReplayUiExportMode.FilteredDerived
+    let export = replay_ui_update(mut model, ReplayUiMsg.ExportClip)
+    assert t_first_command(export) == ReplayUiCommand.Export { mode: ReplayUiExportMode.FilteredDerived, range: ReplayUiRange { start_us: 500_000u64, end_us: 1_500_000u64 } }
+    assert model.export == ReplayUiExportState.Idle
+    assert model.export_detail() == "Ready to export selected range."
+    assert replay_ui_confirm_export_progress(mut model, .Some(50u64), .Some(200u64))
+    assert model.export_percent() == .Some(25u64)
+    assert model.export_detail() == "Exporting… 25% (50 of 200 bytes)"
+    assert replay_ui_cancel_export_enabled(model)
+    let cancel = replay_ui_update(mut model, ReplayUiMsg.CancelExport)
+    assert t_first_command(cancel) == ReplayUiCommand.CancelExport
+    assert model.export == ReplayUiExportState.InProgress { completed_bytes: .Some(50u64), total_bytes: .Some(200u64) }
+    assert replay_ui_confirm_export(mut model, ReplayUiExportState.Cancelling)
+    assert !replay_ui_cancel_export_enabled(model)
+    let cancel_again = replay_ui_update(mut model, ReplayUiMsg.CancelExport)
+    assert cancel_again.commands.len() == 0u64
+    assert model.export_detail() == "Cancelling export…"
+    assert replay_ui_confirm_export(mut model, ReplayUiExportState.Completed)
+    assert model.export_percent() == .Some(100u64)
+    assert model.export_detail() == "Export complete."
+    assert replay_ui_confirm_export_progress(mut model, .Some(12u64), .None)
+    assert model.export_percent() is .None
+    assert model.export_detail() == "Exporting… 12 bytes (total Unknown)"
+    assert replay_ui_confirm_export_progress(mut model, .None, .None)
+    assert model.export_percent() is .None
+    assert model.export_detail() == "Exporting… progress Unknown"
+    assert replay_ui_confirm_export_progress(mut model, .Some(300u64), .Some(200u64))
+    assert model.export_percent() == .Some(100u64)
+    assert replay_ui_confirm_export(mut model, ReplayUiExportState.Failed { reason: ReplayUiFailure.ExportFailed })
+    assert model.export_label() == "Failed: Export failed"
+    assert model.export_detail() == "Export failed: Export failed"
+    assert replay_ui_confirm_export(mut model, ReplayUiExportState.Idle)
+    assert replay_ui_export_enabled(model)
+    let busy = replay_ui_confirm_export_progress(mut model, .Some(1u64), .Some(2u64))
+    assert busy
+    assert !replay_ui_export_mode_enabled(model)
+    let no_export = replay_ui_update(mut model, ReplayUiMsg.ExportClip)
+    assert no_export.commands.len() == 0u64
+}
+
+test "inline timeline snapshot captures playing loop filter and export state" {
+    let model = t_ready_model()
+    t_ok_unit(replay_ui_confirm_playback(mut model, true))
+    let range = ReplayUiRangeSelection.Loop { range: ReplayUiRange { start_us: 500_000u64, end_us: 1_500_000u64 } }
+    assert replay_ui_confirm_range(mut model, range)
+    assert replay_ui_confirm_loop(mut model, true)
+    let entries = t_filter_entries()
+    assert replay_ui_confirm_filters(mut model, move entries, false)
+    assert replay_ui_confirm_export_progress(mut model, .Some(25u64), .Some(100u64))
+    std.test.expect(replay_ui_snapshot(model), "phase=Playing source=/recordings/source.mcap read_only=true timecode=00:01.000 duration=00:02.000 rate=1× range=Loop 00:00.500 - 00:01.500 loop=On filters=1. Temporal range → 2. Polarity → 3. Per-pixel refractory (Off) export=Exporting primary=⏸ Pause")
+}
+
+test "replay UI renders scrubber above centered controls with minimum target sizes" {
+    let model = t_ready_model()
+    let entries = t_filter_entries()
+    let _ = replay_ui_confirm_filters(mut model, move entries, false)
+    let app = TReplayUiApp { model: model, commands: [] }
+    let w = ui.Scene.open<ReplayUiMsg>(512u64, 640.0, 900.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+    let rem = rem_size_for_width(640.0)
+    assert rem == 14.0
+    let root = t_rect(w, replay_ui_root_id())
+    let scrubber = t_rect(w, replay_ui_scrubber_action_id())
+    let controls = t_rect(w, replay_ui_root_id().child("replay-transport").child("replay-controls"))
+    let primary = t_rect(w, replay_ui_primary_id())
+    let step = t_rect(w, replay_ui_step_id())
+    assert scrubber.y + scrubber.h <= controls.y + 0.5
+    assert scrubber.h >= 24.0 && scrubber.h >= rem * REPLAY_UI_SCRUBBER_HEIGHT_REM
+    assert primary.h >= 24.0 && primary.h >= rem * REPLAY_UI_MIN_CONTROL_REM
+    assert step.h >= 24.0 && step.h >= rem * REPLAY_UI_MIN_CONTROL_REM
+    let group_center = (primary.x + step.x + step.w) * 0.5
+    let row_center = controls.x + controls.w * 0.5
+    assert t_abs(group_center - row_center) < 1.0
+    assert scrubber.x >= root.x - 0.5 && scrubber.x + scrubber.w <= root.x + root.w + 0.5
+    assert primary.x >= root.x - 0.5 && step.x + step.w <= root.x + root.w + 0.5
+    assert w.rect_of(replay_ui_set_in_id()) is .Some(_)
+    assert w.rect_of(replay_ui_set_out_id()) is .Some(_)
+    assert w.rect_of(replay_ui_loop_id()) is .Some(_)
+    assert w.rect_of(replay_ui_clear_range_id()) is .Some(_)
+    assert w.rect_of(replay_ui_rate_id(ReplayUiRate.Normal)) is .Some(_)
+    assert w.rect_of(replay_ui_filter_bypass_id()) is .Some(_)
+    assert w.rect_of(replay_ui_filter_toggle_id(0u64)) is .Some(_)
+    assert w.rect_of(replay_ui_filter_toggle_id(2u64)) is .Some(_)
+    assert w.rect_of(replay_ui_export_mode_id(ReplayUiExportMode.OriginalEvents)) is .Some(_)
+    assert w.rect_of(replay_ui_export_start_id()) is .Some(_)
+    assert w.rect_of(replay_ui_export_cancel_id()) is .Some(_)
+    assert w.rect_of(replay_ui_timecode_error_id()) is .Some(_)
+    let error_slot = t_rect(w, replay_ui_timecode_error_id())
+    assert error_slot.h >= rem * REPLAY_UI_ERROR_SLOT_REM - 0.5
+
+    let narrow_app = TReplayUiApp { model: t_ready_model(), commands: [] }
+    let nw = ui.Scene.open<ReplayUiMsg>(512u64, 260.0, 1200.0)
+    nw.prefer(.Instant)
+    let nsh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = nw.step_with(narrow_app, mut nsh, text, t_replay_ui_draw)
+    let nroot = t_rect(nw, replay_ui_root_id())
+    let ids = [replay_ui_primary_id(), replay_ui_step_id(), replay_ui_set_in_id(), replay_ui_set_out_id(), replay_ui_loop_id(), replay_ui_clear_range_id(), replay_ui_rate_id(ReplayUiRate.Tenth), replay_ui_rate_id(ReplayUiRate.Double), replay_ui_export_start_id(), replay_ui_export_cancel_id()]
+    for id in ids {
+        let rect = t_rect(nw, id)
+        assert rect.x >= nroot.x - 0.5
+        assert rect.x + rect.w <= nroot.x + nroot.w + 0.5
+        assert rect.h >= 24.0
+    }
+}
+
+test "focus rings, keyboard activation and disabled controls obey truthfulness" {
+    let app = TReplayUiApp { model: t_ready_model(), commands: [] }
+    let w = ui.Scene.open<ReplayUiMsg>(512u64, 640.0, 900.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+    w.input_with(mut app, ui.Input.Focus { id: replay_ui_primary_id() }, t_replay_ui_draw, t_replay_ui_on)
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+    assert w.focused() == replay_ui_primary_id()
+    assert w.focus_visible()
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Space }, t_replay_ui_draw, t_replay_ui_on)
+    assert app.commands.len() == 1u64
+    match app.commands.get_cloned(0u64) {
+        .Some(command) => assert command == ReplayUiCommand.Play,
+        .None => assert false,
+    }
+    app.commands.clear()
+    w.input_with(mut app, ui.Input.Activate { id: replay_ui_step_id() }, t_replay_ui_draw, t_replay_ui_on)
+    match app.commands.get_cloned(0u64) {
+        .Some(command) => assert command == ReplayUiCommand.StepForward,
+        .None => assert false,
+    }
+
+    let disabled_app = TReplayUiApp { model: ReplayUiModel {}, commands: [] }
+    let dw = ui.Scene.open<ReplayUiMsg>(512u64, 640.0, 900.0)
+    dw.prefer(.Instant)
+    let dsh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = dw.step_with(disabled_app, mut dsh, text, t_replay_ui_draw)
+    assert t_rect(dw, replay_ui_primary_id()).h >= 24.0
+    assert t_rect(dw, replay_ui_scrubber_action_id()).h >= 24.0
+    dw.input_with(mut disabled_app, ui.Input.Focus { id: replay_ui_primary_id() }, t_replay_ui_draw, t_replay_ui_on)
+    let _ = dw.step_with(disabled_app, mut dsh, text, t_replay_ui_draw)
+    assert dw.focused().is_none()
+    assert !dw.focus_visible()
+    dw.input_with(mut disabled_app, ui.Input.Activate { id: replay_ui_primary_id() }, t_replay_ui_draw, t_replay_ui_on)
+    dw.input_with(mut disabled_app, ui.Input.Activate { id: replay_ui_step_id() }, t_replay_ui_draw, t_replay_ui_on)
+    dw.input_with(mut disabled_app, ui.Input.Activate { id: replay_ui_scrubber_action_id() }, t_replay_ui_draw, t_replay_ui_on)
+    assert disabled_app.commands.len() == 0u64
+    assert t_rect(dw, replay_ui_timecode_error_id()).h >= 0.0
+}
+
+test "nested trackpad scrolling over scrubber contains wheel input and scrubs timeline" {
+    let app = TReplayUiApp { model: t_ready_model(), commands: [] }
+    let w = ui.Scene.open<ReplayUiMsg>(512u64, 640.0, 300.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, t_scroll_host_draw)
+    let outer = ui.key("scroll-host").child("outer-scroll")
+    let nested_root = outer.child("replay-ui")
+    let scrubber = t_rect(w, nested_root.child("replay-transport").child("replay-scrubber").child("action"))
+    assert w.scroll_of(outer) == 0.0
+    w.input_with(mut app, ui.Input.Wheel { x: scrubber.x + scrubber.w * 0.5, y: scrubber.y + scrubber.h * 0.5, dy: -40.0, dx: 0.0, precise: true }, t_scroll_host_draw, t_replay_ui_on)
+    assert w.scroll_of(outer) == 0.0
+    assert app.commands.len() == 1u64
+    match app.commands.get_cloned(0u64) {
+        .Some(command) => match command {
+            ReplayUiCommand.Seek { sensor_time_us } => assert sensor_time_us > 1_000_000u64 && sensor_time_us <= 2_000_000u64,
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    let header = t_rect(w, nested_root.child("replay-header").child("replay-source"))
+    w.input_with(mut app, ui.Input.Wheel { x: header.x + header.w * 0.5, y: header.y + header.h * 0.5, dy: 60.0, dx: 0.0, precise: false }, t_scroll_host_draw, t_replay_ui_on)
+    assert w.scroll_of(outer) > 0.0
+}
+
+test "click-to-edit timecode supports typing, Enter seek, Escape cancel and stable error slot" {
+    let app = TReplayUiApp { model: t_ready_model(), commands: [] }
+    let w = ui.Scene.open<ReplayUiMsg>(512u64, 640.0, 1100.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+    let primary_before = t_rect(w, replay_ui_primary_id())
+    let scrubber_before = t_rect(w, replay_ui_scrubber_action_id())
+    let error_before = t_rect(w, replay_ui_timecode_error_id())
+    w.input_with(mut app, ui.Input.Activate { id: replay_ui_timecode_button_id() }, t_replay_ui_draw, t_replay_ui_on)
+    assert app.model.timecode_mode == ReplayUiTimecodeMode.Editing
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+    assert w.rect_of(replay_ui_timecode_input_id()) is .Some(_)
+    assert w.focused() == replay_ui_timecode_input_id()
+    assert w.focus_visible()
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, t_replay_ui_draw, t_replay_ui_on)
+    for c in "1:60".chars() {
+        let code: u32 = c
+        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Char { ch: code } }, t_replay_ui_draw, t_replay_ui_on)
+    }
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Enter }, t_replay_ui_draw, t_replay_ui_on)
+    assert app.commands.len() == 0u64
+    match app.model.timecode_mode {
+        .Rejected { error } => assert error == ReplayUiTimecodeError.ComponentRange,
+        _ => assert false,
+    }
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+    assert app.model.timecode_error_text() == ReplayUiTimecodeError.ComponentRange.message()
+    assert t_rect(w, replay_ui_timecode_error_id()) == error_before
+    assert t_rect(w, replay_ui_primary_id()) == primary_before
+    assert t_rect(w, replay_ui_scrubber_action_id()) == scrubber_before
+    assert w.focused() == replay_ui_timecode_input_id()
+
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, t_replay_ui_draw, t_replay_ui_on)
+    for c in "00:00.500".chars() {
+        let code: u32 = c
+        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Char { ch: code } }, t_replay_ui_draw, t_replay_ui_on)
+    }
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Enter }, t_replay_ui_draw, t_replay_ui_on)
+    assert app.commands.len() == 1u64
+    match app.commands.get_cloned(0u64) {
+        .Some(command) => assert t_is_seek(command, 500_000u64),
+        .None => assert false,
+    }
+    assert app.model.timecode_mode == ReplayUiTimecodeMode.Viewing
+    assert app.model.cursor_us == 1_000_000u64
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+    assert w.rect_of(replay_ui_timecode_button_id()) is .Some(_)
+    assert w.focused() == replay_ui_timecode_button_id()
+    let _ = replay_ui_confirm_cursor(mut app.model, 500_000u64)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+
+    app.commands.clear()
+    w.input_with(mut app, ui.Input.Activate { id: replay_ui_timecode_button_id() }, t_replay_ui_draw, t_replay_ui_on)
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+    assert w.focused() == replay_ui_timecode_input_id()
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, t_replay_ui_draw, t_replay_ui_on)
+    assert app.commands.len() == 0u64
+    assert app.model.timecode_mode == ReplayUiTimecodeMode.Viewing
+    assert app.model.cursor_us == 500_000u64
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+    assert w.focused() == replay_ui_timecode_button_id()
+}
+
+test "interactive buttons dispatch loop, filter, rate and export messages with progress geometry" {
+    let model = t_ready_model()
+    let entries = t_filter_entries()
+    let _ = replay_ui_confirm_filters(mut model, move entries, false)
+    let app = TReplayUiApp { model: model, commands: [] }
+    let w = ui.Scene.open<ReplayUiMsg>(512u64, 640.0, 1200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+    w.input_with(mut app, ui.Input.Activate { id: replay_ui_rate_id(ReplayUiRate.Double) }, t_replay_ui_draw, t_replay_ui_on)
+    match app.commands.get_cloned(0u64) {
+        .Some(command) => assert command == ReplayUiCommand.SetRate { rate: ReplayUiRate.Double },
+        .None => assert false,
+    }
+    assert app.model.rate == .Some(ReplayUiRate.Normal)
+    app.commands.clear()
+    w.input_with(mut app, ui.Input.Activate { id: replay_ui_filter_toggle_id(0u64) }, t_replay_ui_draw, t_replay_ui_on)
+    match app.commands.get_cloned(0u64) {
+        .Some(command) => assert command == ReplayUiCommand.ToggleFilter { index: 0u64, enabled: false },
+        .None => assert false,
+    }
+    app.commands.clear()
+    w.input_with(mut app, ui.Input.Activate { id: replay_ui_filter_bypass_id() }, t_replay_ui_draw, t_replay_ui_on)
+    match app.commands.get_cloned(0u64) {
+        .Some(command) => assert command == ReplayUiCommand.SetFiltersBypassed { bypassed: true },
+        .None => assert false,
+    }
+    app.commands.clear()
+    w.input_with(mut app, ui.Input.Activate { id: replay_ui_set_in_id() }, t_replay_ui_draw, t_replay_ui_on)
+    assert app.commands.len() == 1u64
+    let _ = replay_ui_confirm_range(mut app.model, ReplayUiRangeSelection.Loop { range: ReplayUiRange { start_us: 500_000u64, end_us: 1_500_000u64 } })
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+    app.commands.clear()
+    w.input_with(mut app, ui.Input.Activate { id: replay_ui_loop_id() }, t_replay_ui_draw, t_replay_ui_on)
+    match app.commands.get_cloned(0u64) {
+        .Some(command) => assert command == ReplayUiCommand.SetLoop { enabled: true, range: .Some(ReplayUiRange { start_us: 500_000u64, end_us: 1_500_000u64 }) },
+        .None => assert false,
+    }
+    let _ = replay_ui_confirm_loop(mut app.model, true)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+    app.commands.clear()
+    w.input_with(mut app, ui.Input.Activate { id: replay_ui_export_start_id() }, t_replay_ui_draw, t_replay_ui_on)
+    match app.commands.get_cloned(0u64) {
+        .Some(command) => assert command == ReplayUiCommand.Export { mode: ReplayUiExportMode.OriginalEvents, range: ReplayUiRange { start_us: 500_000u64, end_us: 1_500_000u64 } },
+        .None => assert false,
+    }
+    assert app.model.export == ReplayUiExportState.Idle
+    let _ = replay_ui_confirm_export_progress(mut app.model, .Some(25u64), .Some(100u64))
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+    let track = t_rect(w, replay_ui_export_progress_track_id())
+    let fill = t_rect(w, replay_ui_export_progress_fill_id())
+    assert track.w > 0.0 && track.w >= 14.0 * REPLAY_UI_PROGRESS_WIDTH_REM - 0.5
+    assert t_abs(fill.w - track.w * 0.25) < 1.0
+    app.commands.clear()
+    w.input_with(mut app, ui.Input.Activate { id: replay_ui_export_cancel_id() }, t_replay_ui_draw, t_replay_ui_on)
+    match app.commands.get_cloned(0u64) {
+        .Some(command) => assert command == ReplayUiCommand.CancelExport,
+        .None => assert false,
+    }
+    let _ = replay_ui_confirm_export(mut app.model, ReplayUiExportState.Cancelling)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+    app.commands.clear()
+    w.input_with(mut app, ui.Input.Activate { id: replay_ui_export_cancel_id() }, t_replay_ui_draw, t_replay_ui_on)
+    assert app.commands.len() == 0u64
+    w.input_with(mut app, ui.Input.Focus { id: replay_ui_export_cancel_id() }, t_replay_ui_draw, t_replay_ui_on)
+    let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
+    assert w.focused().is_none()
+}
