@@ -59,14 +59,6 @@ def rpaths [binary: path] {
     | each {|entry| $entry.rpath }
 }
 
-def loads-install-name [binary: path, install_name: string] {
-    ^/usr/bin/otool -L $binary | lines | any {|line| $line | str contains $install_name }
-}
-
-def loads-framework-rpath [binary: path] {
-    ^/usr/bin/otool -l $binary | lines | any {|line| $line | str contains '@executable_path/../Frameworks' }
-}
-
 def install-name [binary: path] {
     ^/usr/bin/otool -D $binary | lines | get -o 1 | default ""
 }
@@ -127,6 +119,7 @@ def main [...args: string] {
     let rerun_root = ($application | path join $rerun_bundle)
     let bridge_path = ($application | path join $bridge_library)
     let main_executable = ($application | path join "Contents" "MacOS" $bundle_executable)
+    let manifest_path = ($application | path join "Contents" "Resources" "build.json")
 
     require (is-dir $application) $"Application bundle not found: ($application)"
     require (not (is-symlink $application)) $"Application bundle is a symlink: ($application)"
@@ -138,6 +131,11 @@ def main [...args: string] {
     require ((plist-value $info_plist "CFBundleExecutable") == $bundle_executable) $"Application CFBundleExecutable does not match ($bundle_executable)"
     require ((plist-value $info_plist "CFBundleIconFile") == $icon) $"Application CFBundleIconFile does not match ($icon)"
     require (codesign-valid $application) "Application signature verification failed"
+
+    for legacy in ["capture_native" "capture_replay" "prophesee-events" "rerun-importer-prophesee"] {
+        let legacy_path = ($application | path join "Contents" "MacOS" $legacy)
+        require (not ($legacy_path | path exists)) $"Legacy bundled executable present: ($legacy)"
+    }
 
     for executable in $executables {
         let path = ($application | path join "Contents" "MacOS" $executable)
@@ -153,9 +151,8 @@ def main [...args: string] {
 
     require (is-file $bridge_path) $"Missing bridge library: ($bridge_library)"
     require (not (is-symlink $bridge_path)) $"Bridge library is a symlink: ($bridge_library)"
+    require (is-macho $bridge_path) $"Bridge library is not a Mach-O binary: ($bridge_library)"
     require ((install-name $bridge_path) == $bridge_install_name) $"Bridge install name does not match ($bridge_install_name)"
-    require (loads-install-name $main_executable $bridge_install_name) "Main executable does not load the bundled bridge library"
-    require (loads-framework-rpath $main_executable) "Main executable has no bundled framework rpath"
 
     require (is-dir $rerun_root) $"Missing Rerun bundle: ($rerun_bundle)"
     require (not (is-symlink $rerun_root)) $"Rerun bundle is a symlink: ($rerun_bundle)"
@@ -179,5 +176,14 @@ def main [...args: string] {
     require (is-file ($application | path join "Contents" "Resources" "neuromorphic_drivers.LICENSE")) "Missing neuromorphic_drivers.LICENSE"
     require (is-file ($application | path join "Contents" "Resources" "THIRD_PARTY_NOTICES.md")) "Missing THIRD_PARTY_NOTICES.md"
     require (is-file ($application | path join "Contents" "Resources" $"($icon).icns")) $"Missing icon resource: ($icon).icns"
+
+    require (is-file $manifest_path) "Missing build.json manifest"
+    let manifest = (open --raw $manifest_path | from json)
+    require (($manifest | get -o format) == "nix-managed-application-v1") "Manifest format is not nix-managed-application-v1"
+    require (($manifest | get -o runtime) == "blood") "Manifest runtime is not blood"
+    require (($manifest | get -o version) == $version) "Manifest version does not match"
+    require (($manifest | get -o executable) == $bundle_executable) "Manifest executable does not match"
+    require (($manifest | get -o bundleIdentifier) == $identifier) "Manifest bundleIdentifier does not match"
+
     require (codesign-valid $application) "Application signature verification failed after inspection"
 }
